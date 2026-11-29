@@ -1,11 +1,11 @@
 use crate::camera::Camera;
-use crate::core::{MaterialId, MeshId};
 use crate::renderer::material::MaterialParams;
 use crate::renderer::state::{ParsedAsset, RendererSettings, parse_asset};
+use crate::scene::serialization::{SceneCamera, resolve_asset_path, store_scene_path};
 use crate::scene::{
     AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,
-    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, ModelGroupId,
-    RenderObject, Transform, World,
+    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, Transform,
+    World,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -94,7 +94,7 @@ impl SceneLight {
         }
     }
 
-    fn to_local_light(&self) -> LocalLight {
+    pub(crate) fn to_local_light(&self) -> LocalLight {
         let mut light = match self.kind {
             LocalLightKind::Point => LocalLight::point(self.name.clone(), self.position),
             LocalLightKind::Spot => {
@@ -146,15 +146,6 @@ pub struct SceneObject {
     pub material_override: Option<SceneMaterialOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub morph_weights: Vec<f32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SceneCamera {
-    pub position: [f32; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-    pub up: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,24 +218,6 @@ impl From<SceneRendererSettings> for RendererSettings {
             render_scale: settings.render_scale,
             msaa_samples: settings.msaa_samples,
         }
-    }
-}
-
-impl SceneCamera {
-    pub fn from_camera(camera: &Camera) -> Self {
-        Self {
-            position: camera.eye.to_array(),
-            yaw: camera.yaw,
-            pitch: camera.pitch,
-            up: camera.up.to_array(),
-        }
-    }
-
-    pub fn apply_to(&self, camera: &mut Camera) {
-        camera.eye = Vec3::from_array(self.position);
-        camera.yaw = self.yaw;
-        camera.pitch = self.pitch;
-        camera.up = Vec3::from_array(self.up).normalize();
     }
 }
 
@@ -489,7 +462,7 @@ impl SceneFile {
             .map_err(|error| format!("Could not save scene to {}: {error}", path.display()))
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.version != SCENE_FORMAT_VERSION {
             return Err(format!(
                 "Unsupported scene version {} (supported version: {SCENE_FORMAT_VERSION})",
@@ -583,14 +556,19 @@ impl SceneFile {
                     "Scene object {index} has an invalid material override"
                 ));
             }
-            if object.morph_weights.len() > 256
-                || object
-                    .morph_weights
-                    .iter()
-                    .any(|weight| !weight.is_finite())
+            let object_label = if object.name.trim().is_empty() {
+                format!("Scene object {index}")
+            } else {
+                format!("Scene object {index} ('{}')", object.name)
+            };
+            if let Some((weight_index, weight)) = object
+                .morph_weights
+                .iter()
+                .enumerate()
+                .find(|(_, weight)| !weight.is_finite())
             {
                 return Err(format!(
-                    "Scene object {index} has invalid morph target weights"
+                    "{object_label} has invalid morph target weights: target {weight_index} is {weight}"
                 ));
             }
             if let SceneObjectSource::Asset { path, .. } = &object.source {
@@ -940,28 +918,8 @@ fn upgrade_legacy_model_groups(file: &mut SceneFile) {
     }
 }
 
-fn resolve_asset_path(path: &str, scene_directory: &Path) -> Result<PathBuf, String> {
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        scene_directory.join(path)
-    };
-    fs::canonicalize(&path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn store_scene_path(path: &Path, scene_directory: &Path) -> Result<String, String> {
-    let path = fs::canonicalize(path)
-        .map_err(|error| format!("Could not resolve scene asset {}: {error}", path.display()))?;
-    path.strip_prefix(scene_directory)
-        .unwrap_or(&path)
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("Scene asset path is not valid UTF-8: {}", path.display()))
-}
-
 impl SceneGroup {
-    fn transform(&self) -> Transform {
+    pub(crate) fn transform(&self) -> Transform {
         Transform::new(
             Vec3::from_array(self.position),
             Quat::from_array(self.rotation).normalize(),
@@ -970,123 +928,15 @@ impl SceneGroup {
     }
 }
 
-pub fn build_world(
-    file: &SceneFile,
-    built_in_mesh_count: usize,
-    built_in_material_count: usize,
-    assets: HashMap<PathBuf, Vec<RenderObject>>,
-) -> Result<World, String> {
-    file.validate()?;
-    let mut world = World::new();
-    for group in &file.groups {
-        let id = if let Some(path) = &group.path {
-            let group_path = PathBuf::from(path);
-            if !assets.contains_key(&group_path) {
-                return Err(format!(
-                    "Model group '{}' references a model that was not loaded",
-                    group.name
-                ));
-            }
-            world.add_model_group(group.name.clone(), group_path, group.transform())
-        } else {
-            world.add_empty_node(group.name.clone(), group.transform())
-        };
-        if let Some(node_index) = group.gltf_node_index {
-            world
-                .set_gltf_node_index(id, Some(node_index))
-                .map_err(|error| format!("Invalid glTF node metadata: {error}"))?;
-        }
-    }
-    let group_ids = world.model_group_ids().to_vec();
-    for (index, group) in file.groups.iter().enumerate() {
-        if let Some(parent_index) = group.parent_group {
-            let parent_id = *group_ids
-                .get(parent_index)
-                .ok_or_else(|| format!("Model group {index} references an unknown parent"))?;
-            world
-                .set_model_group_parent(group_ids[index], Some(parent_id))
-                .map_err(|error| format!("Invalid parent for model group {index}: {error}"))?;
-        }
-    }
-    for (index, light) in file.lights.iter().enumerate() {
-        let parent = light.parent_group.map(|group_index| group_ids[group_index]);
-        world
-            .add_local_light_with_parent(light.to_local_light(), parent)
-            .map_err(|error| format!("Invalid settings for local light {index}: {error}"))?;
-    }
-    for (index, object) in file.objects.iter().enumerate() {
-        let render_object = match &object.source {
-            SceneObjectSource::BuiltIn {
-                mesh_id,
-                material_id,
-            } => {
-                if *mesh_id >= built_in_mesh_count || *material_id >= built_in_material_count {
-                    return Err(format!(
-                        "Scene object {index} references an unknown built-in mesh or material"
-                    ));
-                }
-                RenderObject::new(
-                    object.transform(),
-                    MeshId(*mesh_id),
-                    MaterialId(*material_id),
-                )
-                .with_name(object.name.clone())
-            }
-            SceneObjectSource::Asset {
-                path,
-                instance_index,
-            } => {
-                let path = PathBuf::from(path);
-                let instances = assets.get(&path).ok_or_else(|| {
-                    format!("Scene object {index} references a model that was not loaded")
-                })?;
-                let mut render_object = instances
-                    .get(*instance_index)
-                    .ok_or_else(|| {
-                        format!(
-                            "Scene object {index} references invalid model instance {instance_index}"
-                        )
-                    })?
-                    .clone();
-                render_object.transform = object.transform();
-                if !object.name.is_empty() {
-                    render_object.name.clone_from(&object.name);
-                }
-                if !object.morph_weights.is_empty() {
-                    if object.morph_weights.len() == render_object.morph_weights().len() {
-                        render_object.set_morph_weights(&object.morph_weights);
-                    } else {
-                        return Err(format!(
-                            "Scene object {index} morph weight count does not match its model primitive"
-                        ));
-                    }
-                }
-                render_object
-            }
-        };
-        let object_id = if let Some(group_id) = object.model_group {
-            world
-                .add_group_object(ModelGroupId(group_id), render_object)
-                .ok_or_else(|| format!("Scene object {index} references an unknown model group"))?
-        } else {
-            world.add_object(render_object)
-        };
-        if let Some(parent_index) = object.parent_node {
-            let parent_id = *group_ids
-                .get(parent_index)
-                .ok_or_else(|| format!("Scene object {index} references an unknown parent node"))?;
-            world
-                .set_object_parent_node(object_id, Some(parent_id))
-                .map_err(|error| format!("Invalid parent for scene object {index}: {error}"))?;
-        }
-    }
-    Ok(world)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{AnimationKeyboardControl, ModelAnimationPlayback, Transform};
+    use crate::core::{MaterialId, MeshId};
+    use crate::scene::build_world;
+    use crate::scene::{
+        AnimationKeyboardControl, ModelAnimationPlayback, ModelGroupId, RenderObject, Transform,
+        World,
+    };
 
     #[test]
     fn older_renderer_settings_default_to_eight_shadow_pcf_taps() {
@@ -1763,6 +1613,83 @@ mod tests {
     }
 
     #[test]
+    fn city_at_sunset_scene_references_available_assets_and_valid_hdr() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("city_at_sunset.bse-scene");
+        let bytes = fs::read(&path).unwrap();
+        let mut file: SceneFile = serde_json::from_slice(&bytes).unwrap();
+        if matches!(file.version, 1..=9) {
+            file.version = SCENE_FORMAT_VERSION;
+        }
+        file.validate().unwrap();
+
+        assert_eq!(file.groups.len(), 3);
+        assert_eq!(file.lights.len(), 4);
+        assert_eq!(file.objects.len(), 758);
+        assert_eq!(file.version, SCENE_FORMAT_VERSION);
+        let m4_parts: Vec<_> = file
+            .objects
+            .iter()
+            .filter_map(|object| match &object.source {
+                SceneObjectSource::Asset {
+                    path,
+                    instance_index,
+                } if path.ends_with("M4Weapon.glb") => Some(*instance_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(m4_parts, (0..9).collect::<Vec<_>>());
+        let asphalt = file
+            .objects
+            .iter()
+            .find(|object| object.name == "Asphalt street apron")
+            .unwrap();
+        assert!(matches!(
+            &asphalt.source,
+            SceneObjectSource::BuiltIn {
+                mesh_id: 1,
+                material_id: 0
+            }
+        ));
+        let shadow_casters: Vec<_> = file
+            .lights
+            .iter()
+            .filter(|light| light.casts_shadows)
+            .collect();
+        assert_eq!(shadow_casters.len(), 2);
+        assert!(
+            shadow_casters
+                .iter()
+                .all(|light| light.kind == crate::scene::LocalLightKind::Spot)
+        );
+        assert!(file.renderer_settings.unwrap().shadows_enabled);
+
+        let scene_directory = path.parent().unwrap();
+        for group in &file.groups {
+            let model_path = group.path.as_deref().unwrap();
+            assert!(
+                scene_directory.join(model_path).is_file(),
+                "Scene model does not exist: {model_path}"
+            );
+        }
+
+        let environment_path = file
+            .environment
+            .as_ref()
+            .and_then(|environment| environment.path.as_deref())
+            .unwrap();
+        let hdr_path = scene_directory.join(environment_path);
+        let hdr = image::ImageReader::open(&hdr_path)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_rgb32f();
+        assert_eq!(hdr.width(), hdr.height() * 2);
+    }
+
+    #[test]
     fn spotlight_shadow_gallery_scene_loads_with_two_shadow_casting_spotlights() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
@@ -2001,6 +1928,46 @@ mod tests {
     }
 
     #[test]
+    fn renderer_smoke_scene_is_self_contained_and_loads_hdr_environment() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("renderer_smoke.bse-scene");
+        let loaded = load_scene(&path).unwrap();
+
+        assert!(loaded.assets.is_empty());
+        assert_eq!(loaded.file.objects.len(), 6);
+        assert_eq!(loaded.file.lights.len(), 2);
+        assert!(
+            loaded
+                .file
+                .lights
+                .iter()
+                .any(|light| light.kind == LocalLightKind::Spot && light.casts_shadows)
+        );
+        let material_ids: HashSet<_> = loaded
+            .file
+            .objects
+            .iter()
+            .filter_map(|object| match &object.source {
+                SceneObjectSource::BuiltIn { material_id, .. } => Some(*material_id),
+                SceneObjectSource::Asset { .. } => None,
+            })
+            .collect();
+        assert_eq!(material_ids, HashSet::from([0, 1, 2, 3, 4, 5]));
+        let environment_path = loaded
+            .file
+            .environment
+            .as_ref()
+            .and_then(|environment| environment.path.as_deref())
+            .unwrap();
+        assert!(
+            Path::new(environment_path).ends_with("assets/environments/dikhololo_night_2k.hdr")
+        );
+        assert!(Path::new(environment_path).is_file());
+    }
+
+    #[test]
     fn flight_helmet_test_scene_loads_all_pbr_parts_and_textures() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
@@ -2137,6 +2104,40 @@ mod tests {
             morph_weights: Vec::new(),
         });
         assert!(file.validate().unwrap_err().contains("invalid transform"));
+    }
+
+    #[test]
+    fn rejects_non_finite_morph_weights_and_accepts_large_valid_arrays() {
+        let mut file = SceneFile {
+            version: SCENE_FORMAT_VERSION,
+            groups: Vec::new(),
+            lights: Vec::new(),
+            objects: vec![SceneObject {
+                source: SceneObjectSource::BuiltIn {
+                    mesh_id: 0,
+                    material_id: 0,
+                },
+                model_group: None,
+                parent_node: None,
+                name: String::new(),
+                position: Vec3::ZERO.to_array(),
+                rotation: Quat::IDENTITY.to_array(),
+                scale: Vec3::ONE.to_array(),
+                material_override: None,
+                morph_weights: vec![f32::NAN],
+            }],
+            camera: None,
+            renderer_settings: None,
+            environment: None,
+        };
+        assert!(
+            file.validate()
+                .unwrap_err()
+                .contains("invalid morph target weights")
+        );
+
+        file.objects[0].morph_weights = vec![0.0; 301];
+        assert!(file.validate().is_ok());
     }
 
     #[test]

@@ -19,16 +19,22 @@ use crate::core::{
     MATERIAL_CHROME, MATERIAL_DEFAULT, MATERIAL_GLASS, MATERIAL_GOLD, MATERIAL_RED_SHINY,
     MATERIAL_SILVER, MESH_CUBE, MESH_PLANE, MESH_SPHERE,
 };
-use crate::input::Input;
-use crate::renderer::debug_ui::{CameraControlMode, CameraLookButton, DebugUi};
-use crate::renderer::gltf::{
-    AnimationClipSample, GltfNodeInfo, GltfPrimitiveInstance, LoadedGltfModel,
+use crate::editor::{
+    CameraControlMode, CameraLookButton, DebugUi, EditorCommand, SceneCommand, SceneEdit,
+    SceneSelection,
 };
+use crate::engine::Engine;
+use crate::input::Input;
+use crate::renderer::gltf::LoadedGltfModel;
 use crate::renderer::state::{LoadedAsset, ParsedAsset, Renderer, RendererSettings};
 use crate::scene::{
-    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelAnimationTransition,
-    ModelGroupId, RenderObject, SceneFile, Transform, World, build_world,
+    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
+    RenderObject, SceneFile, Transform, World, build_world,
 };
+
+mod runtime;
+
+use runtime::{animation_controller_target_clip, create_gltf_node_groups, ensure_gltf_node_groups};
 
 #[derive(Clone, Debug)]
 pub struct BenchmarkConfig {
@@ -132,6 +138,10 @@ impl BenchmarkConfig {
                     benchmark = true;
                     shadows_enabled = Some(true);
                 }
+                "--benchmark-no-shadows" => {
+                    benchmark = true;
+                    shadows_enabled = Some(false);
+                }
                 "--benchmark-shadow-pcf-samples" => {
                     benchmark = true;
                     let value = args.next().ok_or_else(|| {
@@ -223,179 +233,9 @@ fn build_object_benchmark_world(object_count: usize) -> World {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AnimationSampleState {
-    clip_index: usize,
-    time_bits: u32,
-    transition: Option<(usize, u32, u32)>,
-}
-
-fn advance_clip_time(
-    time: &mut f32,
-    playing: &mut bool,
-    speed: f32,
-    looping: bool,
-    duration: f32,
-    dt: f32,
-) {
-    if !*playing {
-        return;
-    }
-    if duration <= 0.0 {
-        *time = 0.0;
-        *playing = false;
-        return;
-    }
-    *time += dt * speed;
-    if *time >= duration {
-        if looping {
-            *time %= duration;
-        } else {
-            *time = duration;
-            *playing = false;
-        }
-    }
-}
-
-fn advance_animation_playback(
-    playback: &mut ModelAnimationPlayback,
-    clips: &[ModelAnimationClip],
-    dt: f32,
-) {
-    let Some(clip) = clips.get(playback.clip_index) else {
-        playback.playing = false;
-        playback.transition = None;
-        return;
-    };
-    let was_playing = playback.playing;
-    advance_clip_time(
-        &mut playback.time,
-        &mut playback.playing,
-        playback.speed,
-        playback.looping,
-        clip.duration,
-        dt,
-    );
-
-    let Some(mut transition) = playback.transition else {
-        return;
-    };
-    if was_playing && let Some(from_clip) = clips.get(transition.from_clip_index) {
-        let mut from_playing = true;
-        advance_clip_time(
-            &mut transition.from_time,
-            &mut from_playing,
-            playback.speed,
-            playback.looping,
-            from_clip.duration,
-            dt,
-        );
-    }
-    transition.elapsed = (transition.elapsed + dt).min(transition.duration);
-    playback.transition = (transition.duration > 0.0 && transition.elapsed < transition.duration)
-        .then_some(transition);
-}
-
-fn animation_sample_state(playback: ModelAnimationPlayback) -> AnimationSampleState {
-    let transition = playback.transition.map(|transition| {
-        (
-            transition.from_clip_index,
-            transition.from_time.to_bits(),
-            ModelAnimationTransition::progress(transition).to_bits(),
-        )
-    });
-    AnimationSampleState {
-        clip_index: playback.clip_index,
-        time_bits: playback.time.to_bits(),
-        transition,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyboardAnimationControllerState {
     group_id: ModelGroupId,
     active: bool,
-}
-
-fn animation_controller_target_clip(
-    settings: AnimationKeyboardControl,
-    walk_pressed: bool,
-    run_pressed: bool,
-    controller_active: bool,
-) -> Option<usize> {
-    if run_pressed {
-        Some(settings.run_clip_index)
-    } else if walk_pressed {
-        Some(settings.walk_clip_index)
-    } else if controller_active {
-        Some(settings.idle_clip_index)
-    } else {
-        None
-    }
-}
-
-fn create_gltf_node_groups(
-    world: &mut World,
-    model_group: ModelGroupId,
-    nodes: &[GltfNodeInfo],
-) -> Result<Vec<ModelGroupId>, String> {
-    ensure_gltf_node_groups(world, model_group, nodes)
-}
-
-fn ensure_gltf_node_groups(
-    world: &mut World,
-    model_group: ModelGroupId,
-    nodes: &[GltfNodeInfo],
-) -> Result<Vec<ModelGroupId>, String> {
-    let mut node_ids = vec![None; nodes.len()];
-    let mut existing_nodes = vec![false; nodes.len()];
-    for (node_index, node_id) in world.gltf_node_groups(model_group) {
-        let Some(slot) = node_ids.get_mut(node_index) else {
-            return Err(format!(
-                "Scene model group references missing glTF node {node_index}"
-            ));
-        };
-        if slot.replace(node_id).is_some() {
-            return Err(format!(
-                "Scene model group contains duplicate glTF node index {node_index}"
-            ));
-        }
-        existing_nodes[node_index] = true;
-    }
-
-    for (index, node) in nodes.iter().enumerate() {
-        if node_ids[index].is_none() {
-            let id = world.add_empty_node(node.name.clone(), node.transform);
-            world
-                .set_gltf_node_index(id, Some(index))
-                .map_err(|error| format!("Could not tag glTF node {index}: {error}"))?;
-            node_ids[index] = Some(id);
-        }
-    }
-    for (index, node) in nodes.iter().enumerate() {
-        if existing_nodes[index] {
-            continue;
-        }
-        let parent = match node.parent_index {
-            Some(parent_index) => {
-                node_ids
-                    .get(parent_index)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        format!("glTF node {index} references missing parent {parent_index}")
-                    })?
-            }
-            None => model_group,
-        };
-        let id = node_ids[index].expect("all glTF nodes were created");
-        world
-            .set_model_group_parent(id, Some(parent))
-            .map_err(|error| format!("Could not build glTF node hierarchy: {error}"))?;
-    }
-    node_ids
-        .into_iter()
-        .map(|id| id.ok_or_else(|| "Could not create glTF node".to_owned()))
-        .collect()
 }
 
 pub struct App {
@@ -406,14 +246,9 @@ pub struct App {
     benchmark_run_index: u32,
     benchmark_finished: bool,
     input: Input,
-    camera: Camera,
+    engine: Engine,
     camera_controller: CameraController,
     last_time: Instant,
-    world: World,
-    animation_models: HashMap<PathBuf, LoadedGltfModel>,
-    sampled_animations: HashMap<ModelGroupId, AnimationSampleState>,
-    animated_instances: Vec<GltfPrimitiveInstance>,
-    animated_node_transforms: Vec<(usize, Transform)>,
     debug_ui: Option<DebugUi>,
     keyboard_animation_controller: Option<KeyboardAnimationControllerState>,
     fps_frames: u32,
@@ -428,7 +263,110 @@ impl Default for App {
     }
 }
 
+enum SceneCommandOutcome {
+    Applied(Option<SceneSelection>),
+    AppliedPreservingSelection,
+    AppliedPreservingSelectionWithoutUndo,
+    AppliedRuntimeOnly,
+    AppliedWithoutUndo,
+    NoChange,
+}
+
+fn apply_scene_command(
+    world: &mut World,
+    command: SceneCommand,
+) -> Result<SceneCommandOutcome, String> {
+    match command {
+        SceneCommand::AddObject(object) => Ok(SceneCommandOutcome::Applied(Some(
+            SceneSelection::Object(world.add_object(object)),
+        ))),
+        SceneCommand::AddEmptyNode { name, transform } => Ok(SceneCommandOutcome::Applied(Some(
+            SceneSelection::Model(world.add_empty_node(&name, transform)),
+        ))),
+        SceneCommand::SetLocalLights(lights) => {
+            world.set_local_lights(lights);
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        }
+        SceneCommand::Edit(edits) => {
+            let mut candidate = world.clone();
+            let mut changed = false;
+            for edit in edits {
+                changed |= edit.apply(&mut candidate)?;
+            }
+            if changed {
+                *world = candidate;
+                Ok(SceneCommandOutcome::AppliedPreservingSelection)
+            } else {
+                Ok(SceneCommandOutcome::NoChange)
+            }
+        }
+        SceneCommand::SetTransform(selection, transform) => {
+            if SceneEdit::SetTransform(selection, transform).apply(world)? {
+                Ok(SceneCommandOutcome::AppliedPreservingSelectionWithoutUndo)
+            } else {
+                Ok(SceneCommandOutcome::NoChange)
+            }
+        }
+        SceneCommand::SetAnimationTime(group_id, time) => {
+            let playback = world
+                .model_group_mut(group_id)
+                .ok_or("Model group no longer exists")?
+                .animation
+                .as_mut()
+                .ok_or("Model group has no animation playback")?;
+            if playback.time == time {
+                Ok(SceneCommandOutcome::NoChange)
+            } else {
+                playback.time = time;
+                Ok(SceneCommandOutcome::AppliedRuntimeOnly)
+            }
+        }
+        SceneCommand::RestoreWorld(snapshot) => {
+            *world = *snapshot;
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        }
+        SceneCommand::DuplicateSceneItem(selection) => {
+            let duplicate = match selection {
+                SceneSelection::Model(id) => {
+                    world.duplicate_model_group(id).map(SceneSelection::Model)
+                }
+                SceneSelection::Part(id) => world.duplicate_object(id).map(SceneSelection::Part),
+                SceneSelection::Object(id) => {
+                    world.duplicate_object(id).map(SceneSelection::Object)
+                }
+                SceneSelection::Light(index) => world
+                    .duplicate_local_light(index)
+                    .map(SceneSelection::Light),
+            };
+            Ok(
+                duplicate.map_or(SceneCommandOutcome::NoChange, |selection| {
+                    SceneCommandOutcome::Applied(Some(selection))
+                }),
+            )
+        }
+        SceneCommand::DeleteSceneItem(selection) => {
+            let deleted = match selection {
+                SceneSelection::Model(id) => world.remove_model_group(id).is_some(),
+                SceneSelection::Part(id) | SceneSelection::Object(id) => {
+                    world.remove_object(id).is_some()
+                }
+                SceneSelection::Light(index) => world.remove_local_light(index).is_some(),
+            };
+            Ok(if deleted {
+                SceneCommandOutcome::Applied(None)
+            } else {
+                SceneCommandOutcome::NoChange
+            })
+        }
+    }
+}
+
 impl App {
+    #[allow(dead_code)]
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
     pub fn new() -> Self {
         Self {
             window: None,
@@ -438,20 +376,18 @@ impl App {
             benchmark_run_index: 0,
             benchmark_finished: false,
             input: Input::new(),
-            camera: Camera {
-                eye: Vec3::new(0.0, 2.0, 6.0),
-                yaw: -90.0_f32.to_radians(),
-                pitch: -15.0_f32.to_radians(),
-                up: Vec3::Y,
-                aspect: 1.0,
-            },
             camera_controller: CameraController::new(CAMERA_SPEED, CAMERA_SENSITIVITY),
             last_time: Instant::now(),
-            world: World::new(),
-            animation_models: HashMap::new(),
-            sampled_animations: HashMap::new(),
-            animated_instances: Vec::new(),
-            animated_node_transforms: Vec::new(),
+            engine: Engine::new(
+                World::new(),
+                Camera {
+                    eye: Vec3::new(0.0, 2.0, 6.0),
+                    yaw: -90.0_f32.to_radians(),
+                    pitch: -15.0_f32.to_radians(),
+                    up: Vec3::Y,
+                    aspect: 1.0,
+                },
+            ),
             debug_ui: None,
             keyboard_animation_controller: None,
             fps_frames: 0,
@@ -473,12 +409,11 @@ impl App {
 
     fn import_asset(
         renderer: &mut Renderer,
-        world: &mut World,
-        animation_models: &mut HashMap<PathBuf, LoadedGltfModel>,
-        camera: &Camera,
+        engine: &mut Engine,
         path: &Path,
         parsed: ParsedAsset,
     ) -> Result<String, String> {
+        let camera = *engine.camera();
         let position = camera.eye
             + Vec3::new(
                 camera.yaw.cos() * camera.pitch.cos(),
@@ -495,6 +430,7 @@ impl App {
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .unwrap_or("Model");
+                let world = engine.world_mut();
                 let group = world.add_model_group(
                     name,
                     path.to_path_buf(),
@@ -549,10 +485,11 @@ impl App {
                             format!("Could not attach model part to its glTF node: {error}")
                         })?;
                 }
-                animation_models.insert(path.to_path_buf(), model);
+                engine.register_animation_model(path.to_path_buf(), *model);
                 Ok(format!("Imported {count} model parts"))
             }
             LoadedAsset::Obj(model) => {
+                let world = engine.world_mut();
                 let group = world.add_model_group(
                     path.file_stem()
                         .and_then(|name| name.to_str())
@@ -612,7 +549,7 @@ impl App {
                                 .with_asset_source(path.clone(), index)
                             })
                             .collect();
-                        animation_models.insert(path.clone(), model);
+                        animation_models.insert(path.clone(), *model);
                         instances
                     }
                     LoadedAsset::Obj(model) => model
@@ -801,130 +738,6 @@ impl App {
         result
     }
 
-    fn update_animations(
-        world: &mut World,
-        animation_models: &mut HashMap<PathBuf, LoadedGltfModel>,
-        sampled_animations: &mut HashMap<ModelGroupId, AnimationSampleState>,
-        animated_instances: &mut Vec<GltfPrimitiveInstance>,
-        animated_node_transforms: &mut Vec<(usize, Transform)>,
-        dt: f32,
-    ) {
-        sampled_animations.retain(|group_id, _| world.model_group(*group_id).is_some());
-        let group_ids = world.model_group_ids().to_vec();
-        for group_id in group_ids {
-            let Some((path, clip_index, time, transition, animation_state, should_sample)) = ({
-                let Some(group) = world.model_group_mut(group_id) else {
-                    continue;
-                };
-                let Some(path) = group.source_path.clone() else {
-                    continue;
-                };
-                let Some(playback) = group.animation.as_mut() else {
-                    continue;
-                };
-                if group.animation_clips.get(playback.clip_index).is_none() {
-                    eprintln!("Model '{}' references a missing animation clip", group.name);
-                    playback.playing = false;
-                    playback.transition = None;
-                    continue;
-                }
-
-                advance_animation_playback(playback, &group.animation_clips, dt);
-                let transition = playback.transition.map(|transition| {
-                    (
-                        transition.from_clip_index,
-                        transition.from_time,
-                        ModelAnimationTransition::progress(transition),
-                    )
-                });
-                let animation_state = animation_sample_state(*playback);
-                let should_sample = playback.playing
-                    || transition.is_some()
-                    || sampled_animations.get(&group_id) != Some(&animation_state);
-                Some((
-                    path,
-                    playback.clip_index,
-                    playback.time,
-                    transition,
-                    animation_state,
-                    should_sample,
-                ))
-            }) else {
-                continue;
-            };
-            if !should_sample {
-                continue;
-            }
-            let Some(model) = animation_models.get_mut(&path) else {
-                eprintln!("Animation data for model {} is unavailable", path.display());
-                if let Some(group) = world.model_group_mut(group_id)
-                    && let Some(playback) = group.animation.as_mut()
-                {
-                    playback.playing = false;
-                }
-                continue;
-            };
-            let sample_result = if let Some((from_clip_index, from_time, weight)) = transition {
-                model.sample_blended_animations_with_nodes_into(
-                    AnimationClipSample {
-                        clip_index: from_clip_index,
-                        time: from_time,
-                    },
-                    AnimationClipSample { clip_index, time },
-                    weight,
-                    animated_instances,
-                    animated_node_transforms,
-                )
-            } else {
-                model.sample_animation_with_nodes_into(
-                    clip_index,
-                    time,
-                    animated_instances,
-                    animated_node_transforms,
-                )
-            };
-            if let Err(error) = sample_result {
-                eprintln!("Could not update model animation: {error}");
-                if let Some(group) = world.model_group_mut(group_id)
-                    && let Some(playback) = group.animation.as_mut()
-                {
-                    playback.playing = false;
-                }
-                continue;
-            }
-            sampled_animations.insert(group_id, animation_state);
-            let node_groups = world.gltf_node_groups(group_id);
-            for &(node_index, transform) in animated_node_transforms.iter() {
-                if let Some((_, node_id)) = node_groups
-                    .iter()
-                    .find(|(candidate_index, _)| *candidate_index == node_index)
-                    && let Some(node) = world.model_group_mut(*node_id)
-                {
-                    node.transform = transform;
-                }
-            }
-            let Some(group) = world.model_group(group_id) else {
-                continue;
-            };
-            let object_ids = group.objects.clone();
-            for object_id in object_ids {
-                let instance_index = world
-                    .get_object(object_id)
-                    .and_then(|object| object.asset_source())
-                    .filter(|asset| asset.path == path)
-                    .map(|asset| asset.instance_index);
-                let Some(instance) = instance_index.and_then(|index| animated_instances.get(index))
-                else {
-                    continue;
-                };
-                if let Some(object) = world.get_object_mut(object_id) {
-                    object.set_skin_matrices(&instance.skin_matrices);
-                    object.set_morph_weights(&instance.morph_weights);
-                }
-            }
-        }
-    }
-
     fn update_keyboard_animation_controller(
         controller: &mut Option<KeyboardAnimationControllerState>,
         input: &Input,
@@ -1033,7 +846,7 @@ impl ApplicationHandler for App {
             };
             let size = window.inner_size();
             if size.width > 0 && size.height > 0 {
-                self.camera.aspect = size.width as f32 / size.height as f32;
+                self.engine.camera_mut().aspect = size.width as f32 / size.height as f32;
             }
             self.last_time = Instant::now();
             match pollster::block_on(Renderer::new(window.clone())) {
@@ -1063,14 +876,9 @@ impl ApplicationHandler for App {
                     .and_then(|loaded| Self::restore_scene(renderer, loaded))
                 {
                     Ok((world, file, animation_models)) => {
-                        self.world = world;
-                        self.animation_models = animation_models;
-                        self.sampled_animations.clear();
+                        self.engine
+                            .apply_loaded_scene(world, &file, animation_models);
                         self.keyboard_animation_controller = None;
-                        self.animated_instances.clear();
-                        if let Some(camera) = &file.camera {
-                            camera.apply_to(&mut self.camera);
-                        }
                         if let Some(settings) = file.renderer_settings {
                             let mut settings: RendererSettings = settings.into();
                             if let Some(render_scale) = benchmark.render_scale {
@@ -1141,7 +949,8 @@ impl ApplicationHandler for App {
                 self.debug_ui.as_mut(),
             ) && let Some(object_count) = benchmark.object_count
             {
-                self.world = build_object_benchmark_world(object_count);
+                self.engine
+                    .replace_world(build_object_benchmark_world(object_count));
                 let mut settings = renderer.settings();
                 settings.render_scale = benchmark.render_scale.unwrap_or(1.0);
                 settings.shadows_enabled = benchmark.shadows_enabled.unwrap_or(false);
@@ -1153,13 +962,13 @@ impl ApplicationHandler for App {
                 debug_ui.scene_loaded(scene_path, None);
                 eprintln!("Synthetic benchmark scene loaded: {object_count} objects");
             } else {
-                self.world.add_object(RenderObject::new(
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::from_translation(Vec3::new(0.0, -1.0, 0.0)),
                     MESH_PLANE,
                     MATERIAL_DEFAULT,
                 ));
 
-                self.world.add_object(RenderObject::new(
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(
                         Vec3::new(-2.0, -0.32, 0.0),
                         Quat::IDENTITY,
@@ -1168,7 +977,7 @@ impl ApplicationHandler for App {
                     MESH_SPHERE,
                     MATERIAL_GOLD,
                 ));
-                self.world.add_object(RenderObject::new(
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(
                         Vec3::new(0.0, -0.32, 0.0),
                         Quat::IDENTITY,
@@ -1177,7 +986,7 @@ impl ApplicationHandler for App {
                     MESH_SPHERE,
                     MATERIAL_SILVER,
                 ));
-                self.world.add_object(RenderObject::new(
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(
                         Vec3::new(2.0, -0.32, 0.0),
                         Quat::IDENTITY,
@@ -1191,18 +1000,20 @@ impl ApplicationHandler for App {
             if self.benchmark.is_none()
                 && std::env::args().any(|argument| argument == "--sample-assets")
             {
-                let rotating_cube_id = self.world.add_object(RenderObject::new(
+                let rotating_cube_id = self.engine.world_mut().add_object(RenderObject::new(
                     Transform::from_translation(Vec3::new(0.0, 0.0, -2.0)),
                     MESH_CUBE,
                     MATERIAL_DEFAULT,
                 ));
-                self.world.set_rotating_object(rotating_cube_id);
-                self.world.add_object(RenderObject::new(
+                self.engine
+                    .world_mut()
+                    .set_rotating_object(rotating_cube_id);
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(Vec3::new(-3.0, 0.0, -2.0), Quat::IDENTITY, Vec3::splat(0.5)),
                     MESH_CUBE,
                     MATERIAL_RED_SHINY,
                 ));
-                self.world.add_object(RenderObject::new(
+                self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(
                         Vec3::new(3.0, 0.5, -2.0),
                         Quat::from_rotation_z(45.0_f32.to_radians()),
@@ -1219,7 +1030,7 @@ impl ApplicationHandler for App {
                 if let Some(renderer) = self.renderer.as_mut() {
                     match renderer.load_gltf(&sample_model) {
                         Ok(model) => {
-                            let group = self.world.add_model_group(
+                            let group = self.engine.world_mut().add_model_group(
                                 sample_model
                                     .file_stem()
                                     .and_then(|name| name.to_str())
@@ -1232,13 +1043,14 @@ impl ApplicationHandler for App {
                                 ),
                             );
                             match create_gltf_node_groups(
-                                &mut self.world,
+                                self.engine.world_mut(),
                                 group,
                                 &model.node_hierarchy,
                             ) {
                                 Ok(node_ids) => {
                                     if !model.animations.is_empty()
-                                        && let Some(group) = self.world.model_group_mut(group)
+                                        && let Some(group) =
+                                            self.engine.world_mut().model_group_mut(group)
                                     {
                                         group.animation_clips = model
                                             .animations
@@ -1267,29 +1079,32 @@ impl ApplicationHandler for App {
                                             );
                                             continue;
                                         };
-                                        let Some(object_id) = self.world.add_group_object(
-                                            group,
-                                            RenderObject::new(
-                                                Transform::default(),
-                                                instance.mesh_id,
-                                                instance.material_id,
+                                        let Some(object_id) =
+                                            self.engine.world_mut().add_group_object(
+                                                group,
+                                                RenderObject::new(
+                                                    Transform::default(),
+                                                    instance.mesh_id,
+                                                    instance.material_id,
+                                                )
+                                                .with_name(instance.name.clone())
+                                                .with_skin_matrices(instance.skin_matrices.clone())
+                                                .with_morph_weights(instance.morph_weights.clone())
+                                                .with_morph_target_names(
+                                                    instance.morph_target_names.clone(),
+                                                )
+                                                .with_asset_source(
+                                                    sample_model.clone(),
+                                                    instance_index,
+                                                ),
                                             )
-                                            .with_name(instance.name.clone())
-                                            .with_skin_matrices(instance.skin_matrices.clone())
-                                            .with_morph_weights(instance.morph_weights.clone())
-                                            .with_morph_target_names(
-                                                instance.morph_target_names.clone(),
-                                            )
-                                            .with_asset_source(
-                                                sample_model.clone(),
-                                                instance_index,
-                                            ),
-                                        ) else {
+                                        else {
                                             eprintln!("Could not create sample model object");
                                             continue;
                                         };
                                         if let Err(error) = self
-                                            .world
+                                            .engine
+                                            .world_mut()
                                             .set_object_parent_node(object_id, Some(node_id))
                                         {
                                             eprintln!(
@@ -1304,7 +1119,8 @@ impl ApplicationHandler for App {
                             }
                             if let Some(animation) = model.animations.first() {
                                 eprintln!("Loaded skeletal animation '{}'", animation.name);
-                                self.animation_models.insert(sample_model.clone(), model);
+                                self.engine
+                                    .register_animation_model(sample_model.clone(), model);
                             }
                         }
 
@@ -1317,7 +1133,7 @@ impl ApplicationHandler for App {
                         .join("sample.obj");
                     match renderer.load_obj(&obj_model) {
                         Ok(mesh_id) => {
-                            let group = self.world.add_model_group(
+                            let group = self.engine.world_mut().add_model_group(
                                 "sample",
                                 obj_model.clone(),
                                 Transform::new(
@@ -1326,7 +1142,7 @@ impl ApplicationHandler for App {
                                     Vec3::splat(0.6),
                                 ),
                             );
-                            self.world.add_group_object(
+                            self.engine.world_mut().add_group_object(
                                 group,
                                 RenderObject::new(Transform::default(), mesh_id, MATERIAL_DEFAULT)
                                     .with_name("sample")
@@ -1378,7 +1194,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     renderer.resize(size.width, size.height);
-                    self.camera.aspect = size.width as f32 / size.height as f32;
+                    self.engine.camera_mut().aspect = size.width as f32 / size.height as f32;
                 } else {
                     renderer.resize(0, 0);
                 }
@@ -1471,15 +1287,24 @@ impl ApplicationHandler for App {
                     && Self::update_keyboard_animation_controller(
                         &mut self.keyboard_animation_controller,
                         &self.input,
-                        &mut self.world,
+                        self.engine.world_mut(),
                         self.debug_ui.as_mut(),
                     );
-                let camera_before = (self.camera.eye, self.camera.yaw, self.camera.pitch);
+                let camera_before = (
+                    self.engine.camera().eye,
+                    self.engine.camera().yaw,
+                    self.engine.camera().pitch,
+                );
                 if !profile_capture_active && !keyboard_controller_active {
                     self.camera_controller
-                        .update_camera(&mut self.camera, &self.input, dt);
+                        .update_camera(self.engine.camera_mut(), &self.input, dt);
                 }
-                if camera_before != (self.camera.eye, self.camera.yaw, self.camera.pitch)
+                if camera_before
+                    != (
+                        self.engine.camera().eye,
+                        self.engine.camera().yaw,
+                        self.engine.camera().pitch,
+                    )
                     && let Some(debug_ui) = self.debug_ui.as_mut()
                 {
                     debug_ui.mark_scene_dirty();
@@ -1488,20 +1313,10 @@ impl ApplicationHandler for App {
 
                 let world_update_started = Instant::now();
                 if !profile_capture_active {
-                    self.world.update(dt);
+                    self.engine.tick(dt);
                 }
                 let world_update_cpu_ms = world_update_started.elapsed().as_secs_f32() * 1000.0;
                 let animation_started = Instant::now();
-                if !profile_capture_active {
-                    App::update_animations(
-                        &mut self.world,
-                        &mut self.animation_models,
-                        &mut self.sampled_animations,
-                        &mut self.animated_instances,
-                        &mut self.animated_node_transforms,
-                        dt,
-                    );
-                }
                 let animation_cpu_ms = animation_started.elapsed().as_secs_f32() * 1000.0;
                 renderer.record_update_timings(world_update_cpu_ms, animation_cpu_ms);
 
@@ -1509,7 +1324,8 @@ impl ApplicationHandler for App {
                     if let Some(path) = debug_ui.take_scene_save_request() {
                         let result = (|| {
                             let material_params = self
-                                .world
+                                .engine
+                                .world()
                                 .objects()
                                 .iter()
                                 .map(|object| {
@@ -1523,16 +1339,12 @@ impl ApplicationHandler for App {
                                     )
                                 })
                                 .collect::<Result<Vec<_>, _>>()?;
-                            let mut scene = SceneFile::from_world(&self.world, &path)?;
-                            scene.capture_editor_state(
-                                &self.world,
+                            self.engine.save_world_scene(
                                 &path,
-                                &self.camera,
                                 renderer.settings(),
                                 renderer.environment_path(),
                                 &material_params,
                             )?;
-                            scene.write(&path)?;
                             Ok(format!("Saved scene to {}", path.display()))
                         })();
                         debug_ui.scene_save_finished(path, result);
@@ -1540,14 +1352,9 @@ impl ApplicationHandler for App {
                     if let Some((path, loaded)) = debug_ui.take_scene_load_request() {
                         match loaded.and_then(|loaded| Self::restore_scene(renderer, loaded)) {
                             Ok((world, file, animation_models)) => {
-                                self.world = world;
-                                self.animation_models = animation_models;
-                                self.sampled_animations.clear();
+                                self.engine
+                                    .apply_loaded_scene(world, &file, animation_models);
                                 self.keyboard_animation_controller = None;
-                                self.animated_instances.clear();
-                                if let Some(camera) = &file.camera {
-                                    camera.apply_to(&mut self.camera);
-                                }
                                 let mut status = "Scene loaded".to_owned();
                                 if let Some(settings) = file.renderer_settings {
                                     let mut settings: RendererSettings = settings.into();
@@ -1582,17 +1389,12 @@ impl ApplicationHandler for App {
                     if let Some((path, parsed)) = debug_ui.take_asset_request() {
                         let result = match parsed {
                             Ok(parsed) => {
-                                let snapshot = self.world.clone();
-                                let result = Self::import_asset(
-                                    renderer,
-                                    &mut self.world,
-                                    &mut self.animation_models,
-                                    &self.camera,
-                                    &path,
-                                    parsed,
-                                );
+                                let snapshot = self.engine.world().clone();
+                                let result =
+                                    Self::import_asset(renderer, &mut self.engine, &path, parsed);
                                 if result.is_ok() {
-                                    debug_ui.record_undo_snapshot(snapshot, renderer);
+                                    debug_ui
+                                        .record_undo_snapshot(snapshot, renderer.state_snapshot());
                                     debug_ui.mark_scene_dirty();
                                 }
                                 result
@@ -1602,27 +1404,114 @@ impl ApplicationHandler for App {
                         debug_ui.set_asset_status(result);
                     }
                     let render_started = Instant::now();
-                    renderer.render(
-                        &self.camera,
-                        &mut self.world,
-                        debug_ui,
+                    let timings = renderer.poll_gpu_timings();
+                    let environment_load_result = renderer.poll_environment_load();
+                    let ui_started = Instant::now();
+                    let renderer_state = renderer.state_snapshot();
+                    let renderer_view = renderer.editor_snapshot();
+                    let editor_commands = debug_ui.prepare_frame(
+                        &mut self.engine,
                         window,
                         dt,
                         self.displayed_fps,
                         self.displayed_cpu_frame_time,
+                        timings,
+                        environment_load_result,
+                        &renderer_state,
+                        &renderer_view,
+                    );
+                    for command in editor_commands {
+                        match command {
+                            EditorCommand::ApplyState(state) => {
+                                renderer.apply_state_snapshot(state);
+                            }
+                            EditorCommand::LoadEnvironment(path) => {
+                                let result = match path {
+                                    Some(path) => renderer.begin_environment_load(path),
+                                    None => renderer.begin_default_environment_load(),
+                                };
+                                debug_ui.environment_load_started(result);
+                            }
+                            EditorCommand::StartProfileCapture => {
+                                let profile_snapshot = renderer
+                                    .profile_snapshot(self.engine.camera(), self.engine.world());
+                                debug_ui.start_profile_capture(
+                                    self.engine.camera(),
+                                    profile_snapshot,
+                                    self.engine.world(),
+                                    timings,
+                                );
+                            }
+                            EditorCommand::Scene(command) => {
+                                let previous_world = if matches!(
+                                    &command,
+                                    SceneCommand::SetLocalLights(_)
+                                        | SceneCommand::SetTransform(_, _)
+                                        | SceneCommand::SetAnimationTime(_, _)
+                                        | SceneCommand::RestoreWorld(_)
+                                ) {
+                                    None
+                                } else {
+                                    Some(self.engine.world().clone())
+                                };
+                                match apply_scene_command(self.engine.world_mut(), command) {
+                                    Ok(SceneCommandOutcome::Applied(selection)) => {
+                                        debug_ui.scene_command_applied(
+                                            previous_world.expect(
+                                                "undoable scene commands must capture prior world",
+                                            ),
+                                            renderer.state_snapshot(),
+                                            selection,
+                                        );
+                                    }
+                                    Ok(SceneCommandOutcome::AppliedPreservingSelection) => {
+                                        debug_ui.scene_edit_applied(
+                                            previous_world.expect(
+                                                "undoable scene edits must capture prior world",
+                                            ),
+                                            renderer.state_snapshot(),
+                                        );
+                                    }
+                                    Ok(
+                                        SceneCommandOutcome::AppliedPreservingSelectionWithoutUndo,
+                                    ) => {
+                                        debug_ui.scene_transform_applied();
+                                    }
+                                    Ok(SceneCommandOutcome::AppliedRuntimeOnly) => {}
+                                    Ok(SceneCommandOutcome::AppliedWithoutUndo) => {
+                                        debug_ui.mark_scene_dirty();
+                                    }
+                                    Ok(SceneCommandOutcome::NoChange) => {}
+                                    Err(error) => debug_ui.set_scene_status(Err(error)),
+                                }
+                            }
+                        }
+                    }
+                    let ui_cpu_ms = ui_started.elapsed().as_secs_f32() * 1000.0;
+                    let camera = *self.engine.camera();
+                    let selected_objects = debug_ui.selected_object_ids(self.engine.world());
+                    renderer.render(
+                        &camera,
+                        self.engine.world_mut(),
+                        &selected_objects,
+                        ui_cpu_ms,
+                        |device, queue, encoder, target| {
+                            debug_ui.render(device, queue, encoder, target)
+                        },
                     );
                     if self.benchmark.is_some()
                         && !self.benchmark_capture_started
-                        && self
-                            .debug_ui
-                            .as_ref()
-                            .is_some_and(|debug_ui| debug_ui.profile_environment_ready(renderer))
+                        && self.debug_ui.as_ref().is_some_and(|debug_ui| {
+                            debug_ui.profile_environment_ready(renderer.environment_is_loading())
+                        })
                         && let Some(debug_ui) = self.debug_ui.as_mut()
                     {
+                        let profile_snapshot =
+                            renderer.profile_snapshot(self.engine.camera(), self.engine.world());
                         debug_ui.start_profile_capture(
-                            &self.camera,
-                            renderer,
-                            &self.world,
+                            self.engine.camera(),
+                            profile_snapshot,
+                            self.engine.world(),
                             renderer.current_timings(),
                         );
                         self.benchmark_capture_started = true;
@@ -1645,10 +1534,14 @@ impl ApplicationHandler for App {
                                     self.benchmark_run_index, benchmark.runs
                                 );
                                 if self.benchmark_run_index < benchmark.runs {
+                                    let profile_snapshot = renderer.profile_snapshot(
+                                        self.engine.camera(),
+                                        self.engine.world(),
+                                    );
                                     debug_ui.start_profile_capture(
-                                        &self.camera,
-                                        renderer,
-                                        &self.world,
+                                        self.engine.camera(),
+                                        profile_snapshot,
+                                        self.engine.world(),
                                         renderer.current_timings(),
                                     );
                                 } else {
@@ -1674,6 +1567,212 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::LocalLight;
+
+    #[test]
+    fn scene_commands_add_duplicate_and_delete_scene_objects() {
+        let mut world = World::new();
+        let added = apply_scene_command(
+            &mut world,
+            SceneCommand::AddObject(
+                RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                    .with_name("Cube"),
+            ),
+        );
+        let Ok(SceneCommandOutcome::Applied(Some(SceneSelection::Object(object_id)))) = added
+        else {
+            panic!("adding an object should return its selection");
+        };
+        assert_eq!(world.objects().len(), 1);
+
+        let duplicate = apply_scene_command(
+            &mut world,
+            SceneCommand::DuplicateSceneItem(SceneSelection::Object(object_id)),
+        );
+        let Ok(SceneCommandOutcome::Applied(Some(SceneSelection::Object(duplicate_id)))) =
+            duplicate
+        else {
+            panic!("duplicating an object should return its selection");
+        };
+        assert_ne!(duplicate_id, object_id);
+        assert_eq!(world.objects().len(), 2);
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItem(SceneSelection::Object(duplicate_id)),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        assert_eq!(world.objects().len(), 1);
+        assert!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItem(SceneSelection::Object(duplicate_id)),
+            )
+            .is_ok_and(|outcome| matches!(outcome, SceneCommandOutcome::NoChange))
+        );
+    }
+
+    #[test]
+    fn scene_commands_add_duplicate_and_delete_model_groups() {
+        let mut world = World::new();
+        let added = apply_scene_command(
+            &mut world,
+            SceneCommand::AddEmptyNode {
+                name: "Empty node".to_owned(),
+                transform: Transform::default(),
+            },
+        );
+        let Ok(SceneCommandOutcome::Applied(Some(SceneSelection::Model(group_id)))) = added else {
+            panic!("adding a model group should return its selection");
+        };
+        assert_eq!(world.model_groups().len(), 1);
+
+        let duplicate = apply_scene_command(
+            &mut world,
+            SceneCommand::DuplicateSceneItem(SceneSelection::Model(group_id)),
+        );
+        let Ok(SceneCommandOutcome::Applied(Some(SceneSelection::Model(duplicate_id)))) = duplicate
+        else {
+            panic!("duplicating a model group should return its selection");
+        };
+        assert_ne!(duplicate_id, group_id);
+        assert_eq!(world.model_groups().len(), 2);
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItem(SceneSelection::Model(duplicate_id)),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        assert_eq!(world.model_groups().len(), 1);
+    }
+
+    #[test]
+    fn scene_edit_commands_apply_as_one_selection_preserving_batch() {
+        let mut world = World::new();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_name("Before")
+                .with_morph_weights(vec![0.0]),
+        );
+        let group_id = world.add_empty_node("Animated", Transform::default());
+        world.model_group_mut(group_id).unwrap().animation =
+            Some(ModelAnimationPlayback::default());
+        let playback = ModelAnimationPlayback {
+            playing: true,
+            ..ModelAnimationPlayback::default()
+        };
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::Edit(vec![
+                    SceneEdit::SetName(SceneSelection::Object(object_id), "After".to_owned()),
+                    SceneEdit::SetTransform(
+                        SceneSelection::Object(object_id),
+                        Transform::from_translation(Vec3::X),
+                    ),
+                    SceneEdit::SetMorphWeights(object_id, vec![0.75]),
+                    SceneEdit::SetAnimationPlayback(group_id, playback),
+                ]),
+            ),
+            Ok(SceneCommandOutcome::AppliedPreservingSelection)
+        ));
+        let object = world.get_object(object_id).unwrap();
+        assert_eq!(object.name, "After");
+        assert_eq!(object.transform.position, Vec3::X);
+        assert_eq!(object.morph_weights(), &[0.75]);
+        assert_eq!(
+            world.model_group(group_id).unwrap().animation,
+            Some(playback)
+        );
+    }
+
+    #[test]
+    fn failed_scene_edit_batch_does_not_apply_partial_changes() {
+        let mut world = World::new();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_name("Before"),
+        );
+        let group_id = world.add_empty_node("Group", Transform::default());
+
+        assert!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::Edit(vec![
+                    SceneEdit::SetName(SceneSelection::Object(object_id), "After".to_owned()),
+                    SceneEdit::ReparentModelGroup(group_id, Some(ModelGroupId(usize::MAX))),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(world.get_object(object_id).unwrap().name, "Before");
+        assert_eq!(world.model_group_parent(group_id), None);
+    }
+
+    #[test]
+    fn animation_time_command_is_runtime_only() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Animated", Transform::default());
+        world.model_group_mut(group_id).unwrap().animation =
+            Some(ModelAnimationPlayback::default());
+
+        assert!(matches!(
+            apply_scene_command(&mut world, SceneCommand::SetAnimationTime(group_id, 0.5)),
+            Ok(SceneCommandOutcome::AppliedRuntimeOnly)
+        ));
+        assert_eq!(
+            world.model_group(group_id).unwrap().animation.unwrap().time,
+            0.5
+        );
+    }
+
+    #[test]
+    fn restore_world_command_replaces_scene_without_recording_another_edit() {
+        let mut world = World::new();
+        world.add_object(RenderObject::new(
+            Transform::default(),
+            MESH_CUBE,
+            MATERIAL_DEFAULT,
+        ));
+        let mut restored = World::new();
+        let restored_id = restored.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::X),
+                MESH_CUBE,
+                MATERIAL_DEFAULT,
+            )
+            .with_name("Restored"),
+        );
+
+        assert!(matches!(
+            apply_scene_command(&mut world, SceneCommand::RestoreWorld(Box::new(restored))),
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        ));
+        assert_eq!(world.objects().len(), 1);
+        assert_eq!(world.get_object(restored_id).unwrap().name, "Restored");
+        assert_eq!(
+            world.get_object(restored_id).unwrap().transform.position,
+            Vec3::X
+        );
+    }
+
+    #[test]
+    fn set_local_lights_scene_command_applies_panel_changes() {
+        let mut world = World::new();
+        let lights = vec![LocalLight::point("Point Light 1", [0.0, 0.0, 0.0])];
+        let result = apply_scene_command(&mut world, SceneCommand::SetLocalLights(lights.clone()));
+
+        assert!(matches!(
+            result,
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        ));
+        assert_eq!(world.local_lights(), lights);
+    }
 
     #[test]
     fn benchmark_arguments_accept_scene_and_fixed_window_size() {
@@ -1710,6 +1809,15 @@ mod tests {
         assert_eq!(config.shadow_pcf_samples, Some(4));
         assert_eq!(config.msaa_samples, Some(4));
         assert!(config.fullscreen);
+    }
+
+    #[test]
+    fn benchmark_arguments_can_disable_shadows() {
+        let config = BenchmarkConfig::from_args(["--benchmark-no-shadows".to_owned()].into_iter())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(config.shadows_enabled, Some(false));
     }
 
     #[test]
@@ -1834,108 +1942,6 @@ mod tests {
         );
     }
 
-    fn test_animation_clips() -> [ModelAnimationClip; 2] {
-        [
-            ModelAnimationClip {
-                name: "Source".to_owned(),
-                duration: 1.0,
-            },
-            ModelAnimationClip {
-                name: "Target".to_owned(),
-                duration: 2.0,
-            },
-        ]
-    }
-
-    #[test]
-    fn looping_animation_wraps_to_the_start() {
-        let mut playback = ModelAnimationPlayback {
-            time: 0.9,
-            speed: 2.0,
-            looping: true,
-            playing: true,
-            ..ModelAnimationPlayback::default()
-        };
-        let clips = test_animation_clips();
-
-        advance_animation_playback(&mut playback, &clips, 0.2);
-
-        assert!((playback.time - 0.3).abs() < 0.0001);
-        assert!(playback.playing);
-    }
-
-    #[test]
-    fn non_looping_animation_stops_at_its_end() {
-        let mut playback = ModelAnimationPlayback {
-            time: 0.9,
-            looping: false,
-            playing: true,
-            ..ModelAnimationPlayback::default()
-        };
-        let clips = test_animation_clips();
-
-        advance_animation_playback(&mut playback, &clips, 0.2);
-
-        assert_eq!(playback.time, 1.0);
-        assert!(!playback.playing);
-    }
-
-    #[test]
-    fn animation_crossfade_advances_both_clips_and_finishes() {
-        let clips = test_animation_clips();
-        let mut playback = ModelAnimationPlayback {
-            clip_index: 1,
-            playing: true,
-            transition: Some(ModelAnimationTransition {
-                from_clip_index: 0,
-                from_time: 0.2,
-                elapsed: 0.0,
-                duration: 0.5,
-            }),
-            ..ModelAnimationPlayback::default()
-        };
-
-        advance_animation_playback(&mut playback, &clips, 0.1);
-
-        assert!((playback.time - 0.1).abs() < 0.0001);
-        let transition = playback.transition.unwrap();
-        assert!((transition.from_time - 0.3).abs() < 0.0001);
-        assert!((transition.elapsed - 0.1).abs() < 0.0001);
-
-        advance_animation_playback(&mut playback, &clips, 0.4);
-
-        assert!((playback.time - 0.5).abs() < 0.0001);
-        assert!(playback.transition.is_none());
-    }
-
-    #[test]
-    fn paused_animation_crossfade_keeps_clip_times_and_completes() {
-        let clips = test_animation_clips();
-        let mut playback = ModelAnimationPlayback {
-            clip_index: 1,
-            time: 0.8,
-            playing: false,
-            transition: Some(ModelAnimationTransition {
-                from_clip_index: 0,
-                from_time: 0.4,
-                elapsed: 0.0,
-                duration: 0.5,
-            }),
-            ..ModelAnimationPlayback::default()
-        };
-
-        advance_animation_playback(&mut playback, &clips, 0.25);
-
-        assert_eq!(playback.time, 0.8);
-        let transition = playback.transition.unwrap();
-        assert_eq!(transition.from_time, 0.4);
-        assert_eq!(transition.elapsed, 0.25);
-
-        advance_animation_playback(&mut playback, &clips, 0.25);
-
-        assert!(playback.transition.is_none());
-    }
-
     #[test]
     fn animation_updates_imported_node_transforms() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1974,16 +1980,19 @@ mod tests {
             !base.abs_diff_eq(transform.to_matrix(), 1e-5)
         }));
 
-        let mut animation_models = HashMap::from([(path, model)]);
-        let mut sampled_animations = HashMap::new();
-        App::update_animations(
-            &mut world,
-            &mut animation_models,
-            &mut sampled_animations,
-            &mut Vec::new(),
-            &mut Vec::new(),
-            0.0,
+        let mut engine = crate::engine::Engine::new(
+            world.clone(),
+            crate::camera::Camera {
+                eye: Vec3::new(0.0, 2.0, 6.0),
+                yaw: -90.0_f32.to_radians(),
+                pitch: 0.0,
+                up: Vec3::Y,
+                aspect: 16.0 / 9.0,
+            },
         );
+        engine.register_animation_model(path, model);
+        engine.update_gltf_animations();
+        world = engine.world().clone();
 
         for &(node_index, expected_transform) in &expected {
             let actual = world.model_group(node_ids[node_index]).unwrap();
@@ -1997,18 +2006,13 @@ mod tests {
 
         let edited_node = expected[0].0;
         let edited_transform = Transform::from_translation(Vec3::splat(3.0));
-        world
+        engine
+            .world_mut()
             .model_group_mut(node_ids[edited_node])
             .unwrap()
             .transform = edited_transform;
-        App::update_animations(
-            &mut world,
-            &mut animation_models,
-            &mut sampled_animations,
-            &mut Vec::new(),
-            &mut Vec::new(),
-            0.0,
-        );
+        engine.update_gltf_animations();
+        world = engine.world().clone();
         assert!(
             world
                 .model_group(node_ids[edited_node])
@@ -2017,81 +2021,5 @@ mod tests {
                 .to_matrix()
                 .abs_diff_eq(edited_transform.to_matrix(), 1e-5)
         );
-    }
-
-    #[test]
-    fn animation_update_applies_crossfaded_node_transforms() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("models")
-            .join("Fox")
-            .join("Fox.glb");
-        let mut model = crate::renderer::gltf::GltfModelData::load(&path)
-            .unwrap()
-            .into_loaded(0, 0)
-            .unwrap();
-        let clips = model
-            .animations
-            .iter()
-            .map(|animation| ModelAnimationClip {
-                name: animation.name.clone(),
-                duration: animation.duration,
-            })
-            .collect::<Vec<_>>();
-        let from_time = clips[0].duration * 0.37;
-        let to_time = clips[2].duration * 0.61;
-        let node_hierarchy = model.node_hierarchy.clone();
-        let mut world = World::new();
-        let model_group = world.add_model_group("Fox", path.clone(), Transform::default());
-        let node_ids = create_gltf_node_groups(&mut world, model_group, &node_hierarchy).unwrap();
-        world.model_group_mut(model_group).unwrap().animation_clips = clips;
-        world.model_group_mut(model_group).unwrap().animation = Some(ModelAnimationPlayback {
-            clip_index: 2,
-            time: to_time,
-            transition: Some(ModelAnimationTransition {
-                from_clip_index: 0,
-                from_time,
-                elapsed: 0.0,
-                duration: 1.0,
-            }),
-            ..ModelAnimationPlayback::default()
-        });
-
-        let mut expected = Vec::new();
-        model
-            .sample_blended_animations_with_nodes_into(
-                AnimationClipSample {
-                    clip_index: 0,
-                    time: from_time,
-                },
-                AnimationClipSample {
-                    clip_index: 2,
-                    time: to_time,
-                },
-                0.5,
-                &mut Vec::new(),
-                &mut expected,
-            )
-            .unwrap();
-        let mut animation_models = HashMap::from([(path, model)]);
-        let mut sampled_animations = HashMap::new();
-        App::update_animations(
-            &mut world,
-            &mut animation_models,
-            &mut sampled_animations,
-            &mut Vec::new(),
-            &mut Vec::new(),
-            0.5,
-        );
-
-        assert!(expected.iter().all(|(node_index, expected_transform)| {
-            world
-                .model_group(node_ids[*node_index])
-                .is_some_and(|node| {
-                    node.transform
-                        .to_matrix()
-                        .abs_diff_eq(expected_transform.to_matrix(), 1e-5)
-                })
-        }));
     }
 }

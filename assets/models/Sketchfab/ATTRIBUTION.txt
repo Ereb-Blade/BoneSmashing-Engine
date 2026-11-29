@@ -1,0 +1,22 @@
+Sketchfab assets used by assets/scenes/city_at_sunset.bse-scene
+
+City Streets map
+Title: A map for a shooter — a city with streets.
+Author: dasy444
+Source: https://sketchfab.com/3d-models/a-map-for-a-shooter-a-city-with-streets-36af8adb967244bc97e114558553848e
+License: CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+
+Porsche 992 GT3 R
+Title: 2024 Porsche 992 GT3 R
+Author: Dave Love SketchFab
+Source: https://sketchfab.com/3d-models/2024-porsche-992-gt3-r-b76c9b2ae2d548c3869426eac4ab8a19
+License: CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+
+M4
+Title: M4 - FPS Weapon Animations Pack (v.1)
+Author: BarcodeGames
+Source: https://sketchfab.com/3d-models/m4-fps-weapon-animations-pack-v1-662fc74dda2646cfb48fc610705768ef
+License: CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+
+The original GLB files are included unchanged. Scene placement and scale are
+configured in the scene file.

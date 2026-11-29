@@ -5,6 +5,9 @@ use std::{
 
 use glam::{Mat4, Quat, Vec3};
 
+pub use super::gltf_types::{
+    AnimationClipSample, GltfAnimationInfo, GltfNodeInfo, GltfPrimitiveInstance,
+};
 use crate::core::{MaterialId, MeshId};
 use crate::scene::Transform;
 
@@ -302,42 +305,11 @@ pub struct GltfPrimitiveData {
 }
 
 #[derive(Debug)]
-pub struct GltfPrimitiveInstance {
-    pub name: String,
-    pub mesh_id: MeshId,
-    pub material_id: MaterialId,
-    pub node_index: usize,
-    pub node_transform: Mat4,
-    pub skin_matrices: Vec<Mat4>,
-    pub morph_weights: Vec<f32>,
-    pub morph_target_names: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GltfNodeInfo {
-    pub name: String,
-    pub parent_index: Option<usize>,
-    pub transform: Transform,
-}
-
-#[derive(Debug)]
 pub struct LoadedGltfModel {
     pub instances: Vec<GltfPrimitiveInstance>,
     pub node_hierarchy: Vec<GltfNodeInfo>,
     pub animations: Vec<GltfAnimationInfo>,
     animation_data: Option<GltfAnimationData>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GltfAnimationInfo {
-    pub name: String,
-    pub duration: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AnimationClipSample {
-    pub clip_index: usize,
-    pub time: f32,
 }
 
 impl LoadedGltfModel {
@@ -658,6 +630,14 @@ impl GltfAnimationData {
         output: &mut Vec<GltfPrimitiveInstance>,
         node_transforms: &mut Vec<(usize, Transform)>,
     ) -> Result<(), String> {
+        if self
+            .sample_morph_weights
+            .iter()
+            .flatten()
+            .any(|weight| !weight.is_finite())
+        {
+            return Err("animation produced invalid morph target weights".to_owned());
+        }
         node_transforms.clear();
         node_transforms.extend(
             self.sample_nodes
@@ -793,7 +773,7 @@ fn sample_morph_channel(
         .map(|index| {
             let from = start.get(index).copied().unwrap_or(0.0);
             let to = end.get(index).copied().unwrap_or(0.0);
-            from + (to - from) * factor
+            from * (1.0 - factor) + to * factor
         })
         .collect()
 }
@@ -818,6 +798,9 @@ fn apply_animation_channels(
                     sampled.len(),
                     weights.len()
                 ));
+            }
+            if sampled.iter().any(|weight| !weight.is_finite()) {
+                return Err("animation produced invalid morph target weights".to_owned());
             }
             weights.copy_from_slice(&sampled);
             continue;
@@ -1857,6 +1840,20 @@ impl GltfModelData {
                     })
             })
             .collect::<Vec<_>>();
+        if let Some((node_index, weights)) = morph_weights
+            .iter()
+            .enumerate()
+            .find(|(_, weights)| weights.iter().any(|weight| !weight.is_finite()))
+            && let Some((weight_index, weight)) = weights
+                .iter()
+                .enumerate()
+                .find(|(_, weight)| !weight.is_finite())
+        {
+            return Err(format!(
+                "{}: node {node_index} has non-finite morph target {weight_index}: {weight}",
+                path.display()
+            ));
+        }
         let mut node_names: Vec<_> = document
             .nodes()
             .map(|node| {
@@ -1925,6 +1922,20 @@ impl GltfModelData {
                 "{}: glTF does not contain any renderable triangle instances",
                 path.display()
             ));
+        }
+        for (instance_index, instance) in instances.iter().enumerate() {
+            if let Some((weight_index, weight)) = instance
+                .morph_weights
+                .iter()
+                .enumerate()
+                .find(|(_, weight)| !weight.is_finite())
+            {
+                return Err(format!(
+                    "{}: model part '{}' (instance {instance_index}) has non-finite morph target {weight_index}: {weight}",
+                    path.display(),
+                    instance.name
+                ));
+            }
         }
         prepare_image_mip_levels(&mut images, &materials)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -3541,6 +3552,46 @@ mod tests {
         };
         assert_eq!(sample_morph_channel(&channel, 0.25, 2), vec![0.25, 0.75]);
         assert_eq!(sample_morph_channel(&channel, 1.0, 2), vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn linear_morph_interpolation_avoids_overflow_for_finite_endpoints() {
+        let channel = AnimationChannelData {
+            node_index: 0,
+            path: AnimationPath::MorphTargetWeights,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 1.0],
+            values: Vec::new(),
+            morph_values: Some(vec![-f32::MAX, f32::MAX]),
+        };
+
+        assert_eq!(sample_morph_channel(&channel, 0.5, 1), vec![0.0]);
+    }
+
+    #[test]
+    fn rejects_non_finite_sampled_morph_weights_without_applying_them() {
+        let clip = AnimationClipData {
+            channels: vec![AnimationChannelData {
+                node_index: 0,
+                path: AnimationPath::MorphTargetWeights,
+                interpolation: Interpolation::CubicSpline,
+                times: vec![0.0, f32::MAX],
+                values: Vec::new(),
+                morph_values: Some(vec![0.0, 0.0, f32::MAX, f32::MAX, 0.0, 0.0]),
+            }],
+        };
+        let mut morph_weights = vec![vec![0.25]];
+
+        let result = apply_animation_channels(
+            &clip,
+            f32::MAX,
+            f32::MAX * 0.25,
+            &mut [],
+            &mut morph_weights,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(morph_weights, vec![vec![0.25]]);
     }
 
     #[test]

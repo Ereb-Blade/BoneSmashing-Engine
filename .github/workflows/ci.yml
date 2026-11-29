@@ -25,6 +25,24 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Validate renderer smoke fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/renderer-smoke.ps1"),
+            [ref]$tokens,
+            [ref]$parseErrors
+          ) | Out-Null
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Get-Content "assets/scenes/renderer_smoke.bse-scene" -Raw | ConvertFrom-Json | Out-Null
+          Write-Host "Renderer smoke script syntax and scene JSON are valid."
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

@@ -1,0 +1,98 @@
+{
+  "version": 10,
+  "groups": [],
+  "lights": [
+    {
+      "name": "Warm point key",
+      "kind": "point",
+      "enabled": true,
+      "position": [-2.5, 3.0, 2.5],
+      "direction": [0.0, -1.0, 0.0],
+      "color": [1.0, 0.55, 0.24],
+      "intensity": 38.0,
+      "range": 9.0,
+      "inner_cone_degrees": 20.0,
+      "outer_cone_degrees": 30.0
+    },
+    {
+      "name": "Cool shadow spotlight",
+      "kind": "spot",
+      "enabled": true,
+      "casts_shadows": true,
+      "position": [3.0, 4.0, 3.0],
+      "direction": [-0.5, -0.65, -0.55],
+      "color": [0.3, 0.55, 1.0],
+      "intensity": 52.0,
+      "range": 11.0,
+      "inner_cone_degrees": 18.0,
+      "outer_cone_degrees": 36.0
+    }
+  ],
+  "objects": [
+    {
+      "source": { "type": "built_in", "mesh_id": 1, "material_id": 0 },
+      "name": "Smoke stage",
+      "position": [0.0, -0.12, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [5.0, 1.0, 4.0]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 2, "material_id": 1 },
+      "name": "Red material",
+      "position": [-2.4, 0.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.55, 0.55, 0.55]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 2, "material_id": 2 },
+      "name": "Chrome material",
+      "position": [-1.2, 0.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.55, 0.55, 0.55]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 2, "material_id": 3 },
+      "name": "Silver material",
+      "position": [0.0, 0.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.55, 0.55, 0.55]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 2, "material_id": 4 },
+      "name": "Gold material",
+      "position": [1.2, 0.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.55, 0.55, 0.55]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 2, "material_id": 5 },
+      "name": "Glass material",
+      "position": [2.4, 0.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.55, 0.55, 0.55]
+    }
+  ],
+  "camera": {
+    "position": [0.0, 3.0, 8.5],
+    "yaw": -1.5707964,
+    "pitch": -0.2443461,
+    "up": [0.0, 1.0, 0.0]
+  },
+  "renderer_settings": {
+    "key_light_yaw_degrees": -142.0,
+    "key_light_elevation_degrees": -53.0,
+    "key_light_intensity": 2.0,
+    "fill_light_intensity": 0.25,
+    "environment_intensity": 0.85,
+    "exposure_ev": -0.5,
+    "shadows_enabled": true,
+    "shadow_pcf_samples": 8,
+    "debug_view": 0,
+    "unlocked_fps": true,
+    "render_scale": 1.0,
+    "msaa_samples": 1
+  },
+  "environment": {
+    "path": "../environments/dikhololo_night_2k.hdr"
+  }
+}

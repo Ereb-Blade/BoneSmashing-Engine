@@ -1,6 +1,62 @@
 use half::f16;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+
+type EnvironmentLoadOutput = (Option<PathBuf>, Result<Environment, String>);
+type EnvironmentLoadResult = Result<(Option<PathBuf>, Environment), String>;
+
+pub(crate) struct EnvironmentLoadState {
+    receiver: Option<mpsc::Receiver<EnvironmentLoadOutput>>,
+}
+
+impl EnvironmentLoadState {
+    pub(crate) fn new() -> Self {
+        Self { receiver: None }
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        path: Option<PathBuf>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        load: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Result<Environment, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.is_loading() {
+            return Err("An HDR environment is already loading".to_owned());
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("hdr-environment-loader".to_owned())
+            .spawn(move || {
+                let result = load(&device, &queue);
+                let _ = sender.send((path, result));
+            })
+            .map_err(|error| format!("Could not start HDR environment loader: {error}"))?;
+        self.receiver = Some(receiver);
+        Ok(())
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<EnvironmentLoadResult> {
+        let result = match self.receiver.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.receiver = None;
+                return Some(Err("HDR environment loader stopped unexpectedly".to_owned()));
+            }
+        };
+        self.receiver = None;
+
+        match result {
+            (path, Ok(environment)) => Some(Ok((path, environment))),
+            (_, Err(error)) => Some(Err(error)),
+        }
+    }
+}
 
 const DIFFUSE_IRRADIANCE_WIDTH: u32 = 128;
 const DIFFUSE_IRRADIANCE_HEIGHT: u32 = 64;
@@ -27,6 +83,45 @@ pub struct Environment {
     pub label: String,
     pub mip_count: u32,
     pub source_path: Option<PathBuf>,
+}
+
+pub(crate) fn persisted_environment_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("MyEngine").join("environment.txt"))
+}
+
+pub(crate) fn create_environment_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    environment: &Environment,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("environment"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&environment.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&environment.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&environment.diffuse_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&environment.prefiltered_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&environment.brdf_lut_view),
+            },
+        ],
+    })
 }
 
 impl Environment {
@@ -931,6 +1026,31 @@ fn softbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_load_state_is_idle_before_start() {
+        let mut state = EnvironmentLoadState::new();
+
+        assert!(!state.is_loading());
+        assert!(state.poll().is_none());
+    }
+
+    #[test]
+    fn environment_load_state_reports_disconnected_worker() {
+        let mut state = EnvironmentLoadState::new();
+        let (sender, receiver) = mpsc::channel();
+        state.receiver = Some(receiver);
+        drop(sender);
+
+        assert!(state.is_loading());
+        let result = state.poll();
+        assert!(matches!(
+            result,
+            Some(Err(ref error))
+                if error == "HDR environment loader stopped unexpectedly"
+        ));
+        assert!(!state.is_loading());
+    }
 
     #[test]
     fn hdr_channels_are_sanitized_for_rgba16float() {

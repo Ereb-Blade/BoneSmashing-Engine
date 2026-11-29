@@ -1,4 +1,4 @@
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::scene::Transform;
 use crate::scene::entity::RenderObject;
@@ -42,6 +42,10 @@ pub struct LocalLight {
 }
 
 impl LocalLight {
+    pub fn parent(&self) -> Option<ModelGroupId> {
+        self.parent
+    }
+
     pub fn point(name: impl Into<String>, position: [f32; 3]) -> Self {
         Self {
             name: name.into(),
@@ -344,6 +348,7 @@ impl World {
         &self.local_lights
     }
 
+    #[allow(dead_code)]
     pub fn local_light_mut(&mut self, index: usize) -> Option<&mut LocalLight> {
         self.local_lights.get_mut(index)
     }
@@ -354,75 +359,46 @@ impl World {
 
     pub fn local_light_world_position(&self, index: usize) -> Option<Vec3> {
         let light = self.local_lights.get(index)?;
-        let parent_matrix = light
-            .parent
-            .map_or(glam::Mat4::IDENTITY, |id| self.model_group_world_matrix(id));
-        Some(parent_matrix.transform_point3(Vec3::from_array(light.position)))
+        Some(self.light_world_position(light))
     }
 
     pub fn local_light_world_direction(&self, index: usize) -> Option<Vec3> {
         let light = self.local_lights.get(index)?;
-        let parent_matrix = light
+        Some(self.light_world_direction(light))
+    }
+
+    fn light_parent_matrix(&self, light: &LocalLight) -> Mat4 {
+        light
             .parent
-            .map_or(glam::Mat4::IDENTITY, |id| self.model_group_world_matrix(id));
-        Some(
-            parent_matrix
-                .transform_vector3(Vec3::from_array(light.direction))
-                .normalize_or_zero(),
-        )
+            .map_or(Mat4::IDENTITY, |id| self.model_group_world_matrix(id))
     }
 
-    pub fn aim_local_light_at(&mut self, index: usize, target: Vec3) -> Result<(), String> {
-        let position = self
-            .local_light_world_position(index)
-            .ok_or_else(|| "Local light does not exist".to_owned())?;
-        let world_direction = (target - position).normalize_or_zero();
-        if !world_direction.is_finite() || world_direction.length_squared() <= f32::EPSILON {
-            return Err("The target is too close to the local light".to_owned());
-        }
-        let parent = self.local_light_parent(index);
-        let parent_matrix =
-            parent.map_or(glam::Mat4::IDENTITY, |id| self.model_group_world_matrix(id));
-        let determinant = parent_matrix.determinant();
-        if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {
-            return Err("Cannot aim a light under a parent with zero scale".to_owned());
-        }
-        let local_direction = parent_matrix
-            .inverse()
-            .transform_vector3(world_direction)
-            .normalize_or_zero();
-        if !local_direction.is_finite() || local_direction.length_squared() <= f32::EPSILON {
-            return Err("Could not aim the local light at the selected target".to_owned());
-        }
-        self.local_lights[index].direction = local_direction.to_array();
-        Ok(())
+    fn light_world_position(&self, light: &LocalLight) -> Vec3 {
+        self.light_parent_matrix(light)
+            .transform_point3(Vec3::from_array(light.position))
     }
 
-    pub fn set_local_light_parent(
-        &mut self,
-        index: usize,
+    fn light_world_direction(&self, light: &LocalLight) -> Vec3 {
+        self.light_parent_matrix(light)
+            .transform_vector3(Vec3::from_array(light.direction))
+            .normalize_or_zero()
+    }
+
+    pub(crate) fn local_light_with_parent(
+        &self,
+        light: &LocalLight,
         parent: Option<ModelGroupId>,
-    ) -> Result<(), String> {
-        let current_parent = self
-            .local_lights
-            .get(index)
-            .ok_or_else(|| "Local light does not exist".to_owned())?
-            .parent;
-        if current_parent == parent {
-            return Ok(());
+    ) -> Result<LocalLight, String> {
+        if light.parent == parent {
+            return Ok(light.clone());
         }
         if parent.is_some_and(|id| self.model_group(id).is_none()) {
             return Err("Local light parent does not exist".to_owned());
         }
 
-        let world_position = self
-            .local_light_world_position(index)
-            .expect("validated local light index must exist");
-        let world_direction = self
-            .local_light_world_direction(index)
-            .expect("validated local light index must exist");
-        let parent_matrix =
-            parent.map_or(glam::Mat4::IDENTITY, |id| self.model_group_world_matrix(id));
+        let world_position = self.light_world_position(light);
+        let world_direction = self.light_world_direction(light);
+        let parent_matrix = parent.map_or(Mat4::IDENTITY, |id| self.model_group_world_matrix(id));
         let determinant = parent_matrix.determinant();
         if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {
             return Err("Cannot attach a light to a parent with zero scale".to_owned());
@@ -440,14 +416,51 @@ impl World {
             return Err("Could not preserve the local light's world transform".to_owned());
         }
 
-        let light = &mut self.local_lights[index];
-        light.parent = parent;
-        light.position = local_position.to_array();
+        let mut updated = light.clone();
+        updated.parent = parent;
+        updated.position = local_position.to_array();
+        updated.direction = local_direction.to_array();
+        Ok(updated)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn aim_light_at(&self, light: &mut LocalLight, target: Vec3) -> Result<(), String> {
+        let position = self.light_world_position(light);
+        let world_direction = (target - position).normalize_or_zero();
+        if !world_direction.is_finite() || world_direction.length_squared() <= f32::EPSILON {
+            return Err("The target is too close to the local light".to_owned());
+        }
+        let parent_matrix = self.light_parent_matrix(light);
+        let determinant = parent_matrix.determinant();
+        if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {
+            return Err("Cannot aim a light under a parent with zero scale".to_owned());
+        }
+        let local_direction = parent_matrix
+            .inverse()
+            .transform_vector3(world_direction)
+            .normalize_or_zero();
+        if !local_direction.is_finite() || local_direction.length_squared() <= f32::EPSILON {
+            return Err("Could not aim the local light at the selected target".to_owned());
+        }
         light.direction = local_direction.to_array();
         Ok(())
     }
 
-    pub fn add_local_light(&mut self, light: LocalLight) -> Result<usize, String> {
+    #[allow(dead_code)]
+    pub fn set_local_light_parent(
+        &mut self,
+        index: usize,
+        parent: Option<ModelGroupId>,
+    ) -> Result<(), String> {
+        let light = self
+            .local_lights
+            .get(index)
+            .ok_or_else(|| "Local light does not exist".to_owned())?;
+        self.local_lights[index] = self.local_light_with_parent(light, parent)?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_local_light(&self, light: &LocalLight) -> Result<(), String> {
         if self.local_lights.len() >= MAX_LOCAL_LIGHTS {
             return Err(format!(
                 "A scene can contain at most {MAX_LOCAL_LIGHTS} local lights"
@@ -468,6 +481,11 @@ impl World {
                 "A scene can have at most {MAX_LOCAL_SHADOW_SPOTLIGHTS} local shadow-casting spotlights"
             ));
         }
+        Ok(())
+    }
+
+    pub fn add_local_light(&mut self, light: LocalLight) -> Result<usize, String> {
+        self.validate_local_light(&light)?;
         let index = self.local_lights.len();
         self.local_lights.push(light);
         Ok(index)
@@ -497,6 +515,7 @@ impl World {
         self.add_local_light(light).ok()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_local_lights(&mut self, lights: Vec<LocalLight>) {
         self.local_lights = lights;
     }
@@ -1142,6 +1161,7 @@ impl World {
         &self.objects
     }
 
+    #[allow(dead_code)]
     pub(crate) fn objects_mut(&mut self) -> &mut [RenderObject] {
         for &object_id in &self.object_ids.clone() {
             self.mark_object_dirty(object_id);
@@ -1253,6 +1273,40 @@ mod tests {
                 .unwrap()
                 .abs_diff_eq(world_position + Vec3::X, 1e-5)
         );
+    }
+
+    #[test]
+    fn local_light_parent_and_aim_previews_do_not_mutate_world() {
+        let mut world = World::new();
+        let light_index = world
+            .add_local_light(LocalLight::spot(
+                "Preview light",
+                [1.0, 2.0, 3.0],
+                [0.0, -1.0, 0.0],
+            ))
+            .unwrap();
+        let original = world.local_lights()[light_index].clone();
+        let parent = world.add_empty_node(
+            "Preview parent",
+            Transform::new(
+                Vec3::new(4.0, 0.0, -2.0),
+                Quat::from_rotation_y(0.7),
+                Vec3::ONE,
+            ),
+        );
+
+        let mut preview = world
+            .local_light_with_parent(&original, Some(parent))
+            .unwrap();
+        let parent_matrix = world.model_group_world_matrix(parent);
+        let world_position = parent_matrix.transform_point3(Vec3::from_array(preview.position));
+        assert!(world_position.abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), 1e-5));
+        world.aim_light_at(&mut preview, Vec3::ZERO).unwrap();
+        let world_direction = parent_matrix
+            .transform_vector3(Vec3::from_array(preview.direction))
+            .normalize();
+        assert!(world_direction.abs_diff_eq((-world_position).normalize(), 1e-5));
+        assert_eq!(world.local_lights()[light_index], original);
     }
 
     #[test]

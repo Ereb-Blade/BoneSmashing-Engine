@@ -1,0 +1,719 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::core::{MATERIAL_DEFAULT, MaterialId, MeshId};
+use crate::renderer::gltf::{GltfModelData, LoadedGltfModel};
+use crate::renderer::material::{
+    MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, Material, MaterialParams,
+    generate_mip_levels_with_alpha,
+};
+use crate::renderer::mesh::{Mesh, MeshData, ObjModelData};
+use crate::scene::RenderObject;
+
+pub(crate) struct AssetUploadContext<'a> {
+    pub(crate) device: &'a wgpu::Device,
+    pub(crate) queue: &'a wgpu::Queue,
+    pub(crate) texture_bind_group_layout: &'a wgpu::BindGroupLayout,
+    pub(crate) meshes: &'a mut Vec<Mesh>,
+    pub(crate) materials: &'a mut Vec<Material>,
+}
+
+impl AssetUploadContext<'_> {
+    pub(crate) fn upload_obj_mesh(
+        &mut self,
+        mesh_data: MeshData,
+        path: &Path,
+    ) -> Result<MeshId, String> {
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        let vertex_bytes = std::mem::size_of_val(mesh_data.vertices.as_slice()) as u64;
+        let index_bytes = std::mem::size_of_val(mesh_data.indices.as_slice()) as u64;
+        if vertex_bytes > max_buffer_size || index_bytes > max_buffer_size {
+            return Err(format!(
+                "{}: mesh buffers exceed the device limit of {max_buffer_size} bytes",
+                path.display()
+            ));
+        }
+
+        let id = MeshId(self.meshes.len());
+        let label = path.file_stem().and_then(|name| name.to_str());
+        self.meshes.push(Mesh::from_slices(
+            self.device,
+            &mesh_data.vertices,
+            &mesh_data.indices,
+            label,
+        ));
+        Ok(id)
+    }
+
+    pub(crate) fn upload_obj_model(
+        &mut self,
+        model: ObjModelData,
+        path: &Path,
+    ) -> Result<LoadedObjModel, String> {
+        let limits = self.device.limits();
+        let max_buffer_size = limits.max_buffer_size;
+        validate_obj_model(
+            &model,
+            path,
+            max_buffer_size,
+            limits.max_texture_dimension_2d,
+        )?;
+
+        let white_mips = [vec![255; 4]];
+        let flat_normal_mips = [vec![128, 128, 255, 255]];
+        let first_material_id = self.materials.len();
+        for material in &model.materials {
+            let diffuse = material.diffuse_texture.map(|index| &model.textures[index]);
+            let diffuse_mips = diffuse
+                .map(|texture| {
+                    generate_mip_levels_with_alpha(
+                        &texture.rgba,
+                        texture.width,
+                        texture.height,
+                        true,
+                        false,
+                        true,
+                    )
+                })
+                .unwrap_or_else(|| white_mips.to_vec());
+            let (diffuse_width, diffuse_height) = diffuse
+                .map(|texture| (texture.width, texture.height))
+                .unwrap_or((1, 1));
+
+            let normal = material.normal_texture.map(|index| &model.textures[index]);
+            let normal_mips = normal
+                .map(|texture| {
+                    generate_mip_levels_with_alpha(
+                        &texture.rgba,
+                        texture.width,
+                        texture.height,
+                        false,
+                        true,
+                        false,
+                    )
+                })
+                .unwrap_or_else(|| flat_normal_mips.to_vec());
+            let (normal_width, normal_height) = normal
+                .map(|texture| (texture.width, texture.height))
+                .unwrap_or((1, 1));
+
+            let occlusion = material.ambient_texture.map(|index| &model.textures[index]);
+            let occlusion_mips = occlusion
+                .map(|texture| {
+                    generate_mip_levels_with_alpha(
+                        &texture.rgba,
+                        texture.width,
+                        texture.height,
+                        false,
+                        false,
+                        false,
+                    )
+                })
+                .unwrap_or_else(|| white_mips.to_vec());
+            let (occlusion_width, occlusion_height) = occlusion
+                .map(|texture| (texture.width, texture.height))
+                .unwrap_or((1, 1));
+
+            let label = format!(
+                "{} - {}",
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("OBJ"),
+                material.name
+            );
+            let shininess = material.shininess.clamp(0.0, 1000.0);
+            self.materials.push(Material::from_precomputed_mipmaps(
+                self.device,
+                self.queue,
+                self.texture_bind_group_layout,
+                (&diffuse_mips, diffuse_width, diffuse_height),
+                (&white_mips, 1, 1),
+                (&normal_mips, normal_width, normal_height),
+                (&occlusion_mips, occlusion_width, occlusion_height),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                (&white_mips, 1, 1),
+                MaterialParams {
+                    base_color: [
+                        material.diffuse[0].clamp(0.0, 1.0),
+                        material.diffuse[1].clamp(0.0, 1.0),
+                        material.diffuse[2].clamp(0.0, 1.0),
+                        material.dissolve.clamp(0.0, 1.0),
+                    ],
+                    roughness: (2.0 / (shininess + 2.0)).sqrt().clamp(0.045, 1.0),
+                    metallic: 0.0,
+                    alpha_mode: u32::from(material.dissolve < 1.0) * 2,
+                    normal_scale: if normal.is_some() { 1.0 } else { 0.0 },
+                    specular_factor: (material.specular.iter().sum::<f32>() / 3.0).clamp(0.0, 1.0),
+                    ..Default::default()
+                },
+                Some(&label),
+            ));
+        }
+
+        let mut instances = Vec::with_capacity(model.primitives.len());
+        for primitive in model.primitives {
+            let mesh_id = MeshId(self.meshes.len());
+            let label = if primitive.name.is_empty() {
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("OBJ")
+                    .to_owned()
+            } else {
+                format!(
+                    "{} - {}",
+                    path.file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("OBJ"),
+                    primitive.name
+                )
+            };
+            self.meshes.push(Mesh::from_mesh_data(
+                self.device,
+                &primitive.mesh,
+                Some(&label),
+            ));
+            instances.push(LoadedObjInstance {
+                name: label,
+                mesh_id,
+                material_id: primitive
+                    .material_index
+                    .map(|index| MaterialId(first_material_id + index))
+                    .unwrap_or(MATERIAL_DEFAULT),
+            });
+        }
+
+        Ok(LoadedObjModel { instances })
+    }
+
+    pub(crate) fn upload_gltf(
+        &mut self,
+        mut model: GltfModelData,
+        path: &Path,
+    ) -> Result<LoadedGltfModel, String> {
+        let limits = self.device.limits();
+        model
+            .limit_texture_dimensions(limits.max_texture_dimension_2d)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let max_buffer_size = limits.max_buffer_size;
+
+        for (index, image) in model.images.iter().enumerate() {
+            if image.width > limits.max_texture_dimension_2d
+                || image.height > limits.max_texture_dimension_2d
+            {
+                return Err(format!(
+                    "{}: image {index} exceeds the device's maximum 2D texture dimension",
+                    path.display()
+                ));
+            }
+        }
+        for (index, primitive) in model.primitives.iter().enumerate() {
+            let vertex_bytes = std::mem::size_of_val(primitive.mesh.vertices.as_slice()) as u64;
+            let skin_bytes = std::mem::size_of_val(primitive.mesh.skin_vertices.as_slice()) as u64;
+            let index_bytes = std::mem::size_of_val(primitive.mesh.indices.as_slice()) as u64;
+            if primitive.mesh.skin_vertices.len() != primitive.mesh.vertices.len()
+                || vertex_bytes > max_buffer_size
+                || skin_bytes > max_buffer_size
+                || index_bytes > max_buffer_size
+            {
+                return Err(format!(
+                    "{}: primitive {index} exceeds the device's maximum buffer size",
+                    path.display()
+                ));
+            }
+        }
+        for material in &model.materials {
+            if material
+                .base_color_image
+                .is_some_and(|image| image >= model.images.len())
+                || material
+                    .metallic_roughness_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .normal_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .occlusion_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .emissive_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .specular_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .specular_color_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .transmission_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .thickness_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .clearcoat_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .clearcoat_roughness_image
+                    .is_some_and(|image| image >= model.images.len())
+                || material
+                    .clearcoat_normal_image
+                    .is_some_and(|image| image >= model.images.len())
+            {
+                return Err(format!(
+                    "{}: material references a missing image",
+                    path.display()
+                ));
+            }
+        }
+
+        let default_texture_mip_levels = [vec![255; 4]];
+        let flat_normal_mip_levels = [vec![128, 128, 255, 255]];
+        let first_material_id = self.materials.len();
+        for (index, material_data) in model.materials.iter().enumerate() {
+            let base_color = material_data
+                .base_color_image
+                .map(|image| &model.images[image]);
+            let metallic_roughness = material_data
+                .metallic_roughness_image
+                .map(|image| &model.images[image]);
+            let normal = material_data.normal_image.map(|image| &model.images[image]);
+            let base_color_mips = base_color
+                .and_then(|image| image.base_color_mip_levels.as_deref())
+                .unwrap_or(&default_texture_mip_levels);
+            let (base_color_width, base_color_height) = base_color
+                .map(|image| (image.width, image.height))
+                .unwrap_or((1, 1));
+            let metallic_roughness_mips = metallic_roughness
+                .and_then(|image| image.metallic_roughness_mip_levels.as_deref())
+                .unwrap_or(&default_texture_mip_levels);
+            let (mr_width, mr_height) = metallic_roughness
+                .map(|image| (image.width, image.height))
+                .unwrap_or((1, 1));
+            let normal_mips = normal
+                .and_then(|image| image.normal_mip_levels.as_deref())
+                .unwrap_or(&flat_normal_mip_levels);
+            let (normal_width, normal_height) = normal
+                .map(|image| (image.width, image.height))
+                .unwrap_or((1, 1));
+            let occlusion = material_data
+                .occlusion_image
+                .map(|image| &model.images[image]);
+            let (occlusion_mips, occlusion_width, occlusion_height) =
+                occlusion.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let emissive = material_data
+                .emissive_image
+                .map(|image| &model.images[image]);
+            let (emissive_mips, emissive_width, emissive_height) =
+                emissive.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .emissive_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let specular = material_data
+                .specular_image
+                .map(|image| &model.images[image]);
+            let (specular_mips, specular_width, specular_height) =
+                specular.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let specular_color = material_data
+                .specular_color_image
+                .map(|image| &model.images[image]);
+            let (specular_color_mips, specular_color_width, specular_color_height) = specular_color
+                .map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .emissive_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let transmission = material_data
+                .transmission_image
+                .map(|image| &model.images[image]);
+            let (transmission_mips, transmission_width, transmission_height) =
+                transmission.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let thickness = material_data
+                .thickness_image
+                .map(|image| &model.images[image]);
+            let (thickness_mips, thickness_width, thickness_height) =
+                thickness.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let clearcoat = material_data
+                .clearcoat_image
+                .map(|image| &model.images[image]);
+            let (clearcoat_mips, clearcoat_width, clearcoat_height) =
+                clearcoat.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let clearcoat_roughness = material_data
+                .clearcoat_roughness_image
+                .map(|image| &model.images[image]);
+            let (clearcoat_roughness_mips, clearcoat_roughness_width, clearcoat_roughness_height) =
+                clearcoat_roughness.map_or((&default_texture_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .data_mip_levels
+                            .as_deref()
+                            .unwrap_or(&default_texture_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let clearcoat_normal = material_data
+                .clearcoat_normal_image
+                .map(|image| &model.images[image]);
+            let (clearcoat_normal_mips, clearcoat_normal_width, clearcoat_normal_height) =
+                clearcoat_normal.map_or((&flat_normal_mip_levels[..], 1, 1), |image| {
+                    (
+                        image
+                            .normal_mip_levels
+                            .as_deref()
+                            .unwrap_or(&flat_normal_mip_levels),
+                        image.width,
+                        image.height,
+                    )
+                });
+            let label = format!(
+                "{} material {index}",
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("gltf")
+            );
+            self.materials.push(Material::from_precomputed_mipmaps(
+                self.device,
+                self.queue,
+                self.texture_bind_group_layout,
+                (base_color_mips, base_color_width, base_color_height),
+                (metallic_roughness_mips, mr_width, mr_height),
+                (normal_mips, normal_width, normal_height),
+                (occlusion_mips, occlusion_width, occlusion_height),
+                (emissive_mips, emissive_width, emissive_height),
+                (specular_mips, specular_width, specular_height),
+                (
+                    specular_color_mips,
+                    specular_color_width,
+                    specular_color_height,
+                ),
+                (transmission_mips, transmission_width, transmission_height),
+                (thickness_mips, thickness_width, thickness_height),
+                (clearcoat_mips, clearcoat_width, clearcoat_height),
+                (
+                    clearcoat_roughness_mips,
+                    clearcoat_roughness_width,
+                    clearcoat_roughness_height,
+                ),
+                (
+                    clearcoat_normal_mips,
+                    clearcoat_normal_width,
+                    clearcoat_normal_height,
+                ),
+                MaterialParams {
+                    base_color: material_data.base_color_factor,
+                    roughness: material_data.roughness_factor,
+                    metallic: material_data.metallic_factor,
+                    unlit: if material_data.unlit { 1.0 } else { 0.0 },
+                    alpha_mode: material_data.alpha_mode,
+                    alpha_cutoff: material_data.alpha_cutoff,
+                    double_sided: u32::from(material_data.double_sided),
+                    transmission_factor: material_data.transmission_factor,
+                    clearcoat_factor: material_data.clearcoat_factor,
+                    clearcoat_roughness_factor: material_data.clearcoat_roughness_factor,
+                    clearcoat_normal_scale: if material_data.clearcoat_normal_image.is_some() {
+                        material_data.clearcoat_normal_scale
+                    } else {
+                        0.0
+                    },
+                    clearcoat_tex_coord: material_data.clearcoat_tex_coord,
+                    clearcoat_roughness_tex_coord: material_data.clearcoat_roughness_tex_coord,
+                    clearcoat_normal_tex_coord: material_data.clearcoat_normal_tex_coord,
+                    ior: material_data.ior,
+                    specular_factor: material_data.specular_factor,
+                    specular_color_factor: material_data.specular_color_factor,
+                    pbr_workflow: u32::from(material_data.specular_glossiness),
+                    texture_flags: (u32::from(material_data.specular_image.is_some())
+                        * MATERIAL_TEXTURE_SPECULAR)
+                        | (u32::from(material_data.specular_color_image.is_some())
+                            * MATERIAL_TEXTURE_SPECULAR_COLOR),
+                    emissive_factor: material_data.emissive_factor,
+                    emissive_strength: material_data.emissive_strength,
+                    occlusion_strength: material_data.occlusion_strength,
+                    normal_scale: if material_data.normal_image.is_some() {
+                        material_data.normal_scale
+                    } else {
+                        0.0
+                    },
+                    base_color_tex_coord: material_data.base_color_tex_coord,
+                    metallic_roughness_tex_coord: material_data.metallic_roughness_tex_coord,
+                    normal_tex_coord: material_data.normal_tex_coord,
+                    occlusion_tex_coord: material_data.occlusion_tex_coord,
+                    emissive_tex_coord: material_data.emissive_tex_coord,
+                    specular_tex_coord: material_data.specular_tex_coord,
+                    specular_color_tex_coord: material_data.specular_color_tex_coord,
+                    transmission_tex_coord: material_data.transmission_tex_coord,
+                    thickness_factor: material_data.thickness_factor,
+                    attenuation_distance: material_data.attenuation_distance,
+                    attenuation_color: material_data.attenuation_color,
+                    thickness_tex_coord: material_data.thickness_tex_coord,
+                    base_color_uv_transform: material_data.base_color_transform,
+                    metallic_roughness_uv_transform: material_data.metallic_roughness_transform,
+                    normal_uv_transform: material_data.normal_transform,
+                    occlusion_uv_transform: material_data.occlusion_transform,
+                    emissive_uv_transform: material_data.emissive_transform,
+                    specular_uv_transform: material_data.specular_transform,
+                    specular_color_uv_transform: material_data.specular_color_transform,
+                    transmission_uv_transform: material_data.transmission_transform,
+                    clearcoat_uv_transform: material_data.clearcoat_transform,
+                    clearcoat_roughness_uv_transform: material_data.clearcoat_roughness_transform,
+                    clearcoat_normal_uv_transform: material_data.clearcoat_normal_transform,
+                    thickness_uv_transform: material_data.thickness_transform,
+                    ..Default::default()
+                },
+                Some(&label),
+            ));
+        }
+
+        let first_mesh_id = self.meshes.len();
+        for (index, primitive) in model.primitives.iter().enumerate() {
+            let label = format!(
+                "{} primitive {index}",
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("gltf")
+            );
+            self.meshes.push(Mesh::from_mesh_data(
+                self.device,
+                &primitive.mesh,
+                Some(&label),
+            ));
+        }
+
+        model
+            .into_loaded(first_mesh_id, first_material_id)
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+#[derive(Debug)]
+pub enum ParsedAsset {
+    Gltf(GltfModelData),
+    Obj(ObjModelData),
+}
+
+pub enum LoadedAsset {
+    Gltf(Box<LoadedGltfModel>),
+    Obj(LoadedObjModel),
+}
+
+#[derive(Debug)]
+pub struct LoadedObjInstance {
+    pub name: String,
+    pub mesh_id: MeshId,
+    pub material_id: MaterialId,
+}
+
+#[derive(Debug)]
+pub struct LoadedObjModel {
+    pub instances: Vec<LoadedObjInstance>,
+}
+
+pub fn parse_asset(path: &Path) -> Result<ParsedAsset, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("Unsupported model file: {}", path.display()))?;
+    match extension.as_str() {
+        "glb" | "gltf" => GltfModelData::load(path).map(ParsedAsset::Gltf),
+        "obj" => ObjModelData::load(path)
+            .map(ParsedAsset::Obj)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        _ => Err(format!(
+            "Unsupported model format: .{extension}. Choose .glb, .gltf, or .obj"
+        )),
+    }
+}
+
+pub(crate) fn validate_obj_model(
+    model: &ObjModelData,
+    path: &Path,
+    max_buffer_size: u64,
+    max_texture_dimension: u32,
+) -> Result<(), String> {
+    for (index, texture) in model.textures.iter().enumerate() {
+        if texture.width > max_texture_dimension || texture.height > max_texture_dimension {
+            return Err(format!(
+                "{}: OBJ texture {index} exceeds the device's maximum 2D texture dimension",
+                path.display()
+            ));
+        }
+    }
+    for (index, primitive) in model.primitives.iter().enumerate() {
+        let vertex_bytes = std::mem::size_of_val(primitive.mesh.vertices.as_slice()) as u64;
+        let uv_bytes = std::mem::size_of_val(primitive.mesh.uv_sets.as_slice()) as u64;
+        let skin_bytes = std::mem::size_of_val(primitive.mesh.skin_vertices.as_slice()) as u64;
+        let tangent_bytes = std::mem::size_of_val(primitive.mesh.tangents.as_slice()) as u64;
+        let index_bytes = std::mem::size_of_val(primitive.mesh.indices.as_slice()) as u64;
+        if vertex_bytes > max_buffer_size
+            || uv_bytes > max_buffer_size
+            || skin_bytes > max_buffer_size
+            || tangent_bytes > max_buffer_size
+            || index_bytes > max_buffer_size
+            || primitive
+                .material_index
+                .is_some_and(|material| material >= model.materials.len())
+        {
+            return Err(format!(
+                "{}: OBJ primitive {index} exceeds a device limit or references a missing material",
+                path.display()
+            ));
+        }
+    }
+    for material in &model.materials {
+        if material
+            .diffuse_texture
+            .is_some_and(|image| image >= model.textures.len())
+            || material
+                .ambient_texture
+                .is_some_and(|image| image >= model.textures.len())
+            || material
+                .normal_texture
+                .is_some_and(|image| image >= model.textures.len())
+            || !material.diffuse.iter().all(|value| value.is_finite())
+            || !material.specular.iter().all(|value| value.is_finite())
+            || !material.shininess.is_finite()
+            || !material.dissolve.is_finite()
+        {
+            return Err(format!(
+                "{}: OBJ material contains invalid values or references a missing texture",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remap_retained_assets(
+    meshes: &mut Vec<Mesh>,
+    materials: &mut Vec<Material>,
+    objects: &mut [RenderObject],
+    built_in_mesh_count: usize,
+    built_in_material_count: usize,
+) -> Result<(), String> {
+    if built_in_mesh_count > meshes.len()
+        || built_in_material_count > materials.len()
+        || objects.iter().any(|object| {
+            object.mesh_id.0 >= meshes.len() || object.material_id.0 >= materials.len()
+        })
+    {
+        return Err("Scene references a mesh or material that is not loaded".to_owned());
+    }
+
+    let used_meshes = objects
+        .iter()
+        .map(|object| object.mesh_id.0)
+        .collect::<HashSet<_>>();
+    let used_materials = objects
+        .iter()
+        .map(|object| object.material_id.0)
+        .collect::<HashSet<_>>();
+
+    let mut mesh_remap = vec![0; meshes.len()];
+    let mut retained_meshes = Vec::with_capacity(built_in_mesh_count + used_meshes.len());
+    for (old_index, mesh) in std::mem::take(meshes).into_iter().enumerate() {
+        if old_index < built_in_mesh_count || used_meshes.contains(&old_index) {
+            mesh_remap[old_index] = retained_meshes.len();
+            retained_meshes.push(mesh);
+        }
+    }
+
+    let mut material_remap = vec![0; materials.len()];
+    let mut retained_materials = Vec::with_capacity(built_in_material_count + used_materials.len());
+    for (old_index, material) in std::mem::take(materials).into_iter().enumerate() {
+        if old_index < built_in_material_count || used_materials.contains(&old_index) {
+            material_remap[old_index] = retained_materials.len();
+            retained_materials.push(material);
+        }
+    }
+
+    for object in objects {
+        object.mesh_id = MeshId(mesh_remap[object.mesh_id.0]);
+        object.material_id = MaterialId(material_remap[object.material_id.0]);
+    }
+    *meshes = retained_meshes;
+    *materials = retained_materials;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Transform;
+
+    #[test]
+    fn remap_rejects_missing_asset_ids_without_mutating_objects() {
+        let mut meshes = Vec::new();
+        let mut materials = Vec::new();
+        let mut objects = vec![RenderObject::new(
+            Transform::default(),
+            MeshId(4),
+            MaterialId(4),
+        )];
+        assert!(remap_retained_assets(&mut meshes, &mut materials, &mut objects, 1, 1).is_err());
+        assert_eq!(objects[0].mesh_id, MeshId(4));
+        assert_eq!(objects[0].material_id, MaterialId(4));
+    }
+}

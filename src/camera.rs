@@ -5,6 +5,7 @@ use crate::config::{Z_FAR, Z_NEAR};
 use crate::input::Input;
 use crate::math::{look_at_rh, perspective_rh};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub eye: Vec3,
     pub yaw: f32,
@@ -50,6 +51,12 @@ impl CameraUniform {
         self.mvp = view_projection.to_cols_array_2d();
         self.inverse_mvp = view_projection.inverse().to_cols_array_2d();
         self.view_pos = [camera.eye.x, camera.eye.y, camera.eye.z, 1.0];
+    }
+}
+
+impl Default for CameraUniform {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

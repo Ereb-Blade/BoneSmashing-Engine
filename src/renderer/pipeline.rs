@@ -502,7 +502,7 @@ fn shadow_visibility(
 ) -> f32 {
     let normal_light = clamp(dot(face_normal, light_dir), 0.0, 1.0);
     let offset_normal_light = clamp(dot(offset_normal, light_dir), 0.0, 1.0);
-    let normal_bias = 0.008 * (1.0 - offset_normal_light);
+    let normal_bias = 0.015 * (1.0 - offset_normal_light);
     let light_clip = shadow_matrix * vec4<f32>(world_pos + offset_normal * normal_bias, 1.0);
     let projected = light_clip.xyz / light_clip.w;
     let uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
@@ -512,7 +512,7 @@ fn shadow_visibility(
     }
 
     let texel = 1.0 / vec2<f32>(textureDimensions(t_shadow));
-    let bias = max(0.00025 * (1.0 - normal_light), 0.00008);
+    let bias = max(0.0005 * (1.0 - normal_light), 0.00015);
     let pcf_samples = u32(light.render_options.x + 0.5);
     if pcf_samples == 2u {
         var visibility = 0.0;
@@ -574,7 +574,7 @@ fn spotlight_shadow_visibility(
 ) -> f32 {
     let normal_light = clamp(dot(face_normal, light_dir), 0.0, 1.0);
     let offset_normal_light = clamp(dot(offset_normal, light_dir), 0.0, 1.0);
-    let normal_bias = 0.008 * (1.0 - offset_normal_light);
+    let normal_bias = 0.015 * (1.0 - offset_normal_light);
     let light_clip = spot_shadow_matrices.matrices[shadow_layer]
         * vec4<f32>(world_pos + offset_normal * normal_bias, 1.0);
     let projected = light_clip.xyz / light_clip.w;
@@ -585,7 +585,7 @@ fn spotlight_shadow_visibility(
     }
 
     let texel = 1.0 / vec2<f32>(textureDimensions(t_spot_shadow));
-    let bias = max(0.00025 * (1.0 - normal_light), 0.00008);
+    let bias = max(0.0005 * (1.0 - normal_light), 0.00015);
     let pcf_samples = u32(light.render_options.x + 0.5);
     if pcf_samples == 2u {
         var visibility = 0.0;
@@ -750,6 +750,74 @@ fn vs_main(v: VsIn, instance: InstanceInput) -> VsOut {
         v.tangent.w * model_handedness * skin_handedness,
     );
     return out;
+}
+
+struct OutlineOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_outline(v: VsIn, instance: InstanceInput) -> OutlineOut {
+    let model = mat4x4<f32>(
+        instance.model_matrix_0,
+        instance.model_matrix_1,
+        instance.model_matrix_2,
+        instance.model_matrix_3,
+    );
+    let normal_matrix = mat3x3<f32>(
+        instance.normal_matrix_0.xyz,
+        instance.normal_matrix_1.xyz,
+        instance.normal_matrix_2.xyz,
+    );
+
+    var local_position = vec4<f32>(v.pos, 1.0);
+    var local_normal = v.normal;
+    if instance.skin_info.y > 0u {
+        var skin = mat4x4<f32>(
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+        );
+        for (var index = 0u; index < 4u; index += 1u) {
+            let weight = v.weights[index];
+            if weight > 0.0 {
+                let joint_index = instance.skin_info.x + v.joints[index];
+                skin += skin_matrices.matrices[joint_index] * weight;
+            }
+        }
+        local_position = skin * local_position;
+        local_normal = transform_skin_normal(skin, local_normal);
+    }
+
+    let world_normal = safe_normalize(normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let world_position = (model * local_position).xyz;
+    var clip = camera.view_proj * vec4<f32>(world_position, 1.0);
+    let clip_normal = camera.view_proj * vec4<f32>(world_normal, 0.0);
+    let screen_direction = safe_normalize(
+        vec3<f32>(clip_normal.xy, 0.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+    ).xy;
+    clip.x += screen_direction.x * 0.003 * clip.w;
+    clip.y += screen_direction.y * 0.003 * clip.w;
+    return OutlineOut(clip);
+}
+
+@vertex
+fn vs_outline_edge(v: VsIn, instance: InstanceInput) -> OutlineOut {
+    let model = mat4x4<f32>(
+        instance.model_matrix_0,
+        instance.model_matrix_1,
+        instance.model_matrix_2,
+        instance.model_matrix_3,
+    );
+    let world_position = (model * get_local_position(v, instance)).xyz;
+    return OutlineOut(camera.view_proj * vec4<f32>(world_position, 1.0));
+}
+
+@fragment
+fn fs_outline() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.62, 0.3, 0.68);
 }
 
 struct ShadowOut {
@@ -1486,6 +1554,8 @@ pub struct RenderPipelineBundle {
     pub pipeline: wgpu::RenderPipeline,
     pub transparent_pipeline: wgpu::RenderPipeline,
     pub glass_pipeline: wgpu::RenderPipeline,
+    pub outline_pipeline: wgpu::RenderPipeline,
+    pub outline_edge_pipeline: wgpu::RenderPipeline,
     pub skybox_pipeline: wgpu::RenderPipeline,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub glass_pipeline_layout: wgpu::PipelineLayout,
@@ -1504,8 +1574,8 @@ impl RenderPipelineBundle {
         surface_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        use crate::renderer::batching::InstanceRaw;
         use crate::renderer::mesh::TangentVertex;
-        use crate::renderer::state::InstanceRaw;
 
         let shared_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1889,6 +1959,10 @@ impl RenderPipelineBundle {
                 &glass_layout,
                 sample_count,
             );
+        let outline_pipeline =
+            Self::create_outline_pipeline(device, &shader, &layout, sample_count);
+        let outline_edge_pipeline =
+            Self::create_outline_edge_pipeline(device, &shader, &layout, sample_count);
         let postprocess_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("HDR tone mapping pipeline"),
             layout: Some(&postprocess_layout),
@@ -1959,6 +2033,8 @@ impl RenderPipelineBundle {
             pipeline,
             transparent_pipeline,
             glass_pipeline,
+            outline_pipeline,
+            outline_edge_pipeline,
             skybox_pipeline,
             pipeline_layout: layout,
             glass_pipeline_layout: glass_layout,
@@ -1984,8 +2060,8 @@ impl RenderPipelineBundle {
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
     ) {
+        use crate::renderer::batching::InstanceRaw;
         use crate::renderer::mesh::TangentVertex;
-        use crate::renderer::state::InstanceRaw;
 
         let create_pipeline =
             |label, pipeline_layout, entry_point, blend, depth_write_enabled, cull_mode| {
@@ -2093,6 +2169,103 @@ impl RenderPipelineBundle {
             glass_pipeline,
             skybox_pipeline,
         )
+    }
+
+    pub fn create_outline_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        sample_count: u32,
+    ) -> wgpu::RenderPipeline {
+        Self::create_outline_variant(
+            device,
+            shader,
+            layout,
+            sample_count,
+            "vs_outline",
+            wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            "selected object outline pipeline",
+        )
+    }
+
+    pub fn create_outline_edge_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        sample_count: u32,
+    ) -> wgpu::RenderPipeline {
+        Self::create_outline_variant(
+            device,
+            shader,
+            layout,
+            sample_count,
+            "vs_outline_edge",
+            wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            "selected plane edge outline pipeline",
+        )
+    }
+
+    fn create_outline_variant(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        sample_count: u32,
+        vertex_entry_point: &'static str,
+        primitive: wgpu::PrimitiveState,
+        label: &'static str,
+    ) -> wgpu::RenderPipeline {
+        use crate::renderer::batching::InstanceRaw;
+        use crate::renderer::mesh::TangentVertex;
+
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex_entry_point),
+                buffers: &[
+                    Vertex::layout(),
+                    InstanceRaw::layout(),
+                    crate::renderer::mesh::SkinVertex::layout(),
+                    TangentVertex::layout(),
+                    UvSetsVertex::layout(),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_outline"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
     }
 }
 

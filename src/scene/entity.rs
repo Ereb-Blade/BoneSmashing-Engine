@@ -107,10 +107,6 @@ impl RenderObject {
         &self.morph_weights
     }
 
-    pub fn morph_weights_mut(&mut self) -> &mut [f32] {
-        &mut self.morph_weights
-    }
-
     pub fn morph_target_names(&self) -> &[String] {
         &self.morph_target_names
     }

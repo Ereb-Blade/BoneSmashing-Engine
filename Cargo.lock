@@ -291,6 +291,7 @@ dependencies = [
  "half",
  "image",
  "pollster",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",

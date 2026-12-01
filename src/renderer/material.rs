@@ -1,5 +1,7 @@
 #![allow(clippy::too_many_arguments, clippy::items_after_test_module)]
 
+use rayon::prelude::*;
+
 pub const MATERIAL_TEXTURE_SPECULAR: u32 = 1 << 0;
 pub const MATERIAL_TEXTURE_SPECULAR_COLOR: u32 = 1 << 1;
 
@@ -151,8 +153,12 @@ pub(crate) fn generate_mip_levels_with_alpha(
         let target_height = (source_height / 2).max(1);
         let mut target = vec![0; target_width as usize * target_height as usize * 4];
 
-        for y in 0..target_height {
-            for x in 0..target_width {
+        target
+            .par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(target_index, target_pixel)| {
+                let x = (target_index as u32) % target_width;
+                let y = (target_index as u32) / target_width;
                 let mut alpha_sum = 0.0;
                 let mut color_sum = [0.0; 3];
                 let source_x_start = x as f32 * source_width as f32 / target_width as f32;
@@ -184,9 +190,7 @@ pub(crate) fn generate_mip_levels_with_alpha(
                         sample_weight += weight;
                     }
                 }
-
                 let alpha = alpha_sum / sample_weight;
-                let target_index = ((y * target_width + x) * 4) as usize;
                 let mut linear_color = [0.0; 3];
                 for channel in 0..3 {
                     let color_weight = if alpha_weighted {
@@ -221,11 +225,10 @@ pub(crate) fn generate_mip_levels_with_alpha(
                     } else {
                         linear_color[channel]
                     };
-                    target[target_index + channel] = (encoded * 255.0).round() as u8;
+                    target_pixel[channel] = (encoded * 255.0).round() as u8;
                 }
-                target[target_index + 3] = (alpha * 255.0).round() as u8;
-            }
-        }
+                target_pixel[3] = (alpha * 255.0).round() as u8;
+            });
 
         levels.push(target);
         source_width = target_width;

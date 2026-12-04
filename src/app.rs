@@ -292,16 +292,34 @@ fn apply_scene_command(
             Ok(SceneCommandOutcome::AppliedWithoutUndo)
         }
         SceneCommand::Edit(edits) => {
-            let mut candidate = world.clone();
-            let mut changed = false;
-            for edit in edits {
-                changed |= edit.apply(&mut candidate)?;
-            }
-            if changed {
-                *world = candidate;
-                Ok(SceneCommandOutcome::AppliedPreservingSelection)
+            if edits
+                .iter()
+                .any(|edit| matches!(edit, SceneEdit::ReparentModelGroup(..)))
+            {
+                let mut candidate = world.clone();
+                let mut changed = false;
+                for edit in edits {
+                    changed |= edit.apply(&mut candidate)?;
+                }
+                if changed {
+                    *world = candidate;
+                    Ok(SceneCommandOutcome::AppliedPreservingSelection)
+                } else {
+                    Ok(SceneCommandOutcome::NoChange)
+                }
             } else {
-                Ok(SceneCommandOutcome::NoChange)
+                for edit in &edits {
+                    edit.validate(world)?;
+                }
+                let mut changed = false;
+                for edit in edits {
+                    changed |= edit.apply_after_validation(world)?;
+                }
+                if changed {
+                    Ok(SceneCommandOutcome::AppliedPreservingSelection)
+                } else {
+                    Ok(SceneCommandOutcome::NoChange)
+                }
             }
         }
         SceneCommand::SetTransform(selection, transform) => {
@@ -1570,7 +1588,7 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::LocalLight;
+    use crate::scene::{LocalLight, ObjectId};
 
     #[test]
     fn scene_commands_add_duplicate_and_delete_scene_objects() {
@@ -1715,6 +1733,136 @@ mod tests {
         );
         assert_eq!(world.get_object(object_id).unwrap().name, "Before");
         assert_eq!(world.model_group_parent(group_id), None);
+    }
+
+    #[test]
+    fn failed_non_structural_scene_edit_batch_is_atomic() {
+        let mut world = World::new();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_name("Before"),
+        );
+        let missing_id = ObjectId(usize::MAX);
+
+        assert_eq!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::Edit(vec![
+                    SceneEdit::SetName(SceneSelection::Object(object_id), "After".to_owned(),),
+                    SceneEdit::SetTransform(
+                        SceneSelection::Object(missing_id),
+                        Transform::from_translation(Vec3::X),
+                    ),
+                ]),
+            )
+            .err()
+            .unwrap(),
+            "Scene object no longer exists"
+        );
+        assert_eq!(world.get_object(object_id).unwrap().name, "Before");
+        let transform = &world.get_object(object_id).unwrap().transform;
+        assert_eq!(transform.position, Vec3::ZERO);
+        assert_eq!(transform.rotation, Transform::default().rotation);
+        assert_eq!(transform.scale, Transform::default().scale);
+    }
+
+    #[test]
+    fn multiple_transform_edit_batch_matches_clone_based_application() {
+        let mut world = World::new();
+        let first = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT).with_name("First"),
+        );
+        let second = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::X),
+                MESH_CUBE,
+                MATERIAL_DEFAULT,
+            )
+            .with_name("Second"),
+        );
+        let edits = vec![SceneEdit::SetMultipleTransforms(vec![
+            (first, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0))),
+            (
+                second,
+                Transform::from_translation(Vec3::new(1.0, 1.0, 0.0)),
+            ),
+        ])];
+
+        let mut expected = world.clone();
+        for edit in &edits {
+            edit.apply(&mut expected).unwrap();
+        }
+
+        assert!(matches!(
+            apply_scene_command(&mut world, SceneCommand::Edit(edits)),
+            Ok(SceneCommandOutcome::AppliedPreservingSelection)
+        ));
+        for object_id in [first, second] {
+            let actual = &world.get_object(object_id).unwrap().transform;
+            let expected = &expected.get_object(object_id).unwrap().transform;
+            assert_eq!(actual.position, expected.position);
+            assert_eq!(actual.rotation, expected.rotation);
+            assert_eq!(actual.scale, expected.scale);
+        }
+    }
+
+    #[test]
+    fn scene_edit_batch_with_reparent_preserves_existing_behavior() {
+        let mut world = World::new();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_name("Before"),
+        );
+        let parent = world.add_empty_node(
+            "Parent",
+            Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+        );
+        let child = world.add_empty_node(
+            "Child",
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        );
+        let edits = vec![
+            SceneEdit::SetName(SceneSelection::Object(object_id), "After".to_owned()),
+            SceneEdit::ReparentModelGroup(child, Some(parent)),
+        ];
+        let original_child_world = world.model_group_world_matrix(child);
+
+        let mut expected = world.clone();
+        for edit in &edits {
+            edit.apply(&mut expected).unwrap();
+        }
+
+        assert!(matches!(
+            apply_scene_command(&mut world, SceneCommand::Edit(edits)),
+            Ok(SceneCommandOutcome::AppliedPreservingSelection)
+        ));
+        assert_eq!(world.get_object(object_id).unwrap().name, "After");
+        assert_eq!(world.model_group_parent(child), Some(parent));
+        assert_eq!(
+            world.model_group(child).unwrap().transform.position,
+            expected.model_group(child).unwrap().transform.position
+        );
+        assert_eq!(world.model_group_world_matrix(child), original_child_world);
+    }
+
+    #[test]
+    fn morph_weight_edit_rejects_a_mismatched_target_count() {
+        let mut world = World::new();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_morph_weights(vec![0.0]),
+        );
+        let edit = SceneEdit::SetMorphWeights(object_id, vec![0.25, 0.75]);
+
+        assert_eq!(
+            edit.validate(&world).unwrap_err(),
+            "Scene object morph weight count does not match its morph targets"
+        );
+        assert_eq!(
+            edit.apply(&mut world).unwrap_err(),
+            "Scene object morph weight count does not match its morph targets"
+        );
+        assert_eq!(world.get_object(object_id).unwrap().morph_weights(), &[0.0]);
     }
 
     #[test]

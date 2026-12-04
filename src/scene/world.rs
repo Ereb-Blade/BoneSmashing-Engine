@@ -670,6 +670,20 @@ impl World {
         child: ModelGroupId,
         parent: Option<ModelGroupId>,
     ) -> Result<(), String> {
+        let transform = self.validate_reparent_model_group_preserving_world(child, parent)?;
+        self.set_model_group_parent(child, parent)?;
+        let group = self
+            .model_group_mut(child)
+            .expect("validated model group must remain available");
+        group.transform = transform;
+        Ok(())
+    }
+
+    pub(crate) fn validate_reparent_model_group_preserving_world(
+        &self,
+        child: ModelGroupId,
+        parent: Option<ModelGroupId>,
+    ) -> Result<Transform, String> {
         if !self.can_set_model_group_parent(child, parent) {
             return Err("Model group parent is missing or would create a cycle".to_owned());
         }
@@ -705,12 +719,7 @@ impl World {
                     .to_owned(),
             );
         }
-        self.set_model_group_parent(child, parent)?;
-        let group = self
-            .model_group_mut(child)
-            .expect("validated model group must remain available");
-        group.transform = transform;
-        Ok(())
+        Ok(transform)
     }
 
     pub fn gltf_node_groups(&self, model_group: ModelGroupId) -> Vec<(usize, ModelGroupId)> {

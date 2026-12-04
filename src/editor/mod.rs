@@ -131,7 +131,84 @@ pub(crate) enum SceneEdit {
 }
 
 impl SceneEdit {
+    pub(crate) fn validate(&self, world: &World) -> Result<(), String> {
+        match self {
+            Self::SetName(selection, _) => match selection {
+                SceneSelection::Model(id) => {
+                    if world.model_group(*id).is_none() {
+                        return Err("Model group no longer exists".to_owned());
+                    }
+                }
+                SceneSelection::Part(id) | SceneSelection::Object(id) => {
+                    if world.get_object(*id).is_none() {
+                        return Err("Scene object no longer exists".to_owned());
+                    }
+                }
+                SceneSelection::Light(_) => {
+                    return Err("Local light names must be edited in the Lights panel".to_owned());
+                }
+            },
+            Self::SetTransform(selection, _) => match selection {
+                SceneSelection::Model(id) => {
+                    if world.model_group(*id).is_none() {
+                        return Err("Model group no longer exists".to_owned());
+                    }
+                }
+                SceneSelection::Part(id) | SceneSelection::Object(id) => {
+                    if world.get_object(*id).is_none() {
+                        return Err("Scene object no longer exists".to_owned());
+                    }
+                }
+                SceneSelection::Light(_) => {
+                    return Err(
+                        "Local light transforms must be edited in the Lights panel".to_owned()
+                    );
+                }
+            },
+            Self::SetMultipleTransforms(transforms) => {
+                for (object_id, _) in transforms {
+                    if world.get_object(*object_id).is_none() {
+                        return Err("Scene object no longer exists".to_owned());
+                    }
+                }
+            }
+            Self::ReparentModelGroup(group_id, parent) => {
+                if world.model_group(*group_id).is_none() {
+                    return Err("Model group no longer exists".to_owned());
+                }
+                if world.model_group_parent(*group_id) != *parent {
+                    world.validate_reparent_model_group_preserving_world(*group_id, *parent)?;
+                }
+            }
+            Self::SetAnimationPlayback(group_id, _) => {
+                let group = world
+                    .model_group(*group_id)
+                    .ok_or("Model group no longer exists")?;
+                if group.animation.is_none() {
+                    return Err("Model group has no animation playback".to_owned());
+                }
+            }
+            Self::SetMorphWeights(object_id, weights) => {
+                let object = world
+                    .get_object(*object_id)
+                    .ok_or("Scene object no longer exists")?;
+                if weights.len() != object.morph_weights().len() {
+                    return Err(
+                        "Scene object morph weight count does not match its morph targets"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply(&self, world: &mut World) -> Result<bool, String> {
+        self.validate(world)?;
+        self.apply_after_validation(world)
+    }
+
+    pub(crate) fn apply_after_validation(&self, world: &mut World) -> Result<bool, String> {
         match self {
             Self::SetName(selection, name) => {
                 let current = match selection {

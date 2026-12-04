@@ -23,11 +23,13 @@ use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winit::window::Window;
 
+mod frame;
 mod history;
 mod panels;
 mod profile;
 mod selection;
 mod viewport;
+use frame::{FrameRequests, PendingSceneChanges, camera_forward};
 use history::UndoHistory;
 use profile::{PROFILE_DURATION, PROFILE_WARMUP};
 #[cfg(test)]
@@ -1337,30 +1339,9 @@ impl DebugUi {
             .unwrap_or_default();
         let settings_before = settings;
         let selected_params_before = selected_params;
-        let mut load_environment = false;
-        let mut pick_environment = false;
-        let mut start_profile_capture = false;
-        let mut pick_asset = false;
-        let mut pick_scene_to_save = false;
-        let mut pick_scene_to_load = false;
-        let mut add_cube = false;
-        let mut add_empty_node = false;
-        let mut duplicate_selection = false;
-        let mut delete_selection = false;
-        let mut undo_requested = false;
-        let mut redo_requested = false;
-        let mut save_requested = false;
-        let mut save_current = false;
+        let mut requests = FrameRequests::default();
+        let mut pending = PendingSceneChanges::default();
         let mut scene_modified = false;
-        let mut gizmo_scene_edit = None;
-        let mut add_local_light = None;
-        let mut transform_change = None;
-        let mut name_change = None;
-        let mut animation_change = None;
-        let mut animation_time_change = None;
-        let mut parent_change = None;
-        let mut morph_weights_change = None;
-        let mut pause_morph_animation = None;
         let selection_is_valid = self
             .selected_scene_item
             .is_some_and(|selected| selection_is_valid(&world, selected));
@@ -1394,7 +1375,7 @@ impl DebugUi {
             match dialog.try_recv() {
                 Ok(Some(path)) => {
                     self.environment_path = path.display().to_string();
-                    load_environment = true;
+                    requests.load_environment = true;
                     self.environment_dialog = None;
                 }
                 Ok(None) => self.environment_dialog = None,
@@ -1476,18 +1457,21 @@ impl DebugUi {
             let wants_keyboard_input = context.wants_keyboard_input();
             context.input_mut(|input| {
                 if !wants_keyboard_input {
-                    undo_requested |= input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
-                    redo_requested |= input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                    requests.undo_requested |=
+                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                    requests.redo_requested |= input
+                        .consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
                         || input.consume_key(
                             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                             egui::Key::Z,
                         );
                     if !camera_cursor_captured {
-                        delete_selection |=
+                        requests.delete_selection |=
                             input.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
                     }
                 }
-                save_requested |= input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
+                requests.save_requested |=
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
             });
             let scene_io_enabled = !engine.is_io_busy()
                 && self.scene_save_dialog.is_none()
@@ -1496,11 +1480,11 @@ impl DebugUi {
                 && self.scene_load_request.is_none()
                 && self.asset_dialog.is_none()
                 && self.asset_request.is_none();
-            if save_requested && scene_io_enabled {
+            if requests.save_requested && scene_io_enabled {
                 if self.scene_path.is_empty() {
-                    pick_scene_to_save = true;
+                    requests.pick_scene_to_save = true;
                 } else {
-                    save_current = true;
+                    requests.save_current = true;
                 }
             }
             let import_enabled = self.asset_dialog.is_none()
@@ -1518,7 +1502,7 @@ impl DebugUi {
                                 .add_enabled(scene_io_enabled, egui::Button::new("Open scene..."))
                                 .clicked()
                             {
-                                pick_scene_to_load = true;
+                                requests.pick_scene_to_load = true;
                                 ui.close();
                             }
                             if ui
@@ -1529,9 +1513,9 @@ impl DebugUi {
                                 .clicked()
                             {
                                 if self.scene_path.is_empty() {
-                                    pick_scene_to_save = true;
+                                    requests.pick_scene_to_save = true;
                                 } else {
-                                    save_current = true;
+                                    requests.save_current = true;
                                 }
                                 ui.close();
                             }
@@ -1542,7 +1526,7 @@ impl DebugUi {
                                 )
                                 .clicked()
                             {
-                                pick_scene_to_save = true;
+                                requests.pick_scene_to_save = true;
                                 ui.close();
                             }
                         });
@@ -1553,7 +1537,7 @@ impl DebugUi {
                             )
                             .clicked()
                         {
-                            undo_requested = true;
+                            requests.undo_requested = true;
                         }
                         if ui
                             .add_enabled(
@@ -1562,25 +1546,25 @@ impl DebugUi {
                             )
                             .clicked()
                         {
-                            redo_requested = true;
+                            requests.redo_requested = true;
                         }
                         if ui
                             .add_enabled(import_enabled, egui::Button::new("Import model"))
                             .clicked()
                         {
-                            pick_asset = true;
+                            requests.pick_asset = true;
                         }
                         if ui
                             .add_enabled(scene_io_enabled, egui::Button::new("Add cube"))
                             .clicked()
                         {
-                            add_cube = true;
+                            requests.add_cube = true;
                         }
                         if ui
                             .add_enabled(scene_io_enabled, egui::Button::new("Add empty node"))
                             .clicked()
                         {
-                            add_empty_node = true;
+                            requests.add_empty_node = true;
                         }
                         let has_selection =
                             selected_scene_item.is_some() || !self.multi_selection.is_empty();
@@ -1591,7 +1575,7 @@ impl DebugUi {
                             )
                             .clicked()
                         {
-                            duplicate_selection = true;
+                            requests.duplicate_selection = true;
                         }
                         if ui
                             .add_enabled(
@@ -1600,7 +1584,7 @@ impl DebugUi {
                             )
                             .clicked()
                         {
-                            delete_selection = true;
+                            requests.delete_selection = true;
                         }
                         if ui
                             .add_enabled(
@@ -1611,7 +1595,7 @@ impl DebugUi {
                             )
                             .clicked()
                         {
-                            pick_environment = true;
+                            requests.pick_environment = true;
                         }
                         ui.separator();
                         for (mode, label) in [
@@ -1693,9 +1677,9 @@ impl DebugUi {
                                     selected_scene_item: &mut selected_scene_item,
                                     multi_selection: &self.multi_selection,
                                     morph_filter: &mut self.morph_filter,
-                                    parent_change: &mut parent_change,
-                                    name_change: &mut name_change,
-                                    transform_change: &mut transform_change,
+                                    parent_change: &mut pending.parent_change,
+                                    name_change: &mut pending.name_change,
+                                    transform_change: &mut pending.transform_change,
                                 });
                             } else if self.active_tab == EditorTab::Lights {
                                 selected_scene_item = draw_lights_panel(
@@ -1704,8 +1688,8 @@ impl DebugUi {
                                     &world,
                                     &mut local_lights_after,
                                     selected_scene_item,
-                                    &mut add_local_light,
-                                    &mut delete_selection,
+                                    &mut requests.add_local_light,
+                                    &mut requests.delete_selection,
                                 );
                             } else if self.active_tab == EditorTab::Animation {
                                 draw_animation_panel(
@@ -1713,10 +1697,10 @@ impl DebugUi {
                                     selected_scene_item,
                                     &world,
                                     &mut self.morph_filter,
-                                    &mut animation_change,
-                                    &mut animation_time_change,
-                                    &mut pause_morph_animation,
-                                    &mut morph_weights_change,
+                                    &mut pending.animation_change,
+                                    &mut pending.animation_time_change,
+                                    &mut pending.pause_morph_animation,
+                                    &mut pending.morph_weights_change,
                                 );
                             } else {
                                 let environment_is_loading =
@@ -1744,16 +1728,16 @@ impl DebugUi {
                                         environment_path: &mut self.environment_path,
                                         status: &self.status,
                                     });
-                                load_environment |= actions.load_environment;
-                                pick_environment |= actions.pick_environment;
-                                start_profile_capture = actions.start_profile_capture;
+                                requests.load_environment |= actions.load_environment;
+                                requests.pick_environment |= actions.pick_environment;
+                                requests.start_profile_capture = actions.start_profile_capture;
                             }
                         });
                     ui.separator();
                     ui.small("LMB: select/marquee/drag | Ctrl+LMB: add/remove | RMB: look");
                 });
 
-            if start_profile_capture {
+            if requests.start_profile_capture {
                 editor_commands.push(EditorCommand::StartProfileCapture);
             }
 
@@ -1764,7 +1748,7 @@ impl DebugUi {
                     self.viewport_rect = Some(viewport_rect);
                     let had_gizmo_drag = self.gizmo_drag.is_some();
                     let had_multi_drag = self.multi_drag.is_some();
-                    gizmo_scene_edit = paint_scene_gizmo(
+                    pending.gizmo_scene_edit = paint_scene_gizmo(
                         ui,
                         viewport_rect,
                         context.screen_rect(),
@@ -1848,14 +1832,9 @@ impl DebugUi {
                     });
             }
         });
-        let local_light_collection_change_requested = add_local_light.is_some();
-        if let Some(kind) = add_local_light {
-            let forward = Vec3::new(
-                camera.yaw.cos() * camera.pitch.cos(),
-                camera.pitch.sin(),
-                camera.yaw.sin() * camera.pitch.cos(),
-            )
-            .normalize();
+        let local_light_collection_change_requested = requests.add_local_light.is_some();
+        if let Some(kind) = requests.add_local_light {
+            let forward = camera_forward(&camera);
             let position = (camera.eye + forward * 3.0).to_array();
             let name = match kind {
                 LocalLightKind::Point => format!("Point Light {}", world.local_lights().len() + 1),
@@ -1893,17 +1872,17 @@ impl DebugUi {
         let render_state_modified =
             settings != settings_before || selected_params != selected_params_before;
         let mut scene_edits = Vec::new();
-        if let Some((group_id, parent)) = parent_change
+        if let Some((group_id, parent)) = pending.parent_change
             && world.model_group_parent(group_id) != parent
         {
             scene_edits.push(SceneEdit::ReparentModelGroup(group_id, parent));
         }
-        if let Some((selection, name)) = name_change
+        if let Some((selection, name)) = pending.name_change
             && selected_name(&world, selection).is_some_and(|current| current != name.as_str())
         {
             scene_edits.push(SceneEdit::SetName(selection, name));
         }
-        if let Some((selection, transform)) = transform_change
+        if let Some((selection, transform)) = pending.transform_change
             && selected_transform(&world, selection).is_some_and(|current| {
                 current.position != transform.position
                     || current.rotation != transform.rotation
@@ -1912,18 +1891,18 @@ impl DebugUi {
         {
             scene_edits.push(SceneEdit::SetTransform(selection, transform));
         }
-        if let Some((group_id, mut playback)) = animation_change
+        if let Some((group_id, mut playback)) = pending.animation_change
             && let Some(current) = world
                 .model_group(group_id)
                 .and_then(|group| group.animation)
         {
-            if pause_morph_animation == Some(group_id) {
+            if pending.pause_morph_animation == Some(group_id) {
                 playback.playing = false;
             }
             if playback != current {
                 scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
             }
-        } else if let Some(group_id) = pause_morph_animation
+        } else if let Some(group_id) = pending.pause_morph_animation
             && let Some(mut playback) = world
                 .model_group(group_id)
                 .and_then(|group| group.animation)
@@ -1937,7 +1916,7 @@ impl DebugUi {
                 scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
             }
         }
-        if let Some((selection, weights)) = morph_weights_change
+        if let Some((selection, weights)) = pending.morph_weights_change
             && let SceneSelection::Part(object_id) | SceneSelection::Object(object_id) = selection
             && world
                 .get_object(object_id)
@@ -1989,7 +1968,7 @@ impl DebugUi {
                 *params = selected_params;
             }
         }
-        if save_current {
+        if requests.save_current {
             self.scene_save_request = Some(PathBuf::from(&self.scene_path));
             self.scene_status = None;
         }
@@ -1998,14 +1977,14 @@ impl DebugUi {
             self.history.active_local_light = None;
         }
         let mut history_state_restored = false;
-        if undo_requested {
+        if requests.undo_requested {
             let mut undo_render_state = render_state.clone();
             let mut undo_world = match world_with_pending_edits(
                 &world,
                 &scene_edits,
-                gizmo_scene_edit.as_ref(),
+                pending.gizmo_scene_edit.as_ref(),
                 local_lights_override,
-                animation_time_change,
+                pending.animation_time_change,
             ) {
                 Ok(world) => world,
                 Err(error) => {
@@ -2026,14 +2005,14 @@ impl DebugUi {
                 scene_commands.push(SceneCommand::RestoreWorld(Box::new(undo_world)));
             }
             self.gizmo_drag = None;
-        } else if redo_requested {
+        } else if requests.redo_requested {
             let mut redo_render_state = render_state.clone();
             let mut redo_world = match world_with_pending_edits(
                 &world,
                 &scene_edits,
-                gizmo_scene_edit.as_ref(),
+                pending.gizmo_scene_edit.as_ref(),
                 local_lights_override,
-                animation_time_change,
+                pending.animation_time_change,
             ) {
                 Ok(world) => world,
                 Err(error) => {
@@ -2062,7 +2041,7 @@ impl DebugUi {
                 scene_commands.push(SceneCommand::Edit(scene_edits));
             }
         }
-        if let Some(edit) = gizmo_scene_edit
+        if let Some(edit) = pending.gizmo_scene_edit
             && !history_state_restored
         {
             match edit {
@@ -2075,7 +2054,7 @@ impl DebugUi {
                 _ => {}
             }
         }
-        if let Some((group_id, time)) = animation_time_change
+        if let Some((group_id, time)) = pending.animation_time_change
             && !history_state_restored
         {
             scene_commands.push(SceneCommand::SetAnimationTime(group_id, time));
@@ -2083,13 +2062,8 @@ impl DebugUi {
         if local_lights_changed && !history_state_restored {
             scene_commands.push(SceneCommand::SetLocalLights(local_lights_after));
         }
-        if add_cube {
-            let forward = Vec3::new(
-                camera.yaw.cos() * camera.pitch.cos(),
-                camera.pitch.sin(),
-                camera.yaw.sin() * camera.pitch.cos(),
-            )
-            .normalize();
+        if requests.add_cube {
+            let forward = camera_forward(&camera);
             scene_commands.push(SceneCommand::AddObject(
                 RenderObject::new(
                     Transform::from_translation(camera.eye + forward * 4.0),
@@ -2099,22 +2073,19 @@ impl DebugUi {
                 .with_name("Cube"),
             ));
         }
-        if add_empty_node {
-            let forward = Vec3::new(
-                camera.yaw.cos() * camera.pitch.cos(),
-                camera.pitch.sin(),
-                camera.yaw.sin() * camera.pitch.cos(),
-            )
-            .normalize();
+        if requests.add_empty_node {
+            let forward = camera_forward(&camera);
             scene_commands.push(SceneCommand::AddEmptyNode {
                 name: "Empty node".to_owned(),
                 transform: Transform::from_translation(camera.eye + forward * 4.0),
             });
         }
-        if duplicate_selection && let Some(selection) = selected_scene_item {
+        if requests.duplicate_selection
+            && let Some(selection) = selected_scene_item
+        {
             scene_commands.push(SceneCommand::DuplicateSceneItem(selection));
         }
-        if delete_selection {
+        if requests.delete_selection {
             if self.multi_selection.is_empty() {
                 if let Some(selection) = selected_scene_item {
                     scene_commands.push(SceneCommand::DeleteSceneItem(selection));
@@ -2136,7 +2107,7 @@ impl DebugUi {
         self.platform
             .handle_platform_output(window, output.platform_output);
 
-        if pick_asset {
+        if requests.pick_asset {
             match Self::open_file_dialog(window, "3D models", &["glb", "gltf", "obj"], "model") {
                 Ok(receiver) => {
                     self.asset_dialog = Some(receiver);
@@ -2148,7 +2119,7 @@ impl DebugUi {
                 }
             }
         }
-        if pick_environment {
+        if requests.pick_environment {
             match Self::open_file_dialog(window, "HDR environment", &["hdr", "exr"], "environment")
             {
                 Ok(receiver) => {
@@ -2162,7 +2133,7 @@ impl DebugUi {
                 }
             }
         }
-        if pick_scene_to_load {
+        if requests.pick_scene_to_load {
             match Self::open_file_dialog(
                 window,
                 "BoneSmashing scenes",
@@ -2179,7 +2150,7 @@ impl DebugUi {
                 }
             }
         }
-        if pick_scene_to_save {
+        if requests.pick_scene_to_save {
             match Self::save_file_dialog(window) {
                 Ok(receiver) => {
                     self.scene_save_dialog = Some(receiver);
@@ -2191,7 +2162,7 @@ impl DebugUi {
                 }
             }
         }
-        if load_environment && !self.environment_path.trim().is_empty() {
+        if requests.load_environment && !self.environment_path.trim().is_empty() {
             editor_commands.push(EditorCommand::LoadEnvironment(Some(
                 Path::new(self.environment_path.trim()).to_path_buf(),
             )));

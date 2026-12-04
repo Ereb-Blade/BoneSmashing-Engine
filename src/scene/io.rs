@@ -1,6 +1,6 @@
+use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
 use crate::camera::Camera;
-use crate::renderer::material::MaterialParams;
-use crate::renderer::state::{ParsedAsset, RendererSettings, parse_asset};
+use crate::render_settings::RendererSettings;
 use crate::scene::serialization::{SceneCamera, resolve_asset_path, store_scene_path};
 use crate::scene::{
     AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,

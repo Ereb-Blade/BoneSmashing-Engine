@@ -1,13 +1,14 @@
 #![allow(clippy::too_many_arguments, clippy::collapsible_if)]
 
+use crate::asset::MaterialParams;
+use crate::asset::ParsedAsset;
 use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
 use crate::engine::{Engine, EngineIoJobStatus};
 use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobResult};
-use crate::renderer::material::MaterialParams;
+use crate::render_settings::RendererSettings;
 use crate::renderer::state::{
-    ParsedAsset, RenderTimings, RendererEditorSnapshot, RendererProfileSnapshot, RendererSettings,
-    RendererStateSnapshot,
+    RenderTimings, RendererEditorSnapshot, RendererProfileSnapshot, RendererStateSnapshot,
 };
 use crate::scene::{
     LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectId,

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::asset::gltf::{AnimationClipSample, GltfPrimitiveInstance, LoadedGltfModel};
+use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
 use crate::camera::Camera;
 use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobQueue};
-use crate::renderer::gltf::{AnimationClipSample, GltfPrimitiveInstance, LoadedGltfModel};
-use crate::renderer::material::MaterialParams;
-use crate::renderer::state::{ParsedAsset, RendererSettings, parse_asset};
+use crate::render_settings::RendererSettings;
 use crate::scene::{
     LoadedScene, ModelAnimationClip, ModelAnimationPlayback, ModelAnimationTransition,
     ModelGroupId, ObjectId, RenderObject, SceneFile, Transform, World, load_scene,

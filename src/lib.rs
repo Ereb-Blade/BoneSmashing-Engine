@@ -1,4 +1,5 @@
 pub mod app;
+pub mod asset;
 pub mod camera;
 pub mod config;
 pub mod core;
@@ -7,15 +8,16 @@ pub mod engine;
 pub mod input;
 mod io_jobs;
 pub mod math;
+pub mod render_settings;
 pub mod renderer;
 pub mod scene;
 
 pub use engine::EngineIoJobStatus;
 pub use io_jobs::{IoJobKind, IoJobPoll, IoJobResult};
 
+pub use asset::ParsedAsset;
 pub use camera::Camera;
 pub use engine::Engine;
-pub use renderer::state::ParsedAsset;
 pub use scene::{
     LoadedScene, ModelAnimationPlayback, ObjectId, RenderObject, SceneFile, Transform, World,
 };

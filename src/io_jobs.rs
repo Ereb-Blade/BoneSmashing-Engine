@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 use std::thread;
 
-use crate::renderer::state::ParsedAsset;
+use crate::asset::{ParsedAsset, parse_asset};
 use crate::scene::{LoadedScene, load_scene};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl IoJobQueue {
         thread::Builder::new()
             .name("model-import".to_owned())
             .spawn(move || {
-                let result = crate::renderer::state::parse_asset(&worker_path);
+                let result = parse_asset(&worker_path);
                 let _ = sender.send(IoJobResult::AssetImport {
                     path: worker_path,
                     result,

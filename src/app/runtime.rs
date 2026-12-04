@@ -1,4 +1,4 @@
-use crate::renderer::gltf::GltfNodeInfo;
+use crate::asset::gltf::GltfNodeInfo;
 use crate::scene::{AnimationKeyboardControl, ModelGroupId, World};
 
 pub(crate) fn animation_controller_target_clip(

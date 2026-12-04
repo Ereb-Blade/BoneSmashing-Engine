@@ -2,8 +2,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 
 use super::GltfMaterialData;
-use crate::renderer::material;
-use crate::renderer::mesh::MAX_IMPORTED_TEXTURE_DIMENSION;
+use crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION;
 
 const MAX_IMPORTED_MIPMAP_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -275,18 +274,19 @@ pub(super) fn prepare_image_mip_levels(
         .zip(needed)
         .for_each(|(image, needed)| {
             if needed[0] && image.base_color_mip_levels.is_none() {
-                image.base_color_mip_levels = Some(material::generate_mip_levels_with_alpha(
-                    &image.rgba,
-                    image.width,
-                    image.height,
-                    true,
-                    false,
-                    true,
-                ));
+                image.base_color_mip_levels =
+                    Some(crate::asset::image::generate_mip_levels_with_alpha(
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        true,
+                        false,
+                        true,
+                    ));
             }
             if needed[1] && image.metallic_roughness_mip_levels.is_none() {
                 image.metallic_roughness_mip_levels =
-                    Some(material::generate_mip_levels_with_alpha(
+                    Some(crate::asset::image::generate_mip_levels_with_alpha(
                         &image.rgba,
                         image.width,
                         image.height,
@@ -296,17 +296,18 @@ pub(super) fn prepare_image_mip_levels(
                     ));
             }
             if needed[2] && image.normal_mip_levels.is_none() {
-                image.normal_mip_levels = Some(material::generate_mip_levels_with_alpha(
-                    &image.rgba,
-                    image.width,
-                    image.height,
-                    false,
-                    true,
-                    false,
-                ));
+                image.normal_mip_levels =
+                    Some(crate::asset::image::generate_mip_levels_with_alpha(
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        false,
+                        true,
+                        false,
+                    ));
             }
             if needed[3] && image.data_mip_levels.is_none() {
-                image.data_mip_levels = Some(material::generate_mip_levels_with_alpha(
+                image.data_mip_levels = Some(crate::asset::image::generate_mip_levels_with_alpha(
                     &image.rgba,
                     image.width,
                     image.height,
@@ -316,14 +317,15 @@ pub(super) fn prepare_image_mip_levels(
                 ));
             }
             if needed[4] && image.emissive_mip_levels.is_none() {
-                image.emissive_mip_levels = Some(material::generate_mip_levels_with_alpha(
-                    &image.rgba,
-                    image.width,
-                    image.height,
-                    true,
-                    false,
-                    false,
-                ));
+                image.emissive_mip_levels =
+                    Some(crate::asset::image::generate_mip_levels_with_alpha(
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        true,
+                        false,
+                        false,
+                    ));
             }
         });
     Ok(())

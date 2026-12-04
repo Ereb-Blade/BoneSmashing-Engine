@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 
+use crate::asset::gltf_types::{GltfAnimationInfo, GltfPrimitiveInstance};
 use crate::core::{MaterialId, MeshId};
-use crate::renderer::gltf_types::{GltfAnimationInfo, GltfPrimitiveInstance};
 
 use super::GltfPrimitiveData;
 use super::animation::{

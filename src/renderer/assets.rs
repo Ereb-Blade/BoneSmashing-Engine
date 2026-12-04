@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::core::{MATERIAL_DEFAULT, MaterialId, MeshId};
-use crate::renderer::gltf::{GltfModelData, LoadedGltfModel};
-use crate::renderer::material::{
-    MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, Material, MaterialParams,
-    generate_mip_levels_with_alpha,
+use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
+use crate::asset::image::generate_mip_levels_with_alpha;
+use crate::asset::material::{
+    MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, MaterialParams,
 };
-use crate::renderer::mesh::{Mesh, MeshData, MorphDelta, ObjModelData};
+use crate::asset::mesh::{MeshData, ObjModelData};
+use crate::core::{MATERIAL_DEFAULT, MaterialId, MeshId};
+use crate::renderer::material::Material;
+use crate::renderer::mesh::{Mesh, MorphDelta};
 use crate::scene::RenderObject;
 
 pub(crate) struct AssetUploadContext<'a> {
@@ -619,7 +621,6 @@ impl AssetUploadContext<'_> {
                     clearcoat_roughness_uv_transform: material_data.clearcoat_roughness_transform,
                     clearcoat_normal_uv_transform: material_data.clearcoat_normal_transform,
                     thickness_uv_transform: material_data.thickness_transform,
-                    ..Default::default()
                 },
                 Some(&label),
             ));
@@ -646,12 +647,6 @@ impl AssetUploadContext<'_> {
     }
 }
 
-#[derive(Debug)]
-pub enum ParsedAsset {
-    Gltf(GltfModelData),
-    Obj(ObjModelData),
-}
-
 pub enum LoadedAsset {
     Gltf(Box<LoadedGltfModel>),
     Obj(LoadedObjModel),
@@ -667,23 +662,6 @@ pub struct LoadedObjInstance {
 #[derive(Debug)]
 pub struct LoadedObjModel {
     pub instances: Vec<LoadedObjInstance>,
-}
-
-pub fn parse_asset(path: &Path) -> Result<ParsedAsset, String> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| format!("Unsupported model file: {}", path.display()))?;
-    match extension.as_str() {
-        "glb" | "gltf" => GltfModelData::load(path).map(ParsedAsset::Gltf),
-        "obj" => ObjModelData::load(path)
-            .map(ParsedAsset::Obj)
-            .map_err(|error| format!("{}: {error}", path.display())),
-        _ => Err(format!(
-            "Unsupported model format: .{extension}. Choose .glb, .gltf, or .obj"
-        )),
-    }
 }
 
 pub(crate) fn validate_obj_model(

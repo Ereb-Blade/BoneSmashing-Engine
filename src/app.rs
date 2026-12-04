@@ -13,6 +13,8 @@ use winit::{
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
+use crate::asset::ParsedAsset;
+use crate::asset::gltf::LoadedGltfModel;
 use crate::camera::{Camera, CameraController};
 use crate::config::{CAMERA_SENSITIVITY, CAMERA_SPEED};
 use crate::core::{
@@ -25,8 +27,9 @@ use crate::editor::{
 };
 use crate::engine::Engine;
 use crate::input::Input;
-use crate::renderer::gltf::LoadedGltfModel;
-use crate::renderer::state::{LoadedAsset, ParsedAsset, Renderer, RendererSettings};
+use crate::render_settings::RendererSettings;
+use crate::renderer::assets::LoadedAsset;
+use crate::renderer::state::Renderer;
 use crate::scene::{
     AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
     RenderObject, SceneFile, Transform, World, build_world,
@@ -1948,7 +1951,7 @@ mod tests {
             .join("assets")
             .join("models")
             .join("Verity.glb");
-        let mut model = crate::renderer::gltf::GltfModelData::load(&path)
+        let mut model = crate::asset::gltf::GltfModelData::load(&path)
             .unwrap()
             .into_loaded(0, 0)
             .unwrap();

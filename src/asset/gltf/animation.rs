@@ -1,10 +1,10 @@
 use glam::{Mat4, Quat, Vec3};
 
-use crate::core::{MaterialId, MeshId};
-use crate::renderer::gltf_types::{
+use crate::asset::gltf_types::{
     AnimationClipSample, GltfAnimationInfo, GltfNodeInfo, GltfPrimitiveInstance,
 };
-use crate::scene::Transform;
+use crate::core::{MaterialId, MeshId};
+use crate::math::Transform;
 
 #[cfg(test)]
 use super::hierarchy::calculate_global_transforms;

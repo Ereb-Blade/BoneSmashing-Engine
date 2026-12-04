@@ -1,16 +1,26 @@
 #![allow(clippy::too_many_arguments, clippy::items_after_test_module)]
 
-use rayon::prelude::*;
+#[cfg(test)]
+pub(crate) use crate::asset::image::generate_mip_levels;
+pub(crate) use crate::asset::image::generate_mip_levels_with_alpha;
+pub use crate::asset::material::{
+    MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, MaterialParams,
+};
 
-pub const MATERIAL_TEXTURE_SPECULAR: u32 = 1 << 0;
-pub const MATERIAL_TEXTURE_SPECULAR_COLOR: u32 = 1 << 1;
+pub struct Material {
+    pub bind_group: wgpu::BindGroup,
+    pub _params_buffer: wgpu::Buffer,
+    pub alpha_mode: u32,
+    pub params: MaterialParams,
+    pub label: String,
+}
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct MaterialParams {
-    pub base_color: [f32; 4], // Множитель цвета (тонирование)
-    pub roughness: f32,       // Шероховатость (чем меньше, тем резче блик)
-    pub metallic: f32,        // Металличность / интенсивность блика
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuMaterialParams {
+    pub base_color: [f32; 4],
+    pub roughness: f32,
+    pub metallic: f32,
     pub unlit: f32,
     pub alpha_mode: u32,
     pub alpha_cutoff: f32,
@@ -60,182 +70,61 @@ pub struct MaterialParams {
     pub clearcoat_normal_uv_transform: [[f32; 4]; 2],
 }
 
-impl Default for MaterialParams {
-    fn default() -> Self {
+impl From<MaterialParams> for GpuMaterialParams {
+    fn from(params: MaterialParams) -> Self {
         Self {
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            roughness: 0.5,
-            metallic: 0.0,
-            unlit: 0.0,
-            alpha_mode: 0,
-            alpha_cutoff: 0.5,
-            normal_scale: 0.0,
-            transmission_factor: 0.0,
-            ior: 1.5,
-            specular_factor: 1.0,
-            double_sided: 0,
-            occlusion_strength: 1.0,
-            emissive_strength: 1.0,
-            specular_color_factor: [1.0; 3],
-            base_color_tex_coord: 0,
-            metallic_roughness_tex_coord: 0,
-            normal_tex_coord: 0,
-            occlusion_tex_coord: 0,
-            emissive_tex_coord: 0,
-            emissive_factor: [0.0; 3],
-            specular_tex_coord: 0,
-            specular_color_tex_coord: 0,
-            transmission_tex_coord: 0,
-            pbr_workflow: 0,
-            texture_flags: 0,
-            thickness_factor: 0.0,
-            attenuation_distance: 0.0,
-            thickness_tex_coord: 0,
+            base_color: params.base_color,
+            roughness: params.roughness,
+            metallic: params.metallic,
+            unlit: params.unlit,
+            alpha_mode: params.alpha_mode,
+            alpha_cutoff: params.alpha_cutoff,
+            normal_scale: params.normal_scale,
+            transmission_factor: params.transmission_factor,
+            ior: params.ior,
+            specular_factor: params.specular_factor,
+            double_sided: params.double_sided,
+            occlusion_strength: params.occlusion_strength,
+            emissive_strength: params.emissive_strength,
+            specular_color_factor: params.specular_color_factor,
+            base_color_tex_coord: params.base_color_tex_coord,
+            metallic_roughness_tex_coord: params.metallic_roughness_tex_coord,
+            normal_tex_coord: params.normal_tex_coord,
+            occlusion_tex_coord: params.occlusion_tex_coord,
+            emissive_tex_coord: params.emissive_tex_coord,
+            emissive_factor: params.emissive_factor,
+            specular_tex_coord: params.specular_tex_coord,
+            specular_color_tex_coord: params.specular_color_tex_coord,
+            transmission_tex_coord: params.transmission_tex_coord,
+            pbr_workflow: params.pbr_workflow,
+            texture_flags: params.texture_flags,
+            thickness_factor: params.thickness_factor,
+            attenuation_distance: params.attenuation_distance,
+            thickness_tex_coord: params.thickness_tex_coord,
+            attenuation_color: params.attenuation_color,
+            thickness_uv_transform: params.thickness_uv_transform,
+            base_color_uv_transform: params.base_color_uv_transform,
+            metallic_roughness_uv_transform: params.metallic_roughness_uv_transform,
+            normal_uv_transform: params.normal_uv_transform,
+            occlusion_uv_transform: params.occlusion_uv_transform,
+            emissive_uv_transform: params.emissive_uv_transform,
+            specular_uv_transform: params.specular_uv_transform,
+            specular_color_uv_transform: params.specular_color_uv_transform,
+            transmission_uv_transform: params.transmission_uv_transform,
+            clearcoat_factor: params.clearcoat_factor,
+            clearcoat_roughness_factor: params.clearcoat_roughness_factor,
+            clearcoat_normal_scale: params.clearcoat_normal_scale,
+            clearcoat_tex_coord: params.clearcoat_tex_coord,
+            clearcoat_roughness_tex_coord: params.clearcoat_roughness_tex_coord,
+            clearcoat_normal_tex_coord: params.clearcoat_normal_tex_coord,
+            clearcoat_uv_transform: params.clearcoat_uv_transform,
+            clearcoat_roughness_uv_transform: params.clearcoat_roughness_uv_transform,
+            clearcoat_normal_uv_transform: params.clearcoat_normal_uv_transform,
             _volume_pad0: 0,
-            attenuation_color: [1.0; 3],
             _volume_pad1: 0,
-            thickness_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            base_color_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            metallic_roughness_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            normal_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            occlusion_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            emissive_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            specular_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            specular_color_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            transmission_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            clearcoat_factor: 0.0,
-            clearcoat_roughness_factor: 0.0,
-            clearcoat_normal_scale: 0.0,
-            clearcoat_tex_coord: 0,
-            clearcoat_roughness_tex_coord: 0,
-            clearcoat_normal_tex_coord: 0,
             _clearcoat_pad: [0; 2],
-            clearcoat_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            clearcoat_roughness_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-            clearcoat_normal_uv_transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
         }
     }
-}
-
-pub struct Material {
-    pub bind_group: wgpu::BindGroup,
-    pub _params_buffer: wgpu::Buffer,
-    pub alpha_mode: u32,
-    pub params: MaterialParams,
-    pub label: String,
-}
-
-#[cfg(test)]
-pub(crate) fn generate_mip_levels(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    is_srgb: bool,
-    is_normal_map: bool,
-) -> Vec<Vec<u8>> {
-    generate_mip_levels_with_alpha(rgba, width, height, is_srgb, is_normal_map, true)
-}
-
-pub(crate) fn generate_mip_levels_with_alpha(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    is_srgb: bool,
-    is_normal_map: bool,
-    alpha_weighted: bool,
-) -> Vec<Vec<u8>> {
-    let mut levels = vec![rgba.to_vec()];
-    let (mut source_width, mut source_height) = (width, height);
-
-    while source_width > 1 || source_height > 1 {
-        let source = levels.last().expect("base mip level is always present");
-        let target_width = (source_width / 2).max(1);
-        let target_height = (source_height / 2).max(1);
-        let mut target = vec![0; target_width as usize * target_height as usize * 4];
-
-        target
-            .par_chunks_mut(4)
-            .enumerate()
-            .for_each(|(target_index, target_pixel)| {
-                let x = (target_index as u32) % target_width;
-                let y = (target_index as u32) / target_width;
-                let mut alpha_sum = 0.0;
-                let mut color_sum = [0.0; 3];
-                let source_x_start = x as f32 * source_width as f32 / target_width as f32;
-                let source_x_end = (x + 1) as f32 * source_width as f32 / target_width as f32;
-                let source_y_start = y as f32 * source_height as f32 / target_height as f32;
-                let source_y_end = (y + 1) as f32 * source_height as f32 / target_height as f32;
-                let mut sample_weight = 0.0;
-
-                for source_y in source_y_start.floor() as u32..source_y_end.ceil() as u32 {
-                    for source_x in source_x_start.floor() as u32..source_x_end.ceil() as u32 {
-                        let overlap_x = source_x_end.min(source_x as f32 + 1.0)
-                            - source_x_start.max(source_x as f32);
-                        let overlap_y = source_y_end.min(source_y as f32 + 1.0)
-                            - source_y_start.max(source_y as f32);
-                        let weight = overlap_x * overlap_y;
-                        let source_index = ((source_y * source_width + source_x) * 4) as usize;
-                        let alpha = source[source_index + 3] as f32 / 255.0;
-                        alpha_sum += alpha * weight;
-                        for channel in 0..3 {
-                            let encoded = source[source_index + channel] as f32 / 255.0;
-                            let linear = if is_srgb {
-                                srgb_to_linear(encoded)
-                            } else {
-                                encoded
-                            };
-                            color_sum[channel] +=
-                                linear * if alpha_weighted { alpha } else { 1.0 } * weight;
-                        }
-                        sample_weight += weight;
-                    }
-                }
-                let alpha = alpha_sum / sample_weight;
-                let mut linear_color = [0.0; 3];
-                for channel in 0..3 {
-                    let color_weight = if alpha_weighted {
-                        alpha_sum
-                    } else {
-                        sample_weight
-                    };
-                    let linear = if color_weight > f32::EPSILON {
-                        color_sum[channel] / color_weight
-                    } else {
-                        0.0
-                    };
-                    linear_color[channel] = linear;
-                }
-                if is_normal_map {
-                    let normal = glam::Vec3::new(
-                        linear_color[0] * 2.0 - 1.0,
-                        linear_color[1] * 2.0 - 1.0,
-                        linear_color[2] * 2.0 - 1.0,
-                    )
-                    .normalize_or_zero();
-                    let normal = if normal.length_squared() > f32::EPSILON {
-                        normal
-                    } else {
-                        glam::Vec3::Z
-                    };
-                    linear_color = (normal * 0.5 + glam::Vec3::splat(0.5)).to_array();
-                }
-                for channel in 0..3 {
-                    let encoded = if is_srgb && !is_normal_map {
-                        linear_to_srgb(linear_color[channel])
-                    } else {
-                        linear_color[channel]
-                    };
-                    target_pixel[channel] = (encoded * 255.0).round() as u8;
-                }
-                target_pixel[3] = (alpha * 255.0).round() as u8;
-            });
-
-        levels.push(target);
-        source_width = target_width;
-        source_height = target_height;
-    }
-
-    levels
 }
 
 fn srgb_to_linear(value: f32) -> f32 {
@@ -269,32 +158,52 @@ mod tests {
 
     #[test]
     fn material_uniform_matches_wgsl_uniform_alignment() {
-        assert_eq!(std::mem::size_of::<MaterialParams>(), 576);
+        assert_eq!(std::mem::size_of::<GpuMaterialParams>(), 576);
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, specular_color_factor),
+            std::mem::offset_of!(GpuMaterialParams, specular_color_factor),
             64
         );
-        assert_eq!(std::mem::offset_of!(MaterialParams, emissive_factor), 96);
+        assert_eq!(std::mem::offset_of!(GpuMaterialParams, emissive_factor), 96);
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, thickness_uv_transform),
+            std::mem::offset_of!(GpuMaterialParams, thickness_uv_transform),
             160
         );
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, base_color_uv_transform),
+            std::mem::offset_of!(GpuMaterialParams, base_color_uv_transform),
             192
         );
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, transmission_uv_transform),
+            std::mem::offset_of!(GpuMaterialParams, transmission_uv_transform),
             416
         );
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, clearcoat_uv_transform),
+            std::mem::offset_of!(GpuMaterialParams, clearcoat_uv_transform),
             480
         );
         assert_eq!(
-            std::mem::offset_of!(MaterialParams, clearcoat_normal_uv_transform),
+            std::mem::offset_of!(GpuMaterialParams, clearcoat_normal_uv_transform),
             544
         );
+    }
+
+    #[test]
+    fn gpu_material_uniform_converts_asset_values_and_initializes_padding() {
+        let params = MaterialParams {
+            roughness: 0.25,
+            thickness_factor: 0.75,
+            attenuation_color: [0.2, 0.4, 0.6],
+            clearcoat_factor: 0.9,
+            ..MaterialParams::default()
+        };
+        let uniform = GpuMaterialParams::from(params);
+
+        assert_eq!(uniform.roughness, params.roughness);
+        assert_eq!(uniform.thickness_factor, params.thickness_factor);
+        assert_eq!(uniform.attenuation_color, params.attenuation_color);
+        assert_eq!(uniform.clearcoat_factor, params.clearcoat_factor);
+        assert_eq!(uniform._volume_pad0, 0);
+        assert_eq!(uniform._volume_pad1, 0);
+        assert_eq!(uniform._clearcoat_pad, [0; 2]);
     }
 
     #[test]
@@ -787,7 +696,7 @@ impl Material {
         use wgpu::util::DeviceExt;
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: label.map(|name| format!("{name}_params_buffer")).as_deref(),
-            contents: bytemuck::bytes_of(&params),
+            contents: bytemuck::bytes_of(&GpuMaterialParams::from(params)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 

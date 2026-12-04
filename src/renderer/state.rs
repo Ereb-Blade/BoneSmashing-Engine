@@ -17,13 +17,15 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
+use crate::asset::material::MaterialParams;
+use crate::asset::mesh::{MeshData, ObjModelData};
+pub use crate::asset::{ParsedAsset, parse_asset};
 use crate::camera::{Camera, CameraUniform};
 use crate::config::Z_NEAR;
 use crate::core::{MaterialId, MeshId};
-use crate::renderer::assets::{AssetUploadContext, remap_retained_assets};
-#[allow(unused_imports)]
-pub use crate::renderer::assets::{
-    LoadedAsset, LoadedObjInstance, LoadedObjModel, ParsedAsset, parse_asset,
+use crate::renderer::assets::{
+    AssetUploadContext, LoadedAsset, LoadedObjModel, remap_retained_assets,
 };
 use crate::renderer::batching::{
     DrawBatch, InstanceRaw, ShadowBatch, TransparentObject, rebuild_draw_batches,
@@ -39,9 +41,8 @@ use crate::renderer::culling::{object_in_view, sphere_in_view, spotlight_shadow_
 use crate::renderer::environment::{
     Environment, EnvironmentLoadState, create_environment_bind_group, persisted_environment_path,
 };
-use crate::renderer::gltf::{GltfModelData, LoadedGltfModel};
-use crate::renderer::material::{Material, MaterialParams};
-use crate::renderer::mesh::{Mesh, MeshData, MorphDelta, ObjModelData};
+use crate::renderer::material::{GpuMaterialParams, Material};
+use crate::renderer::mesh::{Mesh, MorphDelta};
 use crate::renderer::pipeline::{HDR_FORMAT, RenderPipelineBundle};
 use crate::renderer::resources::*;
 use crate::renderer::timing::*;
@@ -1258,8 +1259,11 @@ impl Renderer {
     pub fn set_material_params(&mut self, index: usize, params: MaterialParams) {
         if let Some(material) = self.materials.get_mut(index) {
             if material.params != params {
-                self.queue
-                    .write_buffer(&material._params_buffer, 0, bytemuck::bytes_of(&params));
+                self.queue.write_buffer(
+                    &material._params_buffer,
+                    0,
+                    bytemuck::bytes_of(&GpuMaterialParams::from(params)),
+                );
                 material.alpha_mode = params.alpha_mode;
                 material.params = params;
                 self.shadow_cache_valid = false;

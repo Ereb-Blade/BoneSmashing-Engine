@@ -1,5 +1,6 @@
-use crate::renderer::material::MaterialParams;
-use crate::renderer::state::{RenderTimings, RendererSettings};
+use crate::asset::MaterialParams;
+use crate::render_settings::RendererSettings;
+use crate::renderer::state::RenderTimings;
 
 use super::super::ProfileCapture;
 

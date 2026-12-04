@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::renderer::mesh::{
+use crate::asset::mesh::{
     MeshData, MorphTargetData, SkinVertex, UvSetsVertex, Vertex, calculate_normals,
     calculate_tangents, calculate_tangents_with_uv,
 };

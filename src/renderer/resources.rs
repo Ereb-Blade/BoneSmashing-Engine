@@ -234,6 +234,9 @@ pub(crate) fn create_shared_bind_group(
     camera_buffer: &wgpu::Buffer,
     light_buffer: &wgpu::Buffer,
     skin_buffer: &wgpu::Buffer,
+    morph_delta_buffer: &wgpu::Buffer,
+    morph_weight_buffer: &wgpu::Buffer,
+    instance_buffer: &wgpu::Buffer,
     shadow_matrix_buffer: &wgpu::Buffer,
     shadow_view: &wgpu::TextureView,
     spot_shadow_matrix_buffer: &wgpu::Buffer,
@@ -276,6 +279,18 @@ pub(crate) fn create_shared_bind_group(
                 binding: 7,
                 resource: wgpu::BindingResource::TextureView(spot_shadow_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: morph_delta_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: morph_weight_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: instance_buffer.as_entire_binding(),
+            },
         ],
     })
 }
@@ -284,6 +299,9 @@ pub(crate) fn create_shadow_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     skin_buffer: &wgpu::Buffer,
+    morph_delta_buffer: &wgpu::Buffer,
+    morph_weight_buffer: &wgpu::Buffer,
+    instance_buffer: &wgpu::Buffer,
     shadow_matrix_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -297,6 +315,18 @@ pub(crate) fn create_shadow_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: shadow_matrix_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: morph_delta_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: morph_weight_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: instance_buffer.as_entire_binding(),
             },
         ],
     })

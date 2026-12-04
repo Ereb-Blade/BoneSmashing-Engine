@@ -11,6 +11,8 @@ pub(crate) struct InstanceRaw {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 3],
     skin_info: [u32; 2],
+    _padding: [u32; 2],
+    morph_info: [u32; 4],
 }
 
 impl InstanceRaw {
@@ -25,7 +27,17 @@ impl InstanceRaw {
         13 => Uint32x2,
     ];
 
+    #[cfg(test)]
     pub(crate) fn from_model(model: Mat4, skin_offset: u32, skin_count: u32) -> Self {
+        Self::from_model_with_morph(model, skin_offset, skin_count, [0; 4])
+    }
+
+    pub(crate) fn from_model_with_morph(
+        model: Mat4,
+        skin_offset: u32,
+        skin_count: u32,
+        morph_info: [u32; 4],
+    ) -> Self {
         let normal = crate::math::compute_normal_matrix(model).to_cols_array_2d();
         Self {
             model: model.to_cols_array_2d(),
@@ -35,6 +47,8 @@ impl InstanceRaw {
                 [normal[2][0], normal[2][1], normal[2][2], 0.0],
             ],
             skin_info: [skin_offset, skin_count],
+            _padding: [0; 2],
+            morph_info,
         }
     }
 
@@ -44,6 +58,11 @@ impl InstanceRaw {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &Self::ATTRIBS,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn morph_info(&self) -> [u32; 4] {
+        self.morph_info
     }
 }
 
@@ -103,4 +122,45 @@ pub(crate) fn rebuild_draw_batches(
         draw_batches,
         shadow_draw_batches,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn morph_metadata_keeps_the_storage_layout_aligned() {
+        let instance = InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 3, 4, [12, 5, 24, 6]);
+
+        assert_eq!(instance.morph_info(), [12, 5, 24, 6]);
+        assert_eq!(std::mem::size_of::<InstanceRaw>(), 144);
+        assert_eq!(std::mem::align_of::<InstanceRaw>(), 4);
+    }
+
+    #[test]
+    fn instances_with_different_morph_weights_share_the_same_draw_batch() {
+        let mesh_id = MeshId(7);
+        let material_id = MaterialId(3);
+        let instances = vec![
+            InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 0, 0, [10, 2, 0, 3]),
+            InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 0, 0, [10, 2, 2, 3]),
+        ];
+        let batches = HashMap::from([((mesh_id, material_id), instances)]);
+
+        let (all_instances, _, draw_batches, _) =
+            rebuild_draw_batches(&batches, &HashMap::new(), &[], false);
+
+        assert_eq!(draw_batches, [(mesh_id, material_id, 0..2, false)]);
+        assert_eq!(all_instances[0].morph_info(), [10, 2, 0, 3]);
+        assert_eq!(all_instances[1].morph_info(), [10, 2, 2, 3]);
+    }
+
+    #[test]
+    fn morph_metadata_and_skin_range_coexist_in_the_instance_storage_layout() {
+        let instance = InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 5, 2, [17, 3, 9, 4]);
+
+        assert_eq!(instance.skin_info, [5, 2]);
+        assert_eq!(instance.morph_info(), [17, 3, 9, 4]);
+    }
 }

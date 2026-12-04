@@ -7,7 +7,7 @@ use crate::renderer::material::{
     MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, Material, MaterialParams,
     generate_mip_levels_with_alpha,
 };
-use crate::renderer::mesh::{Mesh, MeshData, ObjModelData};
+use crate::renderer::mesh::{Mesh, MeshData, MorphDelta, ObjModelData};
 use crate::scene::RenderObject;
 
 pub(crate) struct AssetUploadContext<'a> {
@@ -16,9 +16,31 @@ pub(crate) struct AssetUploadContext<'a> {
     pub(crate) texture_bind_group_layout: &'a wgpu::BindGroupLayout,
     pub(crate) meshes: &'a mut Vec<Mesh>,
     pub(crate) materials: &'a mut Vec<Material>,
+    pub(crate) morph_delta_record_count: &'a mut usize,
 }
 
 impl AssetUploadContext<'_> {
+    fn push_mesh(&mut self, mut mesh: Mesh) -> Result<MeshId, String> {
+        u32::try_from(mesh.morph_target_count())
+            .map_err(|_| "mesh morph target count exceeds the GPU index range".to_owned())?;
+        let offset = u32::try_from(*self.morph_delta_record_count)
+            .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
+        let record_count = mesh
+            .morph_target_record_count()
+            .ok_or_else(|| "morph target vertex count overflows address space".to_owned())?;
+        let next_record_count = self
+            .morph_delta_record_count
+            .checked_add(record_count)
+            .ok_or_else(|| "morph target data size overflows address space".to_owned())?;
+        u32::try_from(next_record_count)
+            .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
+        mesh.set_morph_target_offset(offset);
+        let mesh_id = MeshId(self.meshes.len());
+        self.meshes.push(mesh);
+        *self.morph_delta_record_count = next_record_count;
+        Ok(mesh_id)
+    }
+
     pub(crate) fn upload_obj_mesh(
         &mut self,
         mesh_data: MeshData,
@@ -34,15 +56,13 @@ impl AssetUploadContext<'_> {
             ));
         }
 
-        let id = MeshId(self.meshes.len());
         let label = path.file_stem().and_then(|name| name.to_str());
-        self.meshes.push(Mesh::from_slices(
+        self.push_mesh(Mesh::from_slices(
             self.device,
             &mesh_data.vertices,
             &mesh_data.indices,
             label,
-        ));
-        Ok(id)
+        ))
     }
 
     pub(crate) fn upload_obj_model(
@@ -158,7 +178,6 @@ impl AssetUploadContext<'_> {
 
         let mut instances = Vec::with_capacity(model.primitives.len());
         for primitive in model.primitives {
-            let mesh_id = MeshId(self.meshes.len());
             let label = if primitive.name.is_empty() {
                 path.file_stem()
                     .and_then(|name| name.to_str())
@@ -173,11 +192,11 @@ impl AssetUploadContext<'_> {
                     primitive.name
                 )
             };
-            self.meshes.push(Mesh::from_mesh_data(
+            let mesh_id = self.push_mesh(Mesh::from_mesh_data(
                 self.device,
                 &primitive.mesh,
                 Some(&label),
-            ));
+            ))?;
             instances.push(LoadedObjInstance {
                 name: label,
                 mesh_id,
@@ -197,6 +216,86 @@ impl AssetUploadContext<'_> {
         path: &Path,
     ) -> Result<LoadedGltfModel, String> {
         let limits = self.device.limits();
+        let mut added_morph_records = 0_usize;
+        for (index, primitive) in model.primitives.iter().enumerate() {
+            let vertex_count = primitive.mesh.vertices.len();
+            u32::try_from(primitive.mesh.morph_targets.len()).map_err(|_| {
+                format!(
+                    "{}: primitive {index} morph target count exceeds the GPU index range",
+                    path.display()
+                )
+            })?;
+            for (target_index, target) in primitive.mesh.morph_targets.iter().enumerate() {
+                if target.positions.len() != vertex_count
+                    || target
+                        .normals
+                        .as_ref()
+                        .is_some_and(|values| values.len() != vertex_count)
+                    || target
+                        .tangents
+                        .as_ref()
+                        .is_some_and(|values| values.len() != vertex_count)
+                {
+                    return Err(format!(
+                        "{}: primitive {index} morph target {target_index} does not match the mesh vertex count",
+                        path.display()
+                    ));
+                }
+            }
+            let primitive_records = primitive
+                .mesh
+                .morph_targets
+                .len()
+                .checked_mul(vertex_count)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: primitive {index} morph target data size overflows address space",
+                        path.display()
+                    )
+                })?;
+            added_morph_records = added_morph_records
+                .checked_add(primitive_records)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: imported morph target data size overflows address space",
+                        path.display()
+                    )
+                })?;
+        }
+        let required_morph_records = self
+            .morph_delta_record_count
+            .checked_add(added_morph_records)
+            .ok_or_else(|| {
+                format!(
+                    "{}: total morph target data size overflows address space",
+                    path.display()
+                )
+            })?;
+        u32::try_from(required_morph_records).map_err(|_| {
+            format!(
+                "{}: morph target data exceeds the GPU index range",
+                path.display()
+            )
+        })?;
+        let morph_bytes = (required_morph_records as u64)
+            .checked_mul(std::mem::size_of::<MorphDelta>() as u64)
+            .ok_or_else(|| {
+                format!(
+                    "{}: morph target GPU buffer size overflows u64",
+                    path.display()
+                )
+            })?;
+        if morph_bytes > limits.max_storage_buffer_binding_size as u64
+            || morph_bytes > limits.max_buffer_size
+        {
+            return Err(format!(
+                "{}: morph target data needs {morph_bytes} bytes for {required_morph_records} vertex deltas ({} new records); adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                path.display(),
+                added_morph_records,
+                limits.max_storage_buffer_binding_size,
+                limits.max_buffer_size
+            ));
+        }
         model
             .limit_texture_dimensions(limits.max_texture_dimension_2d)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -534,11 +633,11 @@ impl AssetUploadContext<'_> {
                     .and_then(|name| name.to_str())
                     .unwrap_or("gltf")
             );
-            self.meshes.push(Mesh::from_mesh_data(
+            self.push_mesh(Mesh::from_mesh_data(
                 self.device,
                 &primitive.mesh,
                 Some(&label),
-            ));
+            ))?;
         }
 
         model

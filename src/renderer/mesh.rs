@@ -30,6 +30,14 @@ pub struct MorphTargetData {
     pub tangents: Option<Vec<[f32; 3]>>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MorphDelta {
+    pub(crate) position: [f32; 4],
+    pub(crate) normal: [f32; 4],
+    pub(crate) tangent: [f32; 4],
+}
+
 #[derive(Debug)]
 pub struct ObjTextureData {
     pub width: u32,
@@ -666,9 +674,53 @@ pub struct Mesh {
     pub num_indices: u32,
     pub bounds_center: Vec3,
     pub bounds_radius: f32,
-    base_vertices: Vec<Vertex>,
-    base_tangents: Vec<[f32; 4]>,
+    vertex_count: u32,
+    morph_target_offset: u32,
     morph_targets: Vec<MorphTargetData>,
+}
+
+pub(crate) fn pack_morph_targets(
+    targets: &[MorphTargetData],
+    vertex_count: usize,
+) -> Result<Vec<MorphDelta>, String> {
+    let record_count = targets
+        .len()
+        .checked_mul(vertex_count)
+        .ok_or_else(|| "morph target vertex count overflows address space".to_owned())?;
+    let mut deltas = Vec::with_capacity(record_count);
+    for (target_index, target) in targets.iter().enumerate() {
+        if target.positions.len() != vertex_count
+            || target
+                .normals
+                .as_ref()
+                .is_some_and(|values| values.len() != vertex_count)
+            || target
+                .tangents
+                .as_ref()
+                .is_some_and(|values| values.len() != vertex_count)
+        {
+            return Err(format!(
+                "morph target {target_index} does not match the mesh vertex count"
+            ));
+        }
+        for vertex_index in 0..vertex_count {
+            let position = target.positions[vertex_index];
+            let normal = target
+                .normals
+                .as_ref()
+                .map_or([0.0; 3], |values| values[vertex_index]);
+            let tangent = target
+                .tangents
+                .as_ref()
+                .map_or([0.0; 3], |values| values[vertex_index]);
+            deltas.push(MorphDelta {
+                position: [position[0], position[1], position[2], 0.0],
+                normal: [normal[0], normal[1], normal[2], 0.0],
+                tangent: [tangent[0], tangent[1], tangent[2], 0.0],
+            });
+        }
+    }
+    Ok(deltas)
 }
 
 impl Mesh {
@@ -779,85 +831,40 @@ impl Mesh {
             num_indices: indices.len() as u32,
             bounds_center,
             bounds_radius,
-            base_vertices: vertices.to_vec(),
-            base_tangents: tangent_vertices.iter().map(|tangent| tangent.0).collect(),
+            vertex_count: vertices.len() as u32,
+            morph_target_offset: 0,
             morph_targets: Vec::new(),
         }
     }
 
-    pub fn update_morph_weights(&mut self, queue: &wgpu::Queue, weights: &[f32]) {
-        if self.morph_targets.is_empty() {
-            return;
-        }
+    pub(crate) fn set_morph_target_offset(&mut self, offset: u32) {
+        self.morph_target_offset = offset;
+    }
 
-        let mut vertices = self.base_vertices.clone();
-        let mut tangents = self.base_tangents.clone();
-        for (target_index, target) in self.morph_targets.iter().enumerate() {
-            let weight = weights
-                .get(target_index)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(-1000.0, 1000.0);
-            if weight == 0.0 {
-                continue;
-            }
-            for (index, vertex) in vertices.iter_mut().enumerate() {
-                if let Some(displacement) = target.positions.get(index) {
-                    vertex.position[0] += displacement[0] * weight;
-                    vertex.position[1] += displacement[1] * weight;
-                    vertex.position[2] += displacement[2] * weight;
-                }
-                if let Some(normal_displacements) = target.normals.as_ref()
-                    && let Some(displacement) = normal_displacements.get(index)
-                {
-                    vertex.normal[0] += displacement[0] * weight;
-                    vertex.normal[1] += displacement[1] * weight;
-                    vertex.normal[2] += displacement[2] * weight;
-                }
-                if let Some(tangent_displacements) = target.tangents.as_ref()
-                    && let Some(displacement) = tangent_displacements.get(index)
-                    && let Some(tangent) = tangents.get_mut(index)
-                {
-                    tangent[0] += displacement[0] * weight;
-                    tangent[1] += displacement[1] * weight;
-                    tangent[2] += displacement[2] * weight;
-                }
-            }
-        }
+    pub(crate) fn morph_target_count(&self) -> usize {
+        self.morph_targets.len()
+    }
 
-        for vertex in &mut vertices {
-            let normal = Vec3::from_array(vertex.normal);
-            if normal.length_squared() > f32::EPSILON {
-                let normalized = normal.normalize();
-                vertex.normal = normalized.to_array();
-            } else {
-                vertex.normal = [0.0, 1.0, 0.0];
-            }
-        }
+    pub(crate) fn morph_target_record_count(&self) -> Option<usize> {
+        self.morph_targets
+            .len()
+            .checked_mul(self.vertex_count as usize)
+    }
 
-        if !vertices.is_empty() {
-            let mut min = Vec3::splat(f32::MAX);
-            let mut max = Vec3::splat(f32::MIN);
-            for vertex in &vertices {
-                let position = Vec3::from_array(vertex.position);
-                min = min.min(position);
-                max = max.max(position);
-            }
-            self.bounds_center = (min + max) * 0.5;
-            self.bounds_radius = vertices
-                .iter()
-                .map(|vertex| Vec3::from_array(vertex.position).distance(self.bounds_center))
-                .fold(0.0_f32, f32::max);
-        }
+    pub(crate) fn morph_target_offset(&self) -> u32 {
+        self.morph_target_offset
+    }
 
-        let tangent_vertices: Vec<TangentVertex> =
-            tangents.iter().copied().map(TangentVertex).collect();
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        queue.write_buffer(
-            &self.tangent_buffer,
-            0,
-            bytemuck::cast_slice(&tangent_vertices),
-        );
+    pub(crate) fn vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
+    pub(crate) fn append_morph_deltas(&self, output: &mut Vec<MorphDelta>) -> Result<(), String> {
+        output.extend(pack_morph_targets(
+            &self.morph_targets,
+            self.vertex_count as usize,
+        )?);
+        Ok(())
     }
 
     pub fn cube(device: &wgpu::Device) -> Self {
@@ -1107,6 +1114,63 @@ pub const CUBE_INDICES: &[u32] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_all_morph_targets_in_source_vertex_order() {
+        let targets = [
+            MorphTargetData {
+                name: "position".to_owned(),
+                positions: [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]].to_vec(),
+                normals: None,
+                tangents: None,
+            },
+            MorphTargetData {
+                name: "normal-tangent".to_owned(),
+                positions: [[0.0, 1.0, 0.0], [0.0, 2.0, 0.0]].to_vec(),
+                normals: Some([[0.0, 0.0, 1.0], [0.0, 0.0, 2.0]].to_vec()),
+                tangents: Some([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]].to_vec()),
+            },
+        ];
+
+        let packed = pack_morph_targets(&targets, 2).unwrap();
+
+        assert_eq!(packed.len(), 4);
+        assert_eq!(packed[0].position, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(packed[1].position, [2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(packed[0].normal, [0.0; 4]);
+        assert_eq!(packed[2].position, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(packed[3].normal, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(packed[3].tangent, [2.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn indexed_vertex_values_select_the_matching_morph_delta() {
+        let target = MorphTargetData {
+            name: "indexed".to_owned(),
+            positions: [[10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [30.0, 0.0, 0.0]].to_vec(),
+            normals: None,
+            tangents: None,
+        };
+        let indices = [2_u32, 0, 1];
+        let packed = pack_morph_targets(&[target], 3).unwrap();
+
+        assert_eq!(packed[indices[0] as usize].position[0], 30.0);
+        assert_eq!(packed[indices[1] as usize].position[0], 10.0);
+        assert_eq!(packed[indices[2] as usize].position[0], 20.0);
+    }
+
+    #[test]
+    fn rejects_morph_channels_that_do_not_match_mesh_vertices() {
+        let target = MorphTargetData {
+            name: "invalid".to_owned(),
+            positions: [[1.0, 0.0, 0.0]].to_vec(),
+            normals: None,
+            tangents: None,
+        };
+
+        assert!(pack_morph_targets(&[target], 2).is_err());
+        assert!(pack_morph_targets(&[], 3).unwrap().is_empty());
+    }
 
     fn triangle_model(name: &str) -> tobj::Model {
         let mesh = tobj::Mesh {

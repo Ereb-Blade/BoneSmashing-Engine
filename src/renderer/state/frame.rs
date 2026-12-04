@@ -18,13 +18,6 @@ impl Renderer {
     ) -> Option<PreparedFrame> {
         self.timings.ui_cpu_ms = ui_cpu_ms;
         let objects = world.objects();
-        for object in objects {
-            if !object.morph_weights().is_empty()
-                && let Some(mesh) = self.meshes.get_mut(object.mesh_id.0)
-            {
-                mesh.update_morph_weights(&self.queue, object.morph_weights());
-            }
-        }
         let scene_started = Instant::now();
         let light_uniform = build_light_uniform(self.settings, world);
         self.queue
@@ -41,10 +34,11 @@ impl Renderer {
             instances.clear();
         }
         self.shadow_bounds.clear();
-        let mut has_skinned_shadow_object = false;
+        let mut has_deformed_shadow_object = false;
         self.transparent_objects.clear();
         self.skin_matrices.clear();
         self.skin_matrices.push(Mat4::IDENTITY);
+        self.morph_weights.clear();
         self.object_model_matrices.clear();
         let transform_started = Instant::now();
         for (object_index, object) in objects.iter().enumerate() {
@@ -74,13 +68,22 @@ impl Renderer {
             let bounds = mesh.map(|mesh| (mesh.bounds_center, mesh.bounds_radius));
             let skin_matrices = obj.skin_matrices();
             let is_skinned = !skin_matrices.is_empty();
-            let world_bounds = if is_skinned {
+            let has_morph_targets = mesh.is_some_and(|mesh| {
+                mesh.morph_target_count() > 0
+                    && obj
+                        .morph_weights()
+                        .iter()
+                        .take(mesh.morph_target_count())
+                        .any(|weight| *weight != 0.0)
+            });
+            let has_deformation = is_skinned || has_morph_targets;
+            let world_bounds = if has_deformation {
                 None
             } else {
                 object_world_sphere(bounds, model_matrix)
             };
             let camera_visible =
-                object_visible_in_frustum(world_bounds, is_skinned, view_frustum.as_ref());
+                object_visible_in_frustum(world_bounds, has_deformation, view_frustum.as_ref());
             let material = self.materials.get(obj.material_id.0);
             let is_transparent = material.is_some_and(|material| {
                 is_transparent_material(material.alpha_mode, material.params.transmission_factor)
@@ -93,8 +96,8 @@ impl Renderer {
                 continue;
             }
             if casts_shadow {
-                if is_skinned {
-                    has_skinned_shadow_object = true;
+                if has_deformation {
+                    has_deformed_shadow_object = true;
                 } else if let Some(world_bounds) = world_bounds {
                     self.shadow_bounds.push(world_bounds);
                 }
@@ -107,8 +110,28 @@ impl Renderer {
                 eprintln!("Не удалось отрисовать объект: слишком большой скелет");
                 continue;
             };
+            let morph_info = match mesh.map_or(Ok([0; 4]), |mesh| {
+                append_instance_morph_weights(
+                    &mut self.morph_weights,
+                    obj.morph_weights(),
+                    mesh.morph_target_offset(),
+                    mesh.morph_target_count(),
+                    mesh.vertex_count(),
+                )
+            }) {
+                Ok(morph_info) => morph_info,
+                Err(error) => {
+                    eprintln!("Не удалось отрисовать объект: {error}");
+                    continue;
+                }
+            };
             self.skin_matrices.extend_from_slice(skin_matrices);
-            let instance = InstanceRaw::from_model(model_matrix, skin_offset, skin_count);
+            let instance = InstanceRaw::from_model_with_morph(
+                model_matrix,
+                skin_offset,
+                skin_count,
+                morph_info,
+            );
             if camera_visible
                 && mesh.is_some()
                 && world
@@ -243,12 +266,15 @@ impl Renderer {
         self.timings.active_instances = visible_instance_count;
         self.timings.draw_prep_cpu_ms = draw_prep_started.elapsed().as_secs_f32() * 1000.0;
 
+        let limits = self.device.limits();
+        let max_storage_binding_size = limits.max_storage_buffer_binding_size as usize;
+        let mut bind_groups_changed = false;
         let skin_buffer_bytes = self.skin_matrices.len() * std::mem::size_of::<Mat4>();
-        let max_storage_binding_size =
-            self.device.limits().max_storage_buffer_binding_size as usize;
-        if skin_buffer_bytes > max_storage_binding_size {
+        let max_storage_bytes = max_storage_binding_size.min(limits.max_buffer_size as usize);
+        if skin_buffer_bytes > max_storage_bytes {
             eprintln!(
-                "Не удалось отрисовать кадр: буфер матриц скелетов превышает лимит устройства ({max_storage_binding_size} байт)"
+                "Не удалось отрисовать кадр: буфер матриц скелетов требует {skin_buffer_bytes} байт; лимиты adapter: max_storage_buffer_binding_size={} bytes, max_buffer_size={} bytes",
+                limits.max_storage_buffer_binding_size, limits.max_buffer_size
             );
             return None;
         }
@@ -258,39 +284,14 @@ impl Renderer {
                 .len()
                 .checked_next_power_of_two()
                 .unwrap_or(self.skin_matrices.len())
-                .min(max_storage_binding_size / std::mem::size_of::<Mat4>());
+                .min(max_storage_bytes / std::mem::size_of::<Mat4>());
             self.skin_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skin matrix buffer"),
                 size: (self.skin_matrix_capacity * std::mem::size_of::<Mat4>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.shared_bind_group = create_shared_bind_group(
-                &self.device,
-                &self.shared_bind_group_layout,
-                &self.camera_buffer,
-                &self._light_buffer,
-                &self.skin_buffer,
-                &self.shadow_matrix_buffer,
-                &self.shadow_view,
-                &self.spot_shadow_matrix_buffer,
-                &self.spot_shadow_view,
-                &self.shadow_sampler,
-            );
-            self.shadow_shared_bind_group = create_shadow_bind_group(
-                &self.device,
-                &self.shadow_bind_group_layout,
-                &self.skin_buffer,
-                &self.shadow_matrix_buffer,
-            );
-            self.spot_shadow_render_bind_groups = std::array::from_fn(|slot| {
-                create_shadow_bind_group(
-                    &self.device,
-                    &self.shadow_bind_group_layout,
-                    &self.skin_buffer,
-                    &self.spot_shadow_render_matrix_buffers[slot],
-                )
-            });
+            bind_groups_changed = true;
         }
         self.queue.write_buffer(
             &self.skin_buffer,
@@ -298,19 +299,84 @@ impl Renderer {
             bytemuck::cast_slice(&self.skin_matrices),
         );
 
+        let morph_weight_capacity_limit = (limits.max_storage_buffer_binding_size as u64)
+            .min(limits.max_buffer_size)
+            .checked_div(std::mem::size_of::<f32>() as u64)
+            .and_then(|capacity| usize::try_from(capacity).ok());
+        let Some(morph_weight_capacity_limit) = morph_weight_capacity_limit else {
+            eprintln!(
+                "Не удалось отрисовать кадр: adapter morph weight capacity exceeds address space"
+            );
+            return None;
+        };
+        let required_morph_weights = self.morph_weights.len().max(1);
+        if required_morph_weights > morph_weight_capacity_limit {
+            eprintln!(
+                "Не удалось отрисовать кадр: morph weights need {} bytes for {} values; adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                self.morph_weights.len() * std::mem::size_of::<f32>(),
+                self.morph_weights.len(),
+                limits.max_storage_buffer_binding_size,
+                limits.max_buffer_size
+            );
+            if bind_groups_changed {
+                self.rebuild_shared_bind_groups();
+            }
+            return None;
+        }
+        if required_morph_weights > self.morph_weight_capacity {
+            self.morph_weight_capacity = required_morph_weights
+                .checked_next_power_of_two()
+                .unwrap_or(required_morph_weights)
+                .min(morph_weight_capacity_limit);
+            self.morph_weight_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("morph weight buffer"),
+                size: (self.morph_weight_capacity * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            bind_groups_changed = true;
+        }
+        if !self.morph_weights.is_empty() {
+            self.queue.write_buffer(
+                &self.morph_weight_buffer,
+                0,
+                bytemuck::cast_slice(&self.morph_weights),
+            );
+        }
+
         if self.all_instances.len() > self.instance_capacity {
+            let instance_size = std::mem::size_of::<InstanceRaw>();
+            let max_instance_capacity = (limits.max_storage_buffer_binding_size as usize)
+                .min((limits.max_buffer_size / instance_size as u64) as usize);
+            if self.all_instances.len() > max_instance_capacity {
+                eprintln!(
+                    "Не удалось отрисовать кадр: instance data needs {} bytes for {} instances; adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                    self.all_instances.len() * instance_size,
+                    self.all_instances.len(),
+                    limits.max_storage_buffer_binding_size,
+                    limits.max_buffer_size
+                );
+                if bind_groups_changed {
+                    self.rebuild_shared_bind_groups();
+                }
+                return None;
+            }
             self.instance_capacity = self
                 .all_instances
                 .len()
                 .checked_next_power_of_two()
-                .unwrap_or(self.all_instances.len());
+                .unwrap_or(self.all_instances.len())
+                .min(max_instance_capacity);
             self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance buffer"),
                 size: (self.instance_capacity * std::mem::size_of::<InstanceRaw>())
                     as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            bind_groups_changed = true;
         }
 
         if !self.all_instances.is_empty() {
@@ -322,7 +388,7 @@ impl Renderer {
         }
 
         let key_direction = self.settings.key_light_direction();
-        let shadow_matrix = if has_skinned_shadow_object {
+        let shadow_matrix = if has_deformed_shadow_object {
             directional_shadow_matrix(key_direction)
         } else {
             directional_shadow_matrix_for_bounds(key_direction, &self.shadow_bounds)
@@ -335,6 +401,7 @@ impl Renderer {
         let shadow_content_changed = !self.shadow_content_cache_valid
             || self.cached_shadow_instances != self.shadow_instances
             || self.cached_shadow_skin_matrices != self.skin_matrices
+            || self.cached_shadow_morph_weights != self.morph_weights
             || self.shadow_draw_batches != self.cached_shadow_batches;
         if !self.settings.shadows_enabled {
             self.shadow_cache_valid = false;
@@ -357,18 +424,39 @@ impl Renderer {
             render_directional_shadow || render_spot_shadows.iter().any(|render| *render);
         if render_any_shadow {
             if self.shadow_instances.len() > self.shadow_instance_capacity {
+                let instance_size = std::mem::size_of::<InstanceRaw>();
+                let max_shadow_capacity = (limits.max_storage_buffer_binding_size as usize)
+                    .min((limits.max_buffer_size / instance_size as u64) as usize);
+                if self.shadow_instances.len() > max_shadow_capacity {
+                    eprintln!(
+                        "Не удалось отрисовать кадр: shadow instance data needs {} bytes for {} instances; adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                        self.shadow_instances.len() * instance_size,
+                        self.shadow_instances.len(),
+                        limits.max_storage_buffer_binding_size,
+                        limits.max_buffer_size
+                    );
+                    if bind_groups_changed {
+                        self.rebuild_shared_bind_groups();
+                    }
+                    return None;
+                }
                 self.shadow_instance_capacity = self
                     .shadow_instances
                     .len()
                     .checked_next_power_of_two()
                     .unwrap_or(self.shadow_instances.len());
+                self.shadow_instance_capacity =
+                    self.shadow_instance_capacity.min(max_shadow_capacity);
                 self.shadow_instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("shadow instance buffer"),
                     size: (self.shadow_instance_capacity * std::mem::size_of::<InstanceRaw>())
                         as wgpu::BufferAddress,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                bind_groups_changed = true;
             }
             if !self.shadow_instances.is_empty() {
                 self.queue.write_buffer(
@@ -379,6 +467,10 @@ impl Renderer {
             }
         }
 
+        if bind_groups_changed {
+            self.rebuild_shared_bind_groups();
+        }
+
         self.timings.scene_cpu_ms = scene_started.elapsed().as_secs_f32() * 1000.0;
         Some(PreparedFrame {
             shadow_matrix,
@@ -387,5 +479,86 @@ impl Renderer {
             render_spot_shadows,
             render_any_shadow,
         })
+    }
+}
+
+fn append_instance_morph_weights(
+    packed_weights: &mut Vec<f32>,
+    weights: &[f32],
+    morph_target_offset: u32,
+    target_count: usize,
+    vertex_count: u32,
+) -> Result<[u32; 4], String> {
+    if target_count == 0 || weights.is_empty() {
+        return Ok([0; 4]);
+    }
+
+    let mut has_nonzero_weight = false;
+    for target_index in 0..target_count {
+        let weight = weights.get(target_index).copied().unwrap_or(0.0);
+        if !weight.is_finite() {
+            return Err("morph weights contain a non-finite value".to_owned());
+        }
+        has_nonzero_weight |= weight != 0.0;
+    }
+    if !has_nonzero_weight {
+        return Ok([0; 4]);
+    }
+
+    let target_count = u32::try_from(target_count)
+        .map_err(|_| "mesh morph target count exceeds the GPU index range".to_owned())?;
+    let weight_offset = u32::try_from(packed_weights.len())
+        .map_err(|_| "packed morph weights exceed the GPU index range".to_owned())?;
+    for target_index in 0..target_count as usize {
+        packed_weights.push(
+            weights
+                .get(target_index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-1000.0, 1000.0),
+        );
+    }
+
+    Ok([
+        morph_target_offset,
+        target_count,
+        weight_offset,
+        vertex_count,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packs_different_weights_for_instances_of_the_same_mesh() {
+        let mut packed = Vec::new();
+        let first =
+            append_instance_morph_weights(&mut packed, &[0.25, 0.5, -0.75], 12, 3, 4).unwrap();
+        let second =
+            append_instance_morph_weights(&mut packed, &[1.0, 0.0, 0.125], 12, 3, 4).unwrap();
+
+        assert_eq!(first, [12, 3, 0, 4]);
+        assert_eq!(second, [12, 3, 3, 4]);
+        assert_eq!(packed, [0.25, 0.5, -0.75, 1.0, 0.0, 0.125]);
+    }
+
+    #[test]
+    fn meshes_without_morph_targets_do_not_consume_weight_storage() {
+        let mut packed = vec![0.5];
+        let info = append_instance_morph_weights(&mut packed, &[1.0, 2.0], 0, 0, 3).unwrap();
+
+        assert_eq!(info, [0; 4]);
+        assert_eq!(packed, [0.5]);
+    }
+
+    #[test]
+    fn rejects_non_finite_weights_without_partially_packing_them() {
+        let mut packed = vec![0.5];
+        let result = append_instance_morph_weights(&mut packed, &[0.25, f32::NAN], 4, 2, 3);
+
+        assert!(result.is_err());
+        assert_eq!(packed, [0.5]);
     }
 }

@@ -66,6 +66,8 @@ impl Renderer {
                 .extend_from_slice(&self.shadow_instances);
             self.cached_shadow_skin_matrices
                 .clone_from(&self.skin_matrices);
+            self.cached_shadow_morph_weights
+                .clone_from(&self.morph_weights);
             self.cached_shadow_batches.clear();
             self.cached_shadow_batches
                 .clone_from(&self.shadow_draw_batches);

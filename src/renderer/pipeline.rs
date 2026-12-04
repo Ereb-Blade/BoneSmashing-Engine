@@ -130,6 +130,30 @@ struct SkinMatrices {
     matrices: array<mat4x4<f32>>,
 };
 @group(0) @binding(2) var<storage, read> skin_matrices: SkinMatrices;
+struct MorphDelta {
+    position: vec4<f32>,
+    normal: vec4<f32>,
+    tangent: vec4<f32>,
+};
+struct MorphDeltas {
+    values: array<MorphDelta>,
+};
+struct MorphWeights {
+    values: array<f32>,
+};
+struct InstanceData {
+    model_matrix: array<vec4<f32>, 4>,
+    normal_matrix: array<vec4<f32>, 3>,
+    skin_info: vec2<u32>,
+    _padding: vec2<u32>,
+    morph_info: vec4<u32>,
+};
+struct InstanceDataBuffer {
+    values: array<InstanceData>,
+};
+@group(0) @binding(8) var<storage, read> morph_deltas: MorphDeltas;
+@group(0) @binding(9) var<storage, read> morph_weights: MorphWeights;
+@group(0) @binding(10) var<storage, read> instance_data: InstanceDataBuffer;
 @group(0) @binding(3) var<uniform> shadow_matrix: mat4x4<f32>;
 @group(0) @binding(4) var t_shadow: texture_depth_2d;
 @group(0) @binding(5) var s_shadow: sampler_comparison;
@@ -465,25 +489,88 @@ fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
     return vec4<f32>(tonemap_aces(sanitize_hdr_color(hdr * exp2(light.render_options.a))), 1.0);
 }
 
-fn get_local_position(v: VsIn, instance: InstanceInput) -> vec4<f32> {
-    var local_position = vec4<f32>(v.pos, 1.0);
-    if instance.skin_info.y > 0u {
-        var skin = mat4x4<f32>(
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-        );
-        for (var index = 0u; index < 4u; index += 1u) {
-            let weight = v.weights[index];
-            if weight > 0.0 {
-                let joint_index = instance.skin_info.x + v.joints[index];
-                skin += skin_matrices.matrices[joint_index] * weight;
-            }
+struct MorphedVertex {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+};
+
+fn orthogonalize_tangent(normal: vec3<f32>, tangent: vec3<f32>) -> vec3<f32> {
+    let fallback_axis = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        abs(normal.z) > 0.999,
+    );
+    let fallback_tangent = safe_normalize(
+        cross(normal, fallback_axis),
+        vec3<f32>(1.0, 0.0, 0.0),
+    );
+    return safe_normalize(
+        tangent - normal * dot(normal, tangent),
+        fallback_tangent,
+    );
+}
+
+fn apply_morph_targets(
+    v: VsIn,
+    vertex_index: u32,
+    instance_index: u32,
+) -> MorphedVertex {
+    var position = v.pos;
+    var normal = v.normal;
+    var tangent = v.tangent.xyz;
+    let morph_info = instance_data.values[instance_index].morph_info;
+    for (var target_index = 0u; target_index < morph_info.y; target_index += 1u) {
+        let weight = morph_weights.values[morph_info.z + target_index];
+        if weight == 0.0 {
+            continue;
         }
-        local_position = skin * local_position;
+        let delta_index = morph_info.x + target_index * morph_info.w + vertex_index;
+        let delta = morph_deltas.values[delta_index];
+        position += delta.position.xyz * weight;
+        normal += delta.normal.xyz * weight;
+        tangent += delta.tangent.xyz * weight;
     }
-    return local_position;
+
+    normal = safe_normalize(normal, vec3<f32>(0.0, 1.0, 0.0));
+    tangent = orthogonalize_tangent(normal, tangent);
+    return MorphedVertex(position, normal, vec4<f32>(tangent, v.tangent.w));
+}
+
+fn get_skin_matrix(v: VsIn, instance: InstanceInput) -> mat4x4<f32> {
+    if instance.skin_info.y == 0u {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+
+    var skin = mat4x4<f32>(
+        vec4<f32>(0.0),
+        vec4<f32>(0.0),
+        vec4<f32>(0.0),
+        vec4<f32>(0.0),
+    );
+    for (var index = 0u; index < 4u; index += 1u) {
+        let weight = v.weights[index];
+        if weight > 0.0 {
+            let joint_index = instance.skin_info.x + v.joints[index];
+            skin += skin_matrices.matrices[joint_index] * weight;
+        }
+    }
+    return skin;
+}
+
+fn get_local_position(
+    v: VsIn,
+    instance: InstanceInput,
+    vertex_index: u32,
+    instance_index: u32,
+) -> vec4<f32> {
+    let morphed = apply_morph_targets(v, vertex_index, instance_index);
+    return get_skin_matrix(v, instance) * vec4<f32>(morphed.position, 1.0);
 }
 
 fn get_face_normal(world_pos: vec3<f32>, shading_normal: vec3<f32>) -> vec3<f32> {
@@ -686,7 +773,12 @@ fn get_uv(uv_set: u32, uv0: vec2<f32>, uv1: vec2<f32>, uv2: vec2<f32>, uv3: vec2
 }
 
 @vertex
-fn vs_main(v: VsIn, instance: InstanceInput) -> VsOut {
+fn vs_main(
+    v: VsIn,
+    instance: InstanceInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VsOut {
     let model = mat4x4<f32>(
         instance.model_matrix_0,
         instance.model_matrix_1,
@@ -700,24 +792,13 @@ fn vs_main(v: VsIn, instance: InstanceInput) -> VsOut {
         instance.normal_matrix_2.xyz,
     );
 
-    let local_position = get_local_position(v, instance);
-    var local_normal = v.normal;
-    var local_tangent = v.tangent.xyz;
+    let morphed = apply_morph_targets(v, vertex_index, instance_index);
+    let skin = get_skin_matrix(v, instance);
+    let local_position = skin * vec4<f32>(morphed.position, 1.0);
+    var local_normal = morphed.normal;
+    var local_tangent = morphed.tangent.xyz;
     var skin_handedness = 1.0;
     if instance.skin_info.y > 0u {
-        var skin = mat4x4<f32>(
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-        );
-        for (var index = 0u; index < 4u; index += 1u) {
-            let weight = v.weights[index];
-            if weight > 0.0 {
-                let joint_index = instance.skin_info.x + v.joints[index];
-                skin += skin_matrices.matrices[joint_index] * weight;
-            }
-        }
         skin_handedness = select(
             1.0,
             -1.0,
@@ -728,8 +809,11 @@ fn vs_main(v: VsIn, instance: InstanceInput) -> VsOut {
     }
 
     let world_pos = (model * local_position).xyz;
-    let world_tangent =
+    let world_normal =
+        safe_normalize(normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let world_tangent_raw =
         mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz) * local_tangent;
+    let world_tangent = orthogonalize_tangent(world_normal, world_tangent_raw);
     let model_handedness = select(
         1.0,
         -1.0,
@@ -743,7 +827,7 @@ fn vs_main(v: VsIn, instance: InstanceInput) -> VsOut {
     out.tex_coords_1 = v.uv_01.zw;
     out.tex_coords_2 = v.uv_23.xy;
     out.tex_coords_3 = v.uv_23.zw;
-    out.world_normal = safe_normalize(normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
+    out.world_normal = world_normal;
     out.world_pos = world_pos;
     out.world_tangent = vec4<f32>(
         world_tangent,
@@ -757,7 +841,12 @@ struct OutlineOut {
 };
 
 @vertex
-fn vs_outline(v: VsIn, instance: InstanceInput) -> OutlineOut {
+fn vs_outline(
+    v: VsIn,
+    instance: InstanceInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> OutlineOut {
     let model = mat4x4<f32>(
         instance.model_matrix_0,
         instance.model_matrix_1,
@@ -770,23 +859,11 @@ fn vs_outline(v: VsIn, instance: InstanceInput) -> OutlineOut {
         instance.normal_matrix_2.xyz,
     );
 
-    var local_position = vec4<f32>(v.pos, 1.0);
-    var local_normal = v.normal;
+    let morphed = apply_morph_targets(v, vertex_index, instance_index);
+    let skin = get_skin_matrix(v, instance);
+    var local_position = skin * vec4<f32>(morphed.position, 1.0);
+    var local_normal = morphed.normal;
     if instance.skin_info.y > 0u {
-        var skin = mat4x4<f32>(
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-        );
-        for (var index = 0u; index < 4u; index += 1u) {
-            let weight = v.weights[index];
-            if weight > 0.0 {
-                let joint_index = instance.skin_info.x + v.joints[index];
-                skin += skin_matrices.matrices[joint_index] * weight;
-            }
-        }
-        local_position = skin * local_position;
         local_normal = transform_skin_normal(skin, local_normal);
     }
 
@@ -804,14 +881,21 @@ fn vs_outline(v: VsIn, instance: InstanceInput) -> OutlineOut {
 }
 
 @vertex
-fn vs_outline_edge(v: VsIn, instance: InstanceInput) -> OutlineOut {
+fn vs_outline_edge(
+    v: VsIn,
+    instance: InstanceInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> OutlineOut {
     let model = mat4x4<f32>(
         instance.model_matrix_0,
         instance.model_matrix_1,
         instance.model_matrix_2,
         instance.model_matrix_3,
     );
-    let world_position = (model * get_local_position(v, instance)).xyz;
+    let world_position = (
+        model * get_local_position(v, instance, vertex_index, instance_index)
+    ).xyz;
     return OutlineOut(camera.view_proj * vec4<f32>(world_position, 1.0));
 }
 
@@ -827,14 +911,19 @@ struct ShadowOut {
 };
 
 @vertex
-fn vs_shadow(v: VsIn, instance: InstanceInput) -> ShadowOut {
+fn vs_shadow(
+    v: VsIn,
+    instance: InstanceInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> ShadowOut {
     let model = mat4x4<f32>(
         instance.model_matrix_0,
         instance.model_matrix_1,
         instance.model_matrix_2,
         instance.model_matrix_3,
     );
-    let world_pos = model * get_local_position(v, instance);
+    let world_pos = model * get_local_position(v, instance, vertex_index, instance_index);
     var out: ShadowOut;
     out.clip = shadow_matrix * world_pos;
     out.uv_01 = v.uv_01;
@@ -1657,6 +1746,36 @@ impl RenderPipelineBundle {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -1679,6 +1798,36 @@ impl RenderPipelineBundle {
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },

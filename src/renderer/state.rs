@@ -41,7 +41,7 @@ use crate::renderer::environment::{
 };
 use crate::renderer::gltf::{GltfModelData, LoadedGltfModel};
 use crate::renderer::material::{Material, MaterialParams};
-use crate::renderer::mesh::{Mesh, MeshData, ObjModelData};
+use crate::renderer::mesh::{Mesh, MeshData, MorphDelta, ObjModelData};
 use crate::renderer::pipeline::{HDR_FORMAT, RenderPipelineBundle};
 use crate::renderer::resources::*;
 use crate::renderer::timing::*;
@@ -249,6 +249,7 @@ fn rectangle_union_area(rectangles: &[(f32, f32, f32, f32)]) -> f32 {
 
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
 const INITIAL_SKIN_MATRIX_CAPACITY: usize = 256;
+const INITIAL_MORPH_WEIGHT_CAPACITY: usize = 64;
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -274,6 +275,11 @@ pub struct Renderer {
     pub materials: Vec<Material>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    morph_delta_buffer: wgpu::Buffer,
+    morph_delta_capacity: usize,
+    morph_delta_record_count: usize,
+    morph_weight_buffer: wgpu::Buffer,
+    morph_weight_capacity: usize,
     plane_outline_index_buffer: wgpu::Buffer,
     shadow_instance_buffer: wgpu::Buffer,
     shadow_instance_capacity: usize,
@@ -317,6 +323,7 @@ pub struct Renderer {
     outline_mesh_order: Vec<MeshId>,
     transparent_objects: Vec<TransparentObject>,
     skin_matrices: Vec<Mat4>,
+    morph_weights: Vec<f32>,
     object_model_matrices: Vec<Mat4>,
     all_instances: Vec<InstanceRaw>,
     shadow_instances: Vec<InstanceRaw>,
@@ -327,6 +334,7 @@ pub struct Renderer {
     active_material_ids: HashSet<MaterialId>,
     cached_shadow_instances: Vec<InstanceRaw>,
     cached_shadow_skin_matrices: Vec<Mat4>,
+    cached_shadow_morph_weights: Vec<f32>,
     cached_shadow_batches: Vec<ShadowBatch>,
     cached_shadow_matrix: Mat4,
     cached_spot_shadow_matrices: [Mat4; MAX_LOCAL_SHADOW_SPOTLIGHTS],
@@ -367,6 +375,11 @@ impl Renderer {
         device_descriptor
             .required_limits
             .max_sampled_textures_per_shader_stage = required_sampled_textures;
+        let adapter_limits = adapter.limits();
+        device_descriptor
+            .required_limits
+            .max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+        device_descriptor.required_limits.max_buffer_size = adapter_limits.max_buffer_size;
         let adapter_features = adapter.features();
         if adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
             device_descriptor.required_features |=
@@ -463,6 +476,35 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let morph_delta_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("morph target delta buffer"),
+            contents: bytemuck::bytes_of(&MorphDelta::default()),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let initial_morph_weights = vec![0.0_f32; INITIAL_MORPH_WEIGHT_CAPACITY];
+        let morph_weight_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("morph weight buffer"),
+            contents: bytemuck::cast_slice(&initial_morph_weights),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instance buffer"),
+            size: (INITIAL_INSTANCE_CAPACITY * std::mem::size_of::<InstanceRaw>())
+                as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow instance buffer"),
+            size: (INITIAL_INSTANCE_CAPACITY * std::mem::size_of::<InstanceRaw>())
+                as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let shadow_matrix = directional_shadow_matrix(settings.key_light_direction());
         let shadow_matrix_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow matrix buffer"),
@@ -502,6 +544,9 @@ impl Renderer {
             &camera_buffer,
             &light_buffer,
             &skin_buffer,
+            &morph_delta_buffer,
+            &morph_weight_buffer,
+            &instance_buffer,
             &shadow_matrix_buffer,
             &shadow_view,
             &spot_shadow_matrix_buffer,
@@ -512,6 +557,9 @@ impl Renderer {
             &device,
             &pipeline_bundle.shadow_bind_group_layout,
             &skin_buffer,
+            &morph_delta_buffer,
+            &morph_weight_buffer,
+            &shadow_instance_buffer,
             &shadow_matrix_buffer,
         );
         let spot_shadow_render_bind_groups = std::array::from_fn(|slot| {
@@ -519,6 +567,9 @@ impl Renderer {
                 &device,
                 &pipeline_bundle.shadow_bind_group_layout,
                 &skin_buffer,
+                &morph_delta_buffer,
+                &morph_weight_buffer,
+                &shadow_instance_buffer,
                 &spot_shadow_render_matrix_buffers[slot],
             )
         });
@@ -627,26 +678,12 @@ impl Renderer {
             Mesh::sphere(&device, 96, 48),
         ];
 
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instance buffer"),
-            size: (INITIAL_INSTANCE_CAPACITY * std::mem::size_of::<InstanceRaw>())
-                as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let plane_outline_index_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("plane outline edge indices"),
                 contents: bytemuck::cast_slice(&[0_u32, 1, 1, 2, 2, 3, 3, 0]),
                 usage: wgpu::BufferUsages::INDEX,
             });
-        let shadow_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow instance buffer"),
-            size: (INITIAL_INSTANCE_CAPACITY * std::mem::size_of::<InstanceRaw>())
-                as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
         let mut renderer = Self {
             surface,
@@ -672,6 +709,11 @@ impl Renderer {
             materials,
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            morph_delta_buffer,
+            morph_delta_capacity: 1,
+            morph_delta_record_count: 0,
+            morph_weight_buffer,
+            morph_weight_capacity: INITIAL_MORPH_WEIGHT_CAPACITY,
             plane_outline_index_buffer,
             shadow_instance_buffer,
             shadow_instance_capacity: INITIAL_INSTANCE_CAPACITY,
@@ -715,6 +757,7 @@ impl Renderer {
             outline_mesh_order: Vec::new(),
             transparent_objects: Vec::new(),
             skin_matrices: Vec::with_capacity(INITIAL_SKIN_MATRIX_CAPACITY),
+            morph_weights: Vec::with_capacity(INITIAL_MORPH_WEIGHT_CAPACITY),
             object_model_matrices: Vec::new(),
             all_instances: Vec::new(),
             shadow_instances: Vec::new(),
@@ -725,6 +768,7 @@ impl Renderer {
             active_material_ids: HashSet::new(),
             cached_shadow_instances: Vec::new(),
             cached_shadow_skin_matrices: Vec::new(),
+            cached_shadow_morph_weights: Vec::new(),
             cached_shadow_batches: Vec::new(),
             cached_shadow_matrix: Mat4::IDENTITY,
             cached_spot_shadow_matrices: [Mat4::IDENTITY; MAX_LOCAL_SHADOW_SPOTLIGHTS],
@@ -737,6 +781,127 @@ impl Renderer {
         };
         renderer.start_initial_environment_load();
         Ok(renderer)
+    }
+
+    pub(super) fn rebuild_shared_bind_groups(&mut self) {
+        let shared_bind_group = create_shared_bind_group(
+            &self.device,
+            &self.shared_bind_group_layout,
+            &self.camera_buffer,
+            &self._light_buffer,
+            &self.skin_buffer,
+            &self.morph_delta_buffer,
+            &self.morph_weight_buffer,
+            &self.instance_buffer,
+            &self.shadow_matrix_buffer,
+            &self.shadow_view,
+            &self.spot_shadow_matrix_buffer,
+            &self.spot_shadow_view,
+            &self.shadow_sampler,
+        );
+        let shadow_shared_bind_group = create_shadow_bind_group(
+            &self.device,
+            &self.shadow_bind_group_layout,
+            &self.skin_buffer,
+            &self.morph_delta_buffer,
+            &self.morph_weight_buffer,
+            &self.shadow_instance_buffer,
+            &self.shadow_matrix_buffer,
+        );
+        let spot_shadow_render_bind_groups = std::array::from_fn(|slot| {
+            create_shadow_bind_group(
+                &self.device,
+                &self.shadow_bind_group_layout,
+                &self.skin_buffer,
+                &self.morph_delta_buffer,
+                &self.morph_weight_buffer,
+                &self.shadow_instance_buffer,
+                &self.spot_shadow_render_matrix_buffers[slot],
+            )
+        });
+        self.shared_bind_group = shared_bind_group;
+        self.shadow_shared_bind_group = shadow_shared_bind_group;
+        self.spot_shadow_render_bind_groups = spot_shadow_render_bind_groups;
+    }
+
+    fn sync_morph_target_buffer(&mut self, first_mesh: usize) -> Result<(), String> {
+        let limits = self.device.limits();
+        let record_size = std::mem::size_of::<MorphDelta>() as u64;
+        let max_buffer_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let max_records = usize::try_from(max_buffer_bytes / record_size)
+            .map_err(|_| "adapter morph buffer limit exceeds address space".to_owned())?;
+        let required_records = self.morph_delta_record_count.max(1);
+        if required_records > max_records {
+            let required_bytes = (self.morph_delta_record_count as u64).saturating_mul(record_size);
+            return Err(format!(
+                "morph target data needs {required_bytes} bytes across {} records; adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                self.morph_delta_record_count,
+                limits.max_storage_buffer_binding_size,
+                limits.max_buffer_size
+            ));
+        }
+
+        let grew = required_records > self.morph_delta_capacity;
+        if grew {
+            let desired_capacity = required_records
+                .checked_next_power_of_two()
+                .unwrap_or(required_records)
+                .min(max_records);
+            let buffer_size = (desired_capacity as u64)
+                .checked_mul(record_size)
+                .ok_or_else(|| "morph target buffer size overflows u64".to_owned())?;
+            self.morph_delta_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("morph target delta buffer"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.morph_delta_capacity = desired_capacity;
+        }
+
+        let start = if grew { 0 } else { first_mesh };
+        for mesh in &self.meshes[start..] {
+            let record_count = mesh
+                .morph_target_record_count()
+                .ok_or_else(|| "morph target vertex count overflows address space".to_owned())?;
+            if record_count == 0 {
+                continue;
+            }
+            let mut deltas = Vec::with_capacity(record_count);
+            mesh.append_morph_deltas(&mut deltas)?;
+            if deltas.len() != record_count {
+                return Err("packed morph target data has an unexpected length".to_owned());
+            }
+            self.queue.write_buffer(
+                &self.morph_delta_buffer,
+                u64::from(mesh.morph_target_offset()) * record_size,
+                bytemuck::cast_slice(&deltas),
+            );
+        }
+        if grew {
+            self.rebuild_shared_bind_groups();
+        }
+        Ok(())
+    }
+
+    fn repack_morph_targets(&mut self) -> Result<(), String> {
+        let mut next_record = 0_usize;
+        for mesh in &mut self.meshes {
+            let offset = u32::try_from(next_record)
+                .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
+            mesh.set_morph_target_offset(offset);
+            next_record = next_record
+                .checked_add(mesh.morph_target_record_count().ok_or_else(|| {
+                    "morph target vertex count overflows address space".to_owned()
+                })?)
+                .ok_or_else(|| "morph target data size overflows address space".to_owned())?;
+        }
+        u32::try_from(next_record)
+            .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
+        self.morph_delta_record_count = next_record;
+        self.sync_morph_target_buffer(0)
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -1040,6 +1205,13 @@ impl Renderer {
     pub fn discard_assets_after(&mut self, mesh_count: usize, material_count: usize) {
         self.meshes.truncate(mesh_count);
         self.materials.truncate(material_count);
+        if let Some(record_count) = self.meshes.iter().try_fold(0_usize, |total, mesh| {
+            total.checked_add(mesh.morph_target_record_count()?)
+        }) {
+            self.morph_delta_record_count = record_count;
+        } else {
+            eprintln!("Could not recalculate retained morph target data size");
+        }
         self.missing_mesh_warnings
             .retain(|mesh_id| mesh_id.0 < mesh_count);
         self.missing_material_warnings
@@ -1063,6 +1235,7 @@ impl Renderer {
             built_in_mesh_count,
             built_in_material_count,
         )?;
+        self.repack_morph_targets()?;
         self.missing_mesh_warnings.clear();
         self.missing_material_warnings.clear();
         self.batches.clear();
@@ -1226,6 +1399,7 @@ impl Renderer {
             texture_bind_group_layout: &self.texture_bind_group_layout,
             meshes: &mut self.meshes,
             materials: &mut self.materials,
+            morph_delta_record_count: &mut self.morph_delta_record_count,
         }
         .upload_obj_mesh(mesh_data, path)
     }
@@ -1260,6 +1434,7 @@ impl Renderer {
             texture_bind_group_layout: &self.texture_bind_group_layout,
             meshes: &mut self.meshes,
             materials: &mut self.materials,
+            morph_delta_record_count: &mut self.morph_delta_record_count,
         }
         .upload_obj_model(model, path)
     }
@@ -1269,14 +1444,20 @@ impl Renderer {
         model: GltfModelData,
         path: &Path,
     ) -> Result<LoadedGltfModel, String> {
-        AssetUploadContext {
-            device: &self.device,
-            queue: &self.queue,
-            texture_bind_group_layout: &self.texture_bind_group_layout,
-            meshes: &mut self.meshes,
-            materials: &mut self.materials,
-        }
-        .upload_gltf(model, path)
+        let first_mesh = self.meshes.len();
+        let loaded = {
+            AssetUploadContext {
+                device: &self.device,
+                queue: &self.queue,
+                texture_bind_group_layout: &self.texture_bind_group_layout,
+                meshes: &mut self.meshes,
+                materials: &mut self.materials,
+                morph_delta_record_count: &mut self.morph_delta_record_count,
+            }
+            .upload_gltf(model, path)?
+        };
+        self.sync_morph_target_buffer(first_mesh)?;
+        Ok(loaded)
     }
 
     pub fn render(

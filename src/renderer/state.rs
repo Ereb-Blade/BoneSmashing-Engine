@@ -257,6 +257,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     adapter_name: String,
+    shader: wgpu::ShaderModule,
     pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
@@ -691,6 +692,7 @@ impl Renderer {
             queue,
             config,
             adapter_name,
+            shader: pipeline_bundle.shader,
             pipeline: pipeline_bundle.pipeline,
             transparent_pipeline: pipeline_bundle.transparent_pipeline,
             glass_pipeline: pipeline_bundle.glass_pipeline,
@@ -1151,16 +1153,10 @@ impl Renderer {
         }
         self.settings = settings;
         if msaa_samples_changed {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("shader"),
-                    source: wgpu::ShaderSource::Wgsl(crate::renderer::pipeline::SHADER.into()),
-                });
             let (pipeline, transparent_pipeline, glass_pipeline, skybox_pipeline) =
                 RenderPipelineBundle::create_multisample_pipelines(
                     &self.device,
-                    &shader,
+                    &self.shader,
                     &self.pipeline_layout,
                     &self.glass_pipeline_layout,
                     settings.msaa_samples,
@@ -1170,13 +1166,13 @@ impl Renderer {
             self.glass_pipeline = glass_pipeline;
             self.outline_pipeline = RenderPipelineBundle::create_outline_pipeline(
                 &self.device,
-                &shader,
+                &self.shader,
                 &self.pipeline_layout,
                 settings.msaa_samples,
             );
             self.outline_edge_pipeline = RenderPipelineBundle::create_outline_edge_pipeline(
                 &self.device,
-                &shader,
+                &self.shader,
                 &self.pipeline_layout,
                 settings.msaa_samples,
             );

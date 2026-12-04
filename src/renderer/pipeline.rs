@@ -19,6 +19,7 @@ pub const SHADER: &str = concat!(
 );
 
 pub struct RenderPipelineBundle {
+    pub shader: wgpu::ShaderModule,
     pub pipeline: wgpu::RenderPipeline,
     pub transparent_pipeline: wgpu::RenderPipeline,
     pub glass_pipeline: wgpu::RenderPipeline,
@@ -558,6 +559,7 @@ impl RenderPipelineBundle {
         });
 
         Self {
+            shader,
             pipeline,
             transparent_pipeline,
             glass_pipeline,

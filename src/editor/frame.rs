@@ -50,6 +50,19 @@ pub(super) struct UndoRedoFrame<'a> {
     pub(super) animation_time_change: Option<(ModelGroupId, f32)>,
 }
 
+pub(super) struct SceneCommandFrame<'a> {
+    pub(super) camera: &'a Camera,
+    pub(super) requests: &'a FrameRequests,
+    pub(super) scene_edits: Vec<SceneEdit>,
+    pub(super) gizmo_scene_edit: Option<SceneEdit>,
+    pub(super) animation_time_change: Option<(ModelGroupId, f32)>,
+    pub(super) transform_edit: Option<(SceneSelection, Transform)>,
+    pub(super) history_state_restored: bool,
+    pub(super) local_lights_changed: bool,
+    pub(super) local_lights_after: Vec<LocalLight>,
+    pub(super) selected_scene_item: Option<SceneSelection>,
+}
+
 pub(super) fn camera_forward(camera: &Camera) -> Vec3 {
     Vec3::new(
         camera.yaw.cos() * camera.pitch.cos(),
@@ -60,6 +73,80 @@ pub(super) fn camera_forward(camera: &Camera) -> Vec3 {
 }
 
 impl DebugUi {
+    pub(super) fn emit_scene_commands(
+        &mut self,
+        frame: SceneCommandFrame<'_>,
+        scene_commands: &mut Vec<SceneCommand>,
+    ) {
+        if !frame.scene_edits.is_empty() && !frame.history_state_restored {
+            if let Some((selection, transform)) = frame.transform_edit {
+                scene_commands.push(SceneCommand::SetTransform(selection, transform));
+            } else {
+                scene_commands.push(SceneCommand::Edit(frame.scene_edits));
+            }
+        }
+        if let Some(edit) = frame.gizmo_scene_edit
+            && !frame.history_state_restored
+        {
+            match edit {
+                SceneEdit::SetTransform(selection, transform) => {
+                    scene_commands.push(SceneCommand::SetTransform(selection, transform));
+                }
+                edit @ SceneEdit::SetMultipleTransforms(_) => {
+                    scene_commands.push(SceneCommand::Edit(vec![edit]));
+                }
+                _ => {}
+            }
+        }
+        if let Some((group_id, time)) = frame.animation_time_change
+            && !frame.history_state_restored
+        {
+            scene_commands.push(SceneCommand::SetAnimationTime(group_id, time));
+        }
+        if frame.local_lights_changed && !frame.history_state_restored {
+            scene_commands.push(SceneCommand::SetLocalLights(frame.local_lights_after));
+        }
+        if frame.requests.add_cube {
+            let forward = camera_forward(frame.camera);
+            scene_commands.push(SceneCommand::AddObject(
+                RenderObject::new(
+                    Transform::from_translation(frame.camera.eye + forward * 4.0),
+                    MESH_CUBE,
+                    MATERIAL_DEFAULT,
+                )
+                .with_name("Cube"),
+            ));
+        }
+        if frame.requests.add_empty_node {
+            let forward = camera_forward(frame.camera);
+            scene_commands.push(SceneCommand::AddEmptyNode {
+                name: "Empty node".to_owned(),
+                transform: Transform::from_translation(frame.camera.eye + forward * 4.0),
+            });
+        }
+        if frame.requests.duplicate_selection
+            && let Some(selection) = frame.selected_scene_item
+        {
+            scene_commands.push(SceneCommand::DuplicateSceneItem(selection));
+        }
+        if frame.requests.delete_selection {
+            if self.multi_selection.is_empty() {
+                if let Some(selection) = frame.selected_scene_item {
+                    scene_commands.push(SceneCommand::DeleteSceneItem(selection));
+                }
+            } else {
+                scene_commands.push(SceneCommand::DeleteSceneItems(
+                    self.multi_selection
+                        .iter()
+                        .copied()
+                        .map(SceneSelection::Part)
+                        .collect(),
+                ));
+            }
+        }
+        self.selected_scene_item = frame.selected_scene_item;
+    }
+
     pub(super) fn record_history(
         &mut self,
         frame: HistoryFrame<'_>,

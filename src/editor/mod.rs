@@ -30,7 +30,7 @@ mod profile;
 mod selection;
 mod viewport;
 use frame::{
-    FrameRequests, HistoryFrame, PendingSceneChanges, UndoRedoFrame, camera_forward,
+    FrameRequests, HistoryFrame, PendingSceneChanges, SceneCommandFrame, UndoRedoFrame,
     collect_scene_edits,
 };
 use history::UndoHistory;
@@ -1792,72 +1792,21 @@ impl DebugUi {
             &mut scene_commands,
         );
         scene_modified |= history_modified;
-        if !scene_edits.is_empty() && !history_state_restored {
-            if let Some((selection, transform)) = transform_edit {
-                scene_commands.push(SceneCommand::SetTransform(selection, transform));
-            } else {
-                scene_commands.push(SceneCommand::Edit(scene_edits));
-            }
-        }
-        if let Some(edit) = pending.gizmo_scene_edit
-            && !history_state_restored
-        {
-            match edit {
-                SceneEdit::SetTransform(selection, transform) => {
-                    scene_commands.push(SceneCommand::SetTransform(selection, transform));
-                }
-                edit @ SceneEdit::SetMultipleTransforms(_) => {
-                    scene_commands.push(SceneCommand::Edit(vec![edit]));
-                }
-                _ => {}
-            }
-        }
-        if let Some((group_id, time)) = pending.animation_time_change
-            && !history_state_restored
-        {
-            scene_commands.push(SceneCommand::SetAnimationTime(group_id, time));
-        }
-        if local_lights_changed && !history_state_restored {
-            scene_commands.push(SceneCommand::SetLocalLights(local_lights_after));
-        }
-        if requests.add_cube {
-            let forward = camera_forward(&camera);
-            scene_commands.push(SceneCommand::AddObject(
-                RenderObject::new(
-                    Transform::from_translation(camera.eye + forward * 4.0),
-                    MESH_CUBE,
-                    MATERIAL_DEFAULT,
-                )
-                .with_name("Cube"),
-            ));
-        }
-        if requests.add_empty_node {
-            let forward = camera_forward(&camera);
-            scene_commands.push(SceneCommand::AddEmptyNode {
-                name: "Empty node".to_owned(),
-                transform: Transform::from_translation(camera.eye + forward * 4.0),
-            });
-        }
-        if requests.duplicate_selection
-            && let Some(selection) = selected_scene_item
-        {
-            scene_commands.push(SceneCommand::DuplicateSceneItem(selection));
-        }
-        if requests.delete_selection {
-            if self.multi_selection.is_empty() {
-                if let Some(selection) = selected_scene_item {
-                    scene_commands.push(SceneCommand::DeleteSceneItem(selection));
-                }
-            } else {
-                scene_commands.push(SceneCommand::DeleteSceneItems(
-                    self.multi_selection
-                        .iter()
-                        .copied()
-                        .map(SceneSelection::Part)
-                        .collect(),
-                ));
-            }
-        }
+        self.emit_scene_commands(
+            SceneCommandFrame {
+                camera: &camera,
+                requests: &requests,
+                scene_edits,
+                gizmo_scene_edit: pending.gizmo_scene_edit,
+                animation_time_change: pending.animation_time_change,
+                transform_edit,
+                history_state_restored,
+                local_lights_changed,
+                local_lights_after,
+                selected_scene_item,
+            },
+            &mut scene_commands,
+        );
         if scene_modified {
             self.mark_scene_dirty();
         }

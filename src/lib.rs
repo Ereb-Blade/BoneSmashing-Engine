@@ -1,6 +1,8 @@
+pub mod app;
 pub mod camera;
 pub mod config;
 pub mod core;
+mod editor;
 pub mod engine;
 pub mod input;
 mod io_jobs;

@@ -29,10 +29,7 @@ mod panels;
 mod profile;
 mod selection;
 mod viewport;
-use frame::{
-    FrameRequests, FrameUiContext, HistoryFrame, PendingSceneChanges, SceneCommandFrame,
-    UndoRedoFrame, collect_scene_edits,
-};
+use frame::{FrameRequests, FrameUiContext, PendingSceneChanges};
 use history::UndoHistory;
 use profile::{PROFILE_DURATION, PROFILE_WARMUP};
 #[cfg(test)]
@@ -1320,7 +1317,7 @@ impl DebugUi {
             self.handle_environment_load_result(result);
         }
         let mut editor_commands = Vec::new();
-        let mut scene_commands = Vec::new();
+        let scene_commands = Vec::new();
         let mut environment_load_queued = false;
         if !renderer_view.environment_is_loading
             && let Some(path) = self.scene_environment_request.take()
@@ -1344,7 +1341,6 @@ impl DebugUi {
         let selected_params_before = selected_params;
         let mut requests = FrameRequests::default();
         let pending = PendingSceneChanges::default();
-        let mut scene_modified = false;
         let selection_is_valid = self
             .selected_scene_item
             .is_some_and(|selected| selection_is_valid(&world, selected));
@@ -1369,116 +1365,28 @@ impl DebugUi {
             renderer_view,
             environment_load_queued,
             settings,
+            settings_before,
             selected_params,
+            selected_params_before,
             material_count,
             render_state,
+            initial_render_state,
             editor_commands,
+            scene_commands,
             requests,
             pending,
             selected_scene_item,
+            local_lights_before,
             local_lights_after,
+            scene_modified: false,
         };
         let output = self.draw_editor_ui(input, &mut ui_frame);
-        let FrameUiContext {
-            camera,
-            world,
-            settings,
-            selected_params,
-            mut render_state,
-            mut editor_commands,
-            mut requests,
-            mut pending,
-            mut selected_scene_item,
-            mut local_lights_after,
-            ..
-        } = ui_frame;
-        let local_light_collection_change_requested = self.apply_local_light_requests(
-            &camera,
-            &world,
-            requests.add_local_light.take(),
-            &mut local_lights_after,
-            &mut selected_scene_item,
-        );
-        let local_lights_changed = local_lights_after != local_lights_before;
-        let local_lights_override = local_lights_changed.then_some(local_lights_after.as_slice());
-        self.sync_multi_selection(selected_scene_item);
-        let render_state_modified =
-            settings != settings_before || selected_params != selected_params_before;
-        let scene_edits = collect_scene_edits(&world, &mut pending);
-        let transform_edit = self.record_history(HistoryFrame {
-            world: &world,
-            selected_scene_item,
-            render_state: &render_state,
-            scene_edits: &scene_edits,
-            render_state_modified,
-            local_lights_changed,
-            local_light_collection_change_requested,
-            local_lights_override,
-        });
-        scene_modified |= local_lights_changed;
-        scene_modified |= render_state_modified;
-        if render_state_modified {
-            render_state.settings = settings;
-            if let Some(params) = render_state.materials.get_mut(self.selected_material) {
-                *params = selected_params;
-            }
-        }
-        if requests.save_current {
-            self.scene_save_request = Some(PathBuf::from(&self.scene_path));
-            self.scene_status = None;
-        }
-        if !self.context.input(|input| input.pointer.any_down()) {
-            self.history.active_transform_selection = None;
-            self.history.active_local_light = None;
-        }
-        let (history_modified, history_state_restored) = self.apply_undo_redo(
-            &requests,
-            UndoRedoFrame {
-                world: &world,
-                scene_edits: &scene_edits,
-                gizmo_scene_edit: pending.gizmo_scene_edit.as_ref(),
-                local_lights_override,
-                animation_time_change: pending.animation_time_change,
-            },
-            &mut render_state,
-            &mut selected_scene_item,
-            &mut scene_commands,
-        );
-        scene_modified |= history_modified;
-        self.emit_scene_commands(
-            SceneCommandFrame {
-                camera: &camera,
-                requests: &requests,
-                scene_edits,
-                gizmo_scene_edit: pending.gizmo_scene_edit,
-                animation_time_change: pending.animation_time_change,
-                transform_edit,
-                history_state_restored,
-                local_lights_changed,
-                local_lights_after,
-                selected_scene_item,
-            },
-            &mut scene_commands,
-        );
-        if scene_modified {
+        self.apply_pending_scene_changes(&mut ui_frame);
+        if ui_frame.scene_modified {
             self.mark_scene_dirty();
         }
-        self.selected_scene_item = selected_scene_item;
-        self.platform
-            .handle_platform_output(window, output.platform_output);
-
-        self.run_file_dialogs(window, &requests, &mut editor_commands);
-        if render_state != initial_render_state {
-            editor_commands.push(EditorCommand::ApplyState(render_state.into_state()));
-        }
-        self.finish_frame(
-            window,
-            output.shapes,
-            output.textures_delta,
-            output.pixels_per_point,
-            editor_commands,
-            scene_commands,
-        )
+        self.selected_scene_item = ui_frame.selected_scene_item;
+        self.finish_editor_frame(window, output, ui_frame)
     }
 
     fn open_file_dialog(

@@ -75,14 +75,20 @@ pub(super) struct FrameUiContext<'a, 'renderer> {
     pub(super) renderer_view: &'a RendererEditorSnapshot<'renderer>,
     pub(super) environment_load_queued: bool,
     pub(super) settings: RendererSettings,
+    pub(super) settings_before: RendererSettings,
     pub(super) selected_params: MaterialParams,
+    pub(super) selected_params_before: MaterialParams,
     pub(super) material_count: usize,
     pub(super) render_state: RenderSnapshot,
+    pub(super) initial_render_state: RenderSnapshot,
     pub(super) editor_commands: Vec<EditorCommand>,
+    pub(super) scene_commands: Vec<SceneCommand>,
     pub(super) requests: FrameRequests,
     pub(super) pending: PendingSceneChanges,
     pub(super) selected_scene_item: Option<SceneSelection>,
+    pub(super) local_lights_before: Vec<LocalLight>,
     pub(super) local_lights_after: Vec<LocalLight>,
+    pub(super) scene_modified: bool,
 }
 
 pub(super) fn camera_forward(camera: &Camera) -> Vec3 {
@@ -95,6 +101,78 @@ pub(super) fn camera_forward(camera: &Camera) -> Vec3 {
 }
 
 impl DebugUi {
+    pub(super) fn apply_pending_scene_changes(&mut self, frame: &mut FrameUiContext<'_, '_>) {
+        let local_light_collection_change_requested = self.apply_local_light_requests(
+            &frame.camera,
+            &frame.world,
+            frame.requests.add_local_light.take(),
+            &mut frame.local_lights_after,
+            &mut frame.selected_scene_item,
+        );
+        let local_lights_changed = frame.local_lights_after != frame.local_lights_before;
+        let local_lights_override =
+            local_lights_changed.then_some(frame.local_lights_after.as_slice());
+        self.sync_multi_selection(frame.selected_scene_item);
+        let render_state_modified = frame.settings != frame.settings_before
+            || frame.selected_params != frame.selected_params_before;
+        let scene_edits = collect_scene_edits(&frame.world, &mut frame.pending);
+        let transform_edit = self.record_history(HistoryFrame {
+            world: &frame.world,
+            selected_scene_item: frame.selected_scene_item,
+            render_state: &frame.render_state,
+            scene_edits: &scene_edits,
+            render_state_modified,
+            local_lights_changed,
+            local_light_collection_change_requested,
+            local_lights_override,
+        });
+        frame.scene_modified |= local_lights_changed;
+        frame.scene_modified |= render_state_modified;
+        if render_state_modified {
+            frame.render_state.settings = frame.settings;
+            if let Some(params) = frame.render_state.materials.get_mut(self.selected_material) {
+                *params = frame.selected_params;
+            }
+        }
+        if frame.requests.save_current {
+            self.scene_save_request = Some(PathBuf::from(&self.scene_path));
+            self.scene_status = None;
+        }
+        if !self.context.input(|input| input.pointer.any_down()) {
+            self.history.active_transform_selection = None;
+            self.history.active_local_light = None;
+        }
+        let (history_modified, history_state_restored) = self.apply_undo_redo(
+            &frame.requests,
+            UndoRedoFrame {
+                world: &frame.world,
+                scene_edits: &scene_edits,
+                gizmo_scene_edit: frame.pending.gizmo_scene_edit.as_ref(),
+                local_lights_override,
+                animation_time_change: frame.pending.animation_time_change,
+            },
+            &mut frame.render_state,
+            &mut frame.selected_scene_item,
+            &mut frame.scene_commands,
+        );
+        frame.scene_modified |= history_modified;
+        self.emit_scene_commands(
+            SceneCommandFrame {
+                camera: &frame.camera,
+                requests: &frame.requests,
+                scene_edits,
+                gizmo_scene_edit: frame.pending.gizmo_scene_edit.take(),
+                animation_time_change: frame.pending.animation_time_change,
+                transform_edit,
+                history_state_restored,
+                local_lights_changed,
+                local_lights_after: std::mem::take(&mut frame.local_lights_after),
+                selected_scene_item: frame.selected_scene_item,
+            },
+            &mut frame.scene_commands,
+        );
+    }
+
     pub(super) fn emit_scene_commands(
         &mut self,
         frame: SceneCommandFrame<'_>,
@@ -479,6 +557,36 @@ impl DebugUi {
             screen,
         });
         editor_commands
+    }
+
+    pub(super) fn finish_editor_frame(
+        &mut self,
+        window: &Window,
+        output: egui::FullOutput,
+        mut frame: FrameUiContext<'_, '_>,
+    ) -> Vec<EditorCommand> {
+        self.platform
+            .handle_platform_output(window, output.platform_output);
+        self.run_file_dialogs(window, &frame.requests, &mut frame.editor_commands);
+        let FrameUiContext {
+            initial_render_state,
+            render_state,
+            editor_commands,
+            scene_commands,
+            ..
+        } = frame;
+        let mut editor_commands = editor_commands;
+        if render_state != initial_render_state {
+            editor_commands.push(EditorCommand::ApplyState(render_state.into_state()));
+        }
+        self.finish_frame(
+            window,
+            output.shapes,
+            output.textures_delta,
+            output.pixels_per_point,
+            editor_commands,
+            scene_commands,
+        )
     }
 }
 

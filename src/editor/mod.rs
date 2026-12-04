@@ -30,8 +30,8 @@ mod profile;
 mod selection;
 mod viewport;
 use frame::{
-    FrameRequests, HistoryFrame, PendingSceneChanges, SceneCommandFrame, UndoRedoFrame,
-    collect_scene_edits,
+    FrameRequests, FrameUiContext, HistoryFrame, PendingSceneChanges, SceneCommandFrame,
+    UndoRedoFrame, collect_scene_edits,
 };
 use history::UndoHistory;
 use profile::{PROFILE_DURATION, PROFILE_WARMUP};
@@ -1331,11 +1331,11 @@ impl DebugUi {
         }
 
         let initial_render_state = RenderSnapshot::capture(renderer_state);
-        let mut render_state = initial_render_state.clone();
-        let mut settings = render_state.settings;
+        let render_state = initial_render_state.clone();
+        let settings = render_state.settings;
         let material_count = render_state.materials.len();
         self.selected_material = self.selected_material.min(material_count.saturating_sub(1));
-        let mut selected_params = render_state
+        let selected_params = render_state
             .materials
             .get(self.selected_material)
             .copied()
@@ -1343,402 +1343,55 @@ impl DebugUi {
         let settings_before = settings;
         let selected_params_before = selected_params;
         let mut requests = FrameRequests::default();
-        let mut pending = PendingSceneChanges::default();
+        let pending = PendingSceneChanges::default();
         let mut scene_modified = false;
         let selection_is_valid = self
             .selected_scene_item
             .is_some_and(|selected| selection_is_valid(&world, selected));
-        let mut selected_scene_item = if selection_is_valid {
+        let selected_scene_item = if selection_is_valid {
             self.selected_scene_item
         } else {
             None
         };
         let local_lights_before = world.local_lights().to_vec();
-        let mut local_lights_after = local_lights_before.clone();
+        let local_lights_after = local_lights_before.clone();
         self.poll_background_results(engine, &mut requests);
         let input = self.platform.take_egui_input(window);
-        let output = self.context.run(input, |context| {
-            if !self.visible {
-                return;
-            }
-            let wants_keyboard_input = context.wants_keyboard_input();
-            context.input_mut(|input| {
-                if !wants_keyboard_input {
-                    requests.undo_requested |=
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
-                    requests.redo_requested |= input
-                        .consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-                        || input.consume_key(
-                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                            egui::Key::Z,
-                        );
-                    if !camera_cursor_captured {
-                        requests.delete_selection |=
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
-                    }
-                }
-                requests.save_requested |=
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
-            });
-            let scene_io_enabled = !engine.is_io_busy()
-                && self.scene_save_dialog.is_none()
-                && self.scene_load_dialog.is_none()
-                && self.scene_save_request.is_none()
-                && self.scene_load_request.is_none()
-                && self.asset_dialog.is_none()
-                && self.asset_request.is_none();
-            if requests.save_requested && scene_io_enabled {
-                if self.scene_path.is_empty() {
-                    requests.pick_scene_to_save = true;
-                } else {
-                    requests.save_current = true;
-                }
-            }
-            let import_enabled = self.asset_dialog.is_none()
-                && !engine.is_io_busy()
-                && self.scene_save_dialog.is_none()
-                && self.scene_load_dialog.is_none()
-                && self.scene_save_request.is_none()
-                && self.scene_load_request.is_none();
-            egui::TopBottomPanel::top("editor-toolbar")
-                .exact_height(42.0)
-                .show(context, |ui| {
-                    egui::MenuBar::new().ui(ui, |ui| {
-                        ui.menu_button("File", |ui| {
-                            if ui
-                                .add_enabled(scene_io_enabled, egui::Button::new("Open scene..."))
-                                .clicked()
-                            {
-                                requests.pick_scene_to_load = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    scene_io_enabled,
-                                    egui::Button::new("Save scene").shortcut_text("Ctrl+S"),
-                                )
-                                .clicked()
-                            {
-                                if self.scene_path.is_empty() {
-                                    requests.pick_scene_to_save = true;
-                                } else {
-                                    requests.save_current = true;
-                                }
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    scene_io_enabled,
-                                    egui::Button::new("Save scene as..."),
-                                )
-                                .clicked()
-                            {
-                                requests.pick_scene_to_save = true;
-                                ui.close();
-                            }
-                        });
-                        if ui
-                            .add_enabled(
-                                self.history.can_undo(),
-                                egui::Button::new("Undo").shortcut_text("Ctrl+Z"),
-                            )
-                            .clicked()
-                        {
-                            requests.undo_requested = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.history.can_redo(),
-                                egui::Button::new("Redo").shortcut_text("Ctrl+Y"),
-                            )
-                            .clicked()
-                        {
-                            requests.redo_requested = true;
-                        }
-                        if ui
-                            .add_enabled(import_enabled, egui::Button::new("Import model"))
-                            .clicked()
-                        {
-                            requests.pick_asset = true;
-                        }
-                        if ui
-                            .add_enabled(scene_io_enabled, egui::Button::new("Add cube"))
-                            .clicked()
-                        {
-                            requests.add_cube = true;
-                        }
-                        if ui
-                            .add_enabled(scene_io_enabled, egui::Button::new("Add empty node"))
-                            .clicked()
-                        {
-                            requests.add_empty_node = true;
-                        }
-                        let has_selection =
-                            selected_scene_item.is_some() || !self.multi_selection.is_empty();
-                        if ui
-                            .add_enabled(
-                                scene_io_enabled && has_selection,
-                                egui::Button::new("Duplicate"),
-                            )
-                            .clicked()
-                        {
-                            requests.duplicate_selection = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                scene_io_enabled && has_selection,
-                                egui::Button::new("Delete"),
-                            )
-                            .clicked()
-                        {
-                            requests.delete_selection = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !renderer_view.environment_is_loading
-                                    && !environment_load_queued
-                                    && self.environment_dialog.is_none(),
-                                egui::Button::new("Load HDR"),
-                            )
-                            .clicked()
-                        {
-                            requests.pick_environment = true;
-                        }
-                        ui.separator();
-                        for (mode, label) in [
-                            (GizmoMode::Move, "Move"),
-                            (GizmoMode::Rotate, "Rotate"),
-                            (GizmoMode::Scale, "Scale"),
-                        ] {
-                            if ui
-                                .selectable_label(self.gizmo_mode == mode, label)
-                                .clicked()
-                            {
-                                self.gizmo_mode = mode;
-                            }
-                        }
-                        ui.menu_button("View", |ui| {
-                            if ui.button("Camera controls...").clicked() {
-                                self.show_camera_settings = true;
-                                ui.close();
-                            }
-                        });
-                        ui.separator();
-                        ui.label(format!("{:.0} FPS", fps));
-                    });
-                });
-            egui::SidePanel::right("editor-sidebar")
-                .default_width(400.0)
-                .width_range(320.0..=520.0)
-                .resizable(true)
-                .show(context, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.active_tab == EditorTab::Scene, "Scene")
-                            .clicked()
-                        {
-                            self.active_tab = EditorTab::Scene;
-                        }
-                        if ui
-                            .selectable_label(self.active_tab == EditorTab::Lights, "Lights")
-                            .clicked()
-                        {
-                            self.active_tab = EditorTab::Lights;
-                        }
-                        if ui
-                            .selectable_label(self.active_tab == EditorTab::Animation, "Animation")
-                            .clicked()
-                        {
-                            self.active_tab = EditorTab::Animation;
-                        }
-                        if ui
-                            .selectable_label(self.active_tab == EditorTab::Render, "Render")
-                            .clicked()
-                        {
-                            self.active_tab = EditorTab::Render;
-                        }
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor-sidebar-content")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.active_tab == EditorTab::Scene {
-                                draw_scene_panel(ScenePanelContext {
-                                    ui,
-                                    world: &world,
-                                    scene_path: &self.scene_path,
-                                    scene_dirty: self.scene_dirty,
-                                    scene_loading: engine.io_job_status(IoJobKind::SceneLoad)
-                                        != EngineIoJobStatus::Idle,
-                                    scene_load_dialog: self.scene_load_dialog.is_some(),
-                                    scene_save_dialog: self.scene_save_dialog.is_some(),
-                                    scene_status: &self.scene_status,
-                                    asset_path: &self.asset_path,
-                                    asset_dialog: self.asset_dialog.is_some(),
-                                    asset_import: engine.io_job_status(IoJobKind::AssetImport)
-                                        != EngineIoJobStatus::Idle,
-                                    asset_status: &self.asset_status,
-                                    stored_selection: &mut self.selected_scene_item,
-                                    selected_scene_item: &mut selected_scene_item,
-                                    multi_selection: &self.multi_selection,
-                                    morph_filter: &mut self.morph_filter,
-                                    parent_change: &mut pending.parent_change,
-                                    name_change: &mut pending.name_change,
-                                    transform_change: &mut pending.transform_change,
-                                });
-                            } else if self.active_tab == EditorTab::Lights {
-                                selected_scene_item = draw_lights_panel(
-                                    &mut self.scene_status,
-                                    ui,
-                                    &world,
-                                    &mut local_lights_after,
-                                    selected_scene_item,
-                                    &mut requests.add_local_light,
-                                    &mut requests.delete_selection,
-                                );
-                            } else if self.active_tab == EditorTab::Animation {
-                                draw_animation_panel(
-                                    ui,
-                                    selected_scene_item,
-                                    &world,
-                                    &mut self.morph_filter,
-                                    &mut pending.animation_change,
-                                    &mut pending.animation_time_change,
-                                    &mut pending.pause_morph_animation,
-                                    &mut pending.morph_weights_change,
-                                );
-                            } else {
-                                let environment_is_loading =
-                                    renderer_view.environment_is_loading || environment_load_queued;
-                                let actions: RenderPanelActions =
-                                    draw_render_panel(RenderPanelContext {
-                                        ui,
-                                        frame_time,
-                                        fps,
-                                        cpu_frame_time,
-                                        timings,
-                                        supported_msaa_samples: renderer_view
-                                            .supported_msaa_samples,
-                                        environment_name: renderer_view.environment_name,
-                                        environment_mip_count: renderer_view.environment_mip_count,
-                                        environment_is_loading,
-                                        material_labels: &renderer_view.material_labels,
-                                        settings: &mut settings,
-                                        selected_params: &mut selected_params,
-                                        selected_material: &mut self.selected_material,
-                                        material_count,
-                                        profile_capture: &mut self.profile_capture,
-                                        profile_status: &mut self.profile_status,
-                                        environment_dialog: self.environment_dialog.is_some(),
-                                        environment_path: &mut self.environment_path,
-                                        status: &self.status,
-                                    });
-                                requests.load_environment |= actions.load_environment;
-                                requests.pick_environment |= actions.pick_environment;
-                                requests.start_profile_capture = actions.start_profile_capture;
-                            }
-                        });
-                    ui.separator();
-                    ui.small("LMB: select/marquee/drag | Ctrl+LMB: add/remove | RMB: look");
-                });
-
-            if requests.start_profile_capture {
-                editor_commands.push(EditorCommand::StartProfileCapture);
-            }
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(context, |ui| {
-                    let viewport_rect = ui.max_rect();
-                    self.viewport_rect = Some(viewport_rect);
-                    let had_gizmo_drag = self.gizmo_drag.is_some();
-                    let had_multi_drag = self.multi_drag.is_some();
-                    pending.gizmo_scene_edit = paint_scene_gizmo(
-                        ui,
-                        viewport_rect,
-                        context.screen_rect(),
-                        &camera,
-                        &world,
-                        &mut local_lights_after,
-                        &mut selected_scene_item,
-                        &mut self.multi_selection,
-                        &mut self.marquee_selection,
-                        &mut self.multi_drag,
-                        self.gizmo_mode,
-                        &mut self.gizmo_drag,
-                    );
-                    if !had_gizmo_drag && self.gizmo_drag.is_some() {
-                        self.history
-                            .record_gizmo_start(&world, selected_scene_item, &render_state);
-                    }
-                    if !had_multi_drag && self.multi_drag.is_some() {
-                        self.history
-                            .record_gizmo_start(&world, selected_scene_item, &render_state);
-                    }
-                });
-
-            if self.visible && self.show_camera_settings {
-                egui::Window::new("Camera controls")
-                    .default_width(300.0)
-                    .resizable(false)
-                    .open(&mut self.show_camera_settings)
-                    .show(context, |ui| {
-                        ui.label("Viewport navigation");
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    self.camera_control_mode == CameraControlMode::ClickToCapture,
-                                    "Click to capture",
-                                )
-                                .clicked()
-                            {
-                                self.camera_control_mode = CameraControlMode::ClickToCapture;
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.camera_control_mode == CameraControlMode::HoldMouseButton,
-                                    "Hold mouse",
-                                )
-                                .clicked()
-                            {
-                                self.camera_control_mode = CameraControlMode::HoldMouseButton;
-                            }
-                        });
-                        if self.camera_control_mode == CameraControlMode::ClickToCapture {
-                            ui.label("Click the viewport to capture the cursor.");
-                            ui.label("Press Esc to release it.");
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.label("Look while holding");
-                                egui::ComboBox::from_id_salt("camera-look-button")
-                                    .selected_text(match self.camera_look_button {
-                                        CameraLookButton::Left => "LMB",
-                                        CameraLookButton::Right => "RMB",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.camera_look_button,
-                                            CameraLookButton::Right,
-                                            "Right mouse button",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.camera_look_button,
-                                            CameraLookButton::Left,
-                                            "Left mouse button",
-                                        );
-                                    });
-                            });
-                            ui.label("The cursor returns when the button is released.");
-                        }
-                        ui.separator();
-                        ui.label("Move: W A S D");
-                        ui.label("Up / down: Space / Shift");
-                    });
-            }
-        });
+        let mut ui_frame = FrameUiContext {
+            camera,
+            world,
+            engine,
+            camera_cursor_captured,
+            frame_time,
+            fps,
+            cpu_frame_time,
+            timings,
+            renderer_view,
+            environment_load_queued,
+            settings,
+            selected_params,
+            material_count,
+            render_state,
+            editor_commands,
+            requests,
+            pending,
+            selected_scene_item,
+            local_lights_after,
+        };
+        let output = self.draw_editor_ui(input, &mut ui_frame);
+        let FrameUiContext {
+            camera,
+            world,
+            settings,
+            selected_params,
+            mut render_state,
+            mut editor_commands,
+            mut requests,
+            mut pending,
+            mut selected_scene_item,
+            mut local_lights_after,
+            ..
+        } = ui_frame;
         let local_light_collection_change_requested = self.apply_local_light_requests(
             &camera,
             &world,

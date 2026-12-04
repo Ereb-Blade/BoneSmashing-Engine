@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec3};
 
-use crate::scene::Transform;
+use crate::math::Transform;
 use crate::scene::entity::RenderObject;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -348,7 +348,6 @@ impl World {
         &self.local_lights
     }
 
-    #[allow(dead_code)]
     pub fn local_light_mut(&mut self, index: usize) -> Option<&mut LocalLight> {
         self.local_lights.get_mut(index)
     }
@@ -423,7 +422,6 @@ impl World {
         Ok(updated)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn aim_light_at(&self, light: &mut LocalLight, target: Vec3) -> Result<(), String> {
         let position = self.light_world_position(light);
         let world_direction = (target - position).normalize_or_zero();
@@ -446,7 +444,6 @@ impl World {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn set_local_light_parent(
         &mut self,
         index: usize,
@@ -515,7 +512,6 @@ impl World {
         self.add_local_light(light).ok()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_local_lights(&mut self, lights: Vec<LocalLight>) {
         self.local_lights = lights;
     }
@@ -1161,7 +1157,6 @@ impl World {
         &self.objects
     }
 
-    #[allow(dead_code)]
     pub(crate) fn objects_mut(&mut self) -> &mut [RenderObject] {
         for &object_id in &self.object_ids.clone() {
             self.mark_object_dirty(object_id);
@@ -1174,7 +1169,6 @@ impl World {
 mod tests {
     use super::*;
     use crate::core::{MaterialId, MeshId};
-    use crate::scene::Transform;
     use glam::Vec3;
 
     #[test]

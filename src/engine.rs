@@ -5,10 +5,11 @@ use crate::asset::gltf::{AnimationClipSample, GltfPrimitiveInstance, LoadedGltfM
 use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
 use crate::camera::Camera;
 use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobQueue};
+use crate::math::Transform;
 use crate::render_settings::RendererSettings;
 use crate::scene::{
     LoadedScene, ModelAnimationClip, ModelAnimationPlayback, ModelAnimationTransition,
-    ModelGroupId, ObjectId, RenderObject, SceneFile, Transform, World, load_scene,
+    ModelGroupId, ObjectId, RenderObject, SceneFile, World, load_scene,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +40,6 @@ fn animation_sample_state(playback: ModelAnimationPlayback) -> AnimationSampleSt
     }
 }
 
-#[allow(dead_code)]
 pub struct Engine {
     world: World,
     camera: Camera,
@@ -50,7 +50,6 @@ pub struct Engine {
     animated_node_transforms: Vec<(usize, Transform)>,
 }
 
-#[allow(dead_code)]
 impl Engine {
     pub fn new(world: World, camera: Camera) -> Self {
         Self {

@@ -213,4 +213,21 @@ mod tests {
             "При вырожденной матрице ожидается IDENTITY"
         );
     }
+
+    #[test]
+    fn transform_identity_matrix() {
+        let transform = Transform::default();
+        assert_eq!(transform.to_matrix(), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn transform_translation_and_scale() {
+        let transform = Transform {
+            position: Vec3::new(10.0, 20.0, 30.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(2.0, 3.0, 4.0),
+        };
+        let transformed_point = transform.to_matrix().transform_point3(Vec3::ONE);
+        assert_eq!(transformed_point, Vec3::new(12.0, 23.0, 34.0));
+    }
 }

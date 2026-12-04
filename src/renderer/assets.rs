@@ -778,7 +778,7 @@ pub(crate) fn remap_retained_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::Transform;
+    use crate::math::Transform;
 
     #[test]
     fn remap_rejects_missing_asset_ids_without_mutating_objects() {

@@ -7,7 +7,6 @@ pub struct RendererStateSnapshot {
     pub(crate) materials: Vec<MaterialParams>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct RendererProfileSnapshot {
     pub(crate) adapter_name: String,
     pub(crate) settings: RendererSettings,
@@ -21,7 +20,6 @@ pub(crate) struct RendererProfileSnapshot {
     pub(crate) estimated_asset_bounds_screen_percent: f32,
 }
 
-#[allow(dead_code)]
 pub(crate) struct RendererEditorSnapshot<'a> {
     pub(crate) supported_msaa_samples: &'a [u32],
     pub(crate) environment_name: &'a str,

@@ -1,7 +1,8 @@
 use glam::{Mat4, Quat, Vec3};
 
 use crate::camera::Camera;
-use crate::scene::{LocalLight, LocalLightKind, ObjectId, Transform, World};
+use crate::math::Transform;
+use crate::scene::{LocalLight, LocalLightKind, ObjectId, World};
 
 use super::SceneEdit;
 use super::SceneSelection;

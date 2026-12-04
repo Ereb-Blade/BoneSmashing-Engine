@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use glam::Mat4;
 
-use crate::scene::{LocalLightKind, ModelGroupId, Transform, World};
+use crate::math::Transform;
+use crate::scene::{LocalLightKind, ModelGroupId, World};
 
 use super::SceneSelection;
 

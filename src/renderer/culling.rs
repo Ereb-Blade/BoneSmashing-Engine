@@ -258,7 +258,7 @@ pub(crate) fn sphere_in_view(center: Vec3, radius: f32, view_projection: Mat4) -
 mod tests {
     use super::*;
     use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
-    use crate::scene::Transform;
+    use crate::math::Transform;
 
     #[test]
     fn object_model_matrix_fast_path_preserves_standalone_and_group_transforms() {

@@ -6,13 +6,14 @@ use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
 use crate::engine::{Engine, EngineIoJobStatus};
 use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobResult};
+use crate::math::Transform;
 use crate::render_settings::RendererSettings;
 use crate::renderer::state::{
     RenderTimings, RendererEditorSnapshot, RendererProfileSnapshot, RendererStateSnapshot,
 };
 use crate::scene::{
     LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectId,
-    RenderObject, SceneEnvironment, Transform, World,
+    RenderObject, SceneEnvironment, World,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Serialize;

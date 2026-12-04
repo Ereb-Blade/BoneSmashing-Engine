@@ -1,4 +1,5 @@
-use crate::scene::{ModelGroupId, ObjectId, Transform, World};
+use crate::math::Transform;
+use crate::scene::{ModelGroupId, ObjectId, World};
 use std::{collections::HashMap, path::Path};
 
 use super::super::{SceneSelection, edit_transform, show_local_light_tree, show_model_group_tree};

@@ -27,12 +27,13 @@ use crate::editor::{
 };
 use crate::engine::Engine;
 use crate::input::Input;
+use crate::math::Transform;
 use crate::render_settings::RendererSettings;
 use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
     AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
-    RenderObject, SceneFile, Transform, World, build_world,
+    RenderObject, SceneFile, World, build_world,
 };
 
 mod runtime;
@@ -365,7 +366,6 @@ fn apply_scene_command(
 }
 
 impl App {
-    #[allow(dead_code)]
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
     }

@@ -1,9 +1,9 @@
 use glam::Mat4;
 use std::path::PathBuf;
 
-use super::transform::Transform;
 use super::world::ModelGroupId;
 use crate::core::{MaterialId, MeshId};
+use crate::math::Transform;
 
 #[derive(Clone, Debug)]
 pub struct AssetSource {

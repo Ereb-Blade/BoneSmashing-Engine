@@ -148,7 +148,6 @@ fn build_light_uniform(settings: RendererSettings, world: &World) -> LightUnifor
     }
 }
 
-#[allow(dead_code)]
 fn estimated_screen_coverage_percent(camera: &Camera, meshes: &[Mesh], world: &World) -> f32 {
     let tan_half_fov = (45.0_f32.to_radians() * 0.5).tan();
     if !camera.aspect.is_finite() || camera.aspect <= 0.0 || tan_half_fov <= 0.0 {
@@ -207,7 +206,6 @@ fn estimated_screen_coverage_percent(camera: &Camera, meshes: &[Mesh], world: &W
     (rectangle_union_area(&rectangles) * 100.0).clamp(0.0, 100.0)
 }
 
-#[allow(dead_code)]
 fn rectangle_union_area(rectangles: &[(f32, f32, f32, f32)]) -> f32 {
     let mut x_edges: Vec<_> = rectangles
         .iter()
@@ -980,7 +978,6 @@ impl Renderer {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn editor_snapshot(&self) -> RendererEditorSnapshot<'_> {
         RendererEditorSnapshot {
             supported_msaa_samples: self.supported_msaa_samples(),
@@ -996,7 +993,6 @@ impl Renderer {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn profile_snapshot(
         &self,
         camera: &Camera,

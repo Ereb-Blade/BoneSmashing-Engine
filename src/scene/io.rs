@@ -1,11 +1,11 @@
 use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
 use crate::camera::Camera;
+use crate::math::Transform;
 use crate::render_settings::RendererSettings;
 use crate::scene::serialization::{SceneCamera, resolve_asset_path, store_scene_path};
 use crate::scene::{
     AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,
-    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, Transform,
-    World,
+    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, World,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -932,10 +932,10 @@ impl SceneGroup {
 mod tests {
     use super::*;
     use crate::core::{MaterialId, MeshId};
+    use crate::math::Transform;
     use crate::scene::build_world;
     use crate::scene::{
-        AnimationKeyboardControl, ModelAnimationPlayback, ModelGroupId, RenderObject, Transform,
-        World,
+        AnimationKeyboardControl, ModelAnimationPlayback, ModelGroupId, RenderObject, World,
     };
 
     #[test]

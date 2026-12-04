@@ -29,7 +29,10 @@ mod panels;
 mod profile;
 mod selection;
 mod viewport;
-use frame::{FrameRequests, PendingSceneChanges, camera_forward, collect_scene_edits};
+use frame::{
+    FrameRequests, HistoryFrame, PendingSceneChanges, UndoRedoFrame, camera_forward,
+    collect_scene_edits,
+};
 use history::UndoHistory;
 use profile::{PROFILE_DURATION, PROFILE_WARMUP};
 #[cfg(test)]
@@ -1749,42 +1752,16 @@ impl DebugUi {
         let render_state_modified =
             settings != settings_before || selected_params != selected_params_before;
         let scene_edits = collect_scene_edits(&world, &mut pending);
-        if render_state_modified {
-            self.history
-                .record(&world, selected_scene_item, &render_state);
-        } else if scene_edits.is_empty() && local_lights_changed {
-            if local_light_collection_change_requested {
-                self.history
-                    .record(&world, selected_scene_item, &render_state);
-            } else if let Some(SceneSelection::Light(index)) = selected_scene_item {
-                let pointer_down = self.context.input(|input| input.pointer.any_down());
-                self.history.record_local_light(
-                    &world,
-                    selected_scene_item,
-                    index,
-                    pointer_down,
-                    &render_state,
-                );
-            } else {
-                self.history
-                    .record(&world, selected_scene_item, &render_state);
-            }
-        }
-        let transform_edit = match scene_edits.as_slice() {
-            [SceneEdit::SetTransform(selection, transform)] => Some((*selection, *transform)),
-            _ => None,
-        };
-        if let Some((selection, _)) = transform_edit {
-            let pointer_down = self.context.input(|input| input.pointer.any_down());
-            self.history.record_transform_with_local_lights(
-                &world,
-                selected_scene_item,
-                selection,
-                pointer_down,
-                &render_state,
-                local_lights_override,
-            );
-        }
+        let transform_edit = self.record_history(HistoryFrame {
+            world: &world,
+            selected_scene_item,
+            render_state: &render_state,
+            scene_edits: &scene_edits,
+            render_state_modified,
+            local_lights_changed,
+            local_light_collection_change_requested,
+            local_lights_override,
+        });
         scene_modified |= local_lights_changed;
         scene_modified |= render_state_modified;
         if render_state_modified {
@@ -1801,64 +1778,20 @@ impl DebugUi {
             self.history.active_transform_selection = None;
             self.history.active_local_light = None;
         }
-        let mut history_state_restored = false;
-        if requests.undo_requested {
-            let mut undo_render_state = render_state.clone();
-            let mut undo_world = match world_with_pending_edits(
-                &world,
-                &scene_edits,
-                pending.gizmo_scene_edit.as_ref(),
+        let (history_modified, history_state_restored) = self.apply_undo_redo(
+            &requests,
+            UndoRedoFrame {
+                world: &world,
+                scene_edits: &scene_edits,
+                gizmo_scene_edit: pending.gizmo_scene_edit.as_ref(),
                 local_lights_override,
-                pending.animation_time_change,
-            ) {
-                Ok(world) => world,
-                Err(error) => {
-                    self.scene_status = Some(Err(error));
-                    world.clone()
-                }
-            };
-            let undone = self.history.undo_with_local_lights(
-                &mut undo_world,
-                &mut selected_scene_item,
-                &mut undo_render_state,
-                None,
-            );
-            scene_modified |= undone;
-            if undone {
-                history_state_restored = true;
-                render_state = undo_render_state;
-                scene_commands.push(SceneCommand::RestoreWorld(Box::new(undo_world)));
-            }
-            self.gizmo_drag = None;
-        } else if requests.redo_requested {
-            let mut redo_render_state = render_state.clone();
-            let mut redo_world = match world_with_pending_edits(
-                &world,
-                &scene_edits,
-                pending.gizmo_scene_edit.as_ref(),
-                local_lights_override,
-                pending.animation_time_change,
-            ) {
-                Ok(world) => world,
-                Err(error) => {
-                    self.scene_status = Some(Err(error));
-                    world.clone()
-                }
-            };
-            let redone = self.history.redo_with_local_lights(
-                &mut redo_world,
-                &mut selected_scene_item,
-                &mut redo_render_state,
-                None,
-            );
-            scene_modified |= redone;
-            if redone {
-                history_state_restored = true;
-                render_state = redo_render_state;
-                scene_commands.push(SceneCommand::RestoreWorld(Box::new(redo_world)));
-            }
-            self.gizmo_drag = None;
-        }
+                animation_time_change: pending.animation_time_change,
+            },
+            &mut render_state,
+            &mut selected_scene_item,
+            &mut scene_commands,
+        );
+        scene_modified |= history_modified;
         if !scene_edits.is_empty() && !history_state_restored {
             if let Some((selection, transform)) = transform_edit {
                 scene_commands.push(SceneCommand::SetTransform(selection, transform));

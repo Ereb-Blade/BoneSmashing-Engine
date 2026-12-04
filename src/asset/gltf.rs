@@ -453,7 +453,10 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("assets").join("textures").join("texture.png"),
+            manifest_dir
+                .join("assets")
+                .join("textures")
+                .join("texture.png"),
             fixture_dir.join("normal.png"),
         )
         .unwrap();
@@ -504,7 +507,10 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("assets").join("textures").join("texture.png"),
+            manifest_dir
+                .join("assets")
+                .join("textures")
+                .join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
@@ -562,7 +568,10 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("assets").join("textures").join("texture.png"),
+            manifest_dir
+                .join("assets")
+                .join("textures")
+                .join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
@@ -618,7 +627,10 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("assets").join("textures").join("texture.png"),
+            manifest_dir
+                .join("assets")
+                .join("textures")
+                .join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
@@ -686,7 +698,10 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("assets").join("textures").join("texture.png"),
+            manifest_dir
+                .join("assets")
+                .join("textures")
+                .join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();

@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments, clippy::collapsible_if)]
-
 use crate::asset::MaterialParams;
 use crate::asset::ParsedAsset;
 use crate::camera::Camera;
@@ -1297,6 +1295,7 @@ impl DebugUi {
         self.mark_scene_dirty();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
         &mut self,
         engine: &mut Engine,

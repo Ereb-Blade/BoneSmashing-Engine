@@ -26,6 +26,7 @@ pub(in crate::editor) struct ScenePanelContext<'a> {
     pub(in crate::editor) transform_change: &'a mut Option<(SceneSelection, Transform)>,
 }
 
+#[allow(clippy::collapsible_if)]
 pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
     let ui = panel.ui;
     let world = panel.world;

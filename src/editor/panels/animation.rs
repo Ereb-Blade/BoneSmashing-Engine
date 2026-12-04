@@ -24,6 +24,7 @@ fn animation_clip_selector(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::editor) fn draw_animation_panel(
     ui: &mut egui::Ui,
     selection: Option<SceneSelection>,

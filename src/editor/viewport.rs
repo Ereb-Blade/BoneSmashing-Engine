@@ -487,6 +487,7 @@ pub(super) fn paint_local_light_icons(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub(super) fn paint_scene_gizmo(
     ui: &egui::Ui,
     viewport_rect: egui::Rect,

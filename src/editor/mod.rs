@@ -1309,8 +1309,6 @@ impl DebugUi {
         renderer_state: &RendererStateSnapshot,
         renderer_view: &RendererEditorSnapshot<'_>,
     ) -> Vec<EditorCommand> {
-        let camera = *engine.camera();
-        let world = engine.world().clone();
         self.update_profile_capture(timings, cpu_frame_time, fps);
         if let Some(result) = environment_load_result {
             self.handle_environment_load_result(result);
@@ -1340,9 +1338,12 @@ impl DebugUi {
         let selected_params_before = selected_params;
         let mut requests = FrameRequests::default();
         let pending = PendingSceneChanges::default();
+        self.poll_background_results(engine, &mut requests);
+        let camera = *engine.camera();
+        let world = engine.world();
         let selection_is_valid = self
             .selected_scene_item
-            .is_some_and(|selected| selection_is_valid(&world, selected));
+            .is_some_and(|selected| selection_is_valid(world, selected));
         let selected_scene_item = if selection_is_valid {
             self.selected_scene_item
         } else {
@@ -1350,12 +1351,11 @@ impl DebugUi {
         };
         let local_lights_before = world.local_lights().to_vec();
         let local_lights_after = local_lights_before.clone();
-        self.poll_background_results(engine, &mut requests);
         let input = self.platform.take_egui_input(window);
         let mut ui_frame = FrameUiContext {
             camera,
             world,
-            engine,
+            engine: &*engine,
             camera_cursor_captured,
             frame_time,
             fps,

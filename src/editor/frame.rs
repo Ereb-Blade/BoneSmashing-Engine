@@ -65,7 +65,7 @@ pub(super) struct SceneCommandFrame<'a> {
 
 pub(super) struct FrameUiContext<'a, 'renderer> {
     pub(super) camera: Camera,
-    pub(super) world: World,
+    pub(super) world: &'a World,
     pub(super) engine: &'a Engine,
     pub(super) camera_cursor_captured: bool,
     pub(super) frame_time: f32,
@@ -104,7 +104,7 @@ impl DebugUi {
     pub(super) fn apply_pending_scene_changes(&mut self, frame: &mut FrameUiContext<'_, '_>) {
         let local_light_collection_change_requested = self.apply_local_light_requests(
             &frame.camera,
-            &frame.world,
+            frame.world,
             frame.requests.add_local_light.take(),
             &mut frame.local_lights_after,
             &mut frame.selected_scene_item,
@@ -115,9 +115,9 @@ impl DebugUi {
         self.sync_multi_selection(frame.selected_scene_item);
         let render_state_modified = frame.settings != frame.settings_before
             || frame.selected_params != frame.selected_params_before;
-        let scene_edits = collect_scene_edits(&frame.world, &mut frame.pending);
+        let scene_edits = collect_scene_edits(frame.world, &mut frame.pending);
         let transform_edit = self.record_history(HistoryFrame {
-            world: &frame.world,
+            world: frame.world,
             selected_scene_item: frame.selected_scene_item,
             render_state: &frame.render_state,
             scene_edits: &scene_edits,
@@ -145,7 +145,7 @@ impl DebugUi {
         let (history_modified, history_state_restored) = self.apply_undo_redo(
             &frame.requests,
             UndoRedoFrame {
-                world: &frame.world,
+                world: frame.world,
                 scene_edits: &scene_edits,
                 gizmo_scene_edit: frame.pending.gizmo_scene_edit.as_ref(),
                 local_lights_override,
@@ -910,7 +910,7 @@ impl DebugUi {
     }
 
     fn draw_sidebar(&mut self, context: &egui::Context, frame: &mut FrameUiContext<'_, '_>) {
-        let world = &frame.world;
+        let world = frame.world;
         let engine = frame.engine;
         let renderer_view = frame.renderer_view;
         let environment_load_queued = frame.environment_load_queued;
@@ -1050,7 +1050,7 @@ impl DebugUi {
 
     fn draw_viewport(&mut self, context: &egui::Context, frame: &mut FrameUiContext<'_, '_>) {
         let camera = &frame.camera;
-        let world = &frame.world;
+        let world = frame.world;
         let render_state = &frame.render_state;
         let mut pending = std::mem::take(&mut frame.pending);
         let mut selected_scene_item = frame.selected_scene_item;

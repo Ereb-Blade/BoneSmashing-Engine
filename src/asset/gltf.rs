@@ -453,12 +453,12 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("texture.png"),
+            manifest_dir.join("assets").join("textures").join("texture.png"),
             fixture_dir.join("normal.png"),
         )
         .unwrap();
         let fixture_path = fixture_dir.join("normal-map.gltf");
-        let fixture = with_normal_map.replace("../../texture.png", "normal.png");
+        let fixture = with_normal_map.replace("../textures/texture.png", "normal.png");
         std::fs::write(&fixture_path, fixture).unwrap();
 
         let loaded = GltfModelData::load(&fixture_path);
@@ -504,12 +504,12 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("texture.png"),
+            manifest_dir.join("assets").join("textures").join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
         let fixture_path = fixture_dir.join("specular-glossiness.gltf");
-        let fixture = with_extension.replace("../../texture.png", "texture.png");
+        let fixture = with_extension.replace("../textures/texture.png", "texture.png");
         std::fs::write(&fixture_path, fixture).unwrap();
 
         let loaded = GltfModelData::load(&fixture_path);
@@ -562,12 +562,12 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("texture.png"),
+            manifest_dir.join("assets").join("textures").join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
         let fixture_path = fixture_dir.join("clearcoat.gltf");
-        let fixture = with_clearcoat.replace("../../texture.png", "texture.png");
+        let fixture = with_clearcoat.replace("../textures/texture.png", "texture.png");
         std::fs::write(&fixture_path, fixture).unwrap();
 
         let loaded = GltfModelData::load(&fixture_path);
@@ -618,12 +618,12 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("texture.png"),
+            manifest_dir.join("assets").join("textures").join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
         let fixture_path = fixture_dir.join("transmission.gltf");
-        let fixture = with_extensions.replace("../../texture.png", "texture.png");
+        let fixture = with_extensions.replace("../textures/texture.png", "texture.png");
         std::fs::write(&fixture_path, fixture).unwrap();
 
         let loaded = GltfModelData::load(&fixture_path);
@@ -686,12 +686,12 @@ mod tests {
         ));
         std::fs::create_dir(&fixture_dir).unwrap();
         std::fs::copy(
-            manifest_dir.join("texture.png"),
+            manifest_dir.join("assets").join("textures").join("texture.png"),
             fixture_dir.join("texture.png"),
         )
         .unwrap();
         let fixture_path = fixture_dir.join("uv-sets.gltf");
-        let fixture = with_uv_sets.replace("../../texture.png", "texture.png");
+        let fixture = with_uv_sets.replace("../textures/texture.png", "texture.png");
         std::fs::write(&fixture_path, fixture).unwrap();
 
         let loaded = GltfModelData::load(&fixture_path);

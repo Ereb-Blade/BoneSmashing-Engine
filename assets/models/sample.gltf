@@ -81,7 +81,7 @@
   ],
   "images": [
     {
-      "uri": "../../texture.png",
+      "uri": "../textures/texture.png",
       "mimeType": "image/jpeg"
     }
   ],

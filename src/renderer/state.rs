@@ -579,7 +579,7 @@ impl Renderer {
             &device,
             &queue,
             &pipeline_bundle.texture_bind_group_layout,
-            include_bytes!("../../Dark grey.jpg"),
+            include_bytes!("../../assets/textures/dark_grey.jpg"),
             4.0,
             MaterialParams {
                 base_color: [1.0, 1.0, 1.0, 1.0],

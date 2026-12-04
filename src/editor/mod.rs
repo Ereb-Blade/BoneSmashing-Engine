@@ -2011,85 +2011,18 @@ impl DebugUi {
         self.platform
             .handle_platform_output(window, output.platform_output);
 
-        if requests.pick_asset {
-            match Self::open_file_dialog(window, "3D models", &["glb", "gltf", "obj"], "model") {
-                Ok(receiver) => {
-                    self.asset_dialog = Some(receiver);
-                    self.asset_status = None;
-                }
-                Err(error) => {
-                    self.asset_status =
-                        Some(Err(format!("Could not open model file dialog: {error}")));
-                }
-            }
-        }
-        if requests.pick_environment {
-            match Self::open_file_dialog(window, "HDR environment", &["hdr", "exr"], "environment")
-            {
-                Ok(receiver) => {
-                    self.environment_dialog = Some(receiver);
-                    self.status = None;
-                }
-                Err(error) => {
-                    self.status = Some(Err(format!(
-                        "Could not open HDR environment file dialog: {error}"
-                    )));
-                }
-            }
-        }
-        if requests.pick_scene_to_load {
-            match Self::open_file_dialog(
-                window,
-                "BoneSmashing scenes",
-                &["bse-scene", "json"],
-                "scene-open",
-            ) {
-                Ok(receiver) => {
-                    self.scene_load_dialog = Some(receiver);
-                    self.scene_status = None;
-                }
-                Err(error) => {
-                    self.scene_status =
-                        Some(Err(format!("Could not open scene file dialog: {error}")));
-                }
-            }
-        }
-        if requests.pick_scene_to_save {
-            match Self::save_file_dialog(window) {
-                Ok(receiver) => {
-                    self.scene_save_dialog = Some(receiver);
-                    self.scene_status = None;
-                }
-                Err(error) => {
-                    self.scene_status =
-                        Some(Err(format!("Could not open scene save dialog: {error}")));
-                }
-            }
-        }
-        if requests.load_environment && !self.environment_path.trim().is_empty() {
-            editor_commands.push(EditorCommand::LoadEnvironment(Some(
-                Path::new(self.environment_path.trim()).to_path_buf(),
-            )));
-        }
+        self.run_file_dialogs(window, &requests, &mut editor_commands);
         if render_state != initial_render_state {
             editor_commands.push(EditorCommand::ApplyState(render_state.into_state()));
         }
-        editor_commands.extend(scene_commands.into_iter().map(EditorCommand::Scene));
-
-        let size = window.inner_size();
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [size.width.max(1), size.height.max(1)],
-            pixels_per_point: output.pixels_per_point,
-        };
-        let paint_jobs = self
-            .context
-            .tessellate(output.shapes, output.pixels_per_point);
-        self.prepared = Some(PreparedFrame {
-            paint_jobs,
-            textures_delta: output.textures_delta,
-            screen,
-        });
-        editor_commands
+        self.finish_frame(
+            window,
+            output.shapes,
+            output.textures_delta,
+            output.pixels_per_point,
+            editor_commands,
+            scene_commands,
+        )
     }
 
     fn open_file_dialog(

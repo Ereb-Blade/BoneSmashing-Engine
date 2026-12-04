@@ -1,5 +1,5 @@
 use glam::{Quat, Vec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use crate::render_settings::RendererSettings;
 use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
-    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
+    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId, ObjectId,
     RenderObject, SceneFile, World, build_world,
 };
 
@@ -276,6 +276,135 @@ enum SceneCommandOutcome {
     NoChange,
 }
 
+fn model_group_is_in_subtree(world: &World, root: ModelGroupId, group_id: ModelGroupId) -> bool {
+    let mut current = Some(group_id);
+    let mut remaining = world.model_group_ids().len();
+    while let Some(id) = current {
+        if id == root {
+            return true;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        current = world.model_group_parent(id);
+        remaining -= 1;
+    }
+    false
+}
+
+fn object_is_in_model_group_subtree(
+    world: &World,
+    object: &RenderObject,
+    root: ModelGroupId,
+) -> bool {
+    object
+        .model_group()
+        .is_some_and(|group_id| model_group_is_in_subtree(world, root, group_id))
+        || object
+            .parent_node()
+            .is_some_and(|group_id| model_group_is_in_subtree(world, root, group_id))
+}
+
+fn model_group_subtree_object_ids(world: &World, root: ModelGroupId) -> Vec<ObjectId> {
+    world
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object_is_in_model_group_subtree(world, object, root))
+        .filter_map(|(index, _)| world.object_id_at(index))
+        .collect()
+}
+
+fn delete_scene_items(
+    world: &mut World,
+    selections: &[SceneSelection],
+    promote_complete_model_selections: bool,
+) -> bool {
+    let mut selected_objects = Vec::new();
+    let mut model_groups = Vec::new();
+    let mut local_lights = Vec::new();
+    for selection in selections {
+        match selection {
+            SceneSelection::Model(id) => {
+                if world.model_group(*id).is_none() {
+                    return false;
+                }
+                model_groups.push(*id);
+            }
+            SceneSelection::Part(id) | SceneSelection::Object(id) => {
+                if world.get_object(*id).is_none() {
+                    return false;
+                }
+                selected_objects.push(*id);
+            }
+            SceneSelection::Light(index) => {
+                if world.local_lights().get(*index).is_none() {
+                    return false;
+                }
+                local_lights.push(*index);
+            }
+        }
+    }
+
+    let selected_object_set: HashSet<_> = selected_objects.iter().copied().collect();
+    if promote_complete_model_selections {
+        for &object_id in &selected_objects {
+            let Some(model_group) = world
+                .get_object(object_id)
+                .and_then(RenderObject::model_group)
+            else {
+                continue;
+            };
+            if model_groups.contains(&model_group) {
+                continue;
+            }
+            let group_objects = model_group_subtree_object_ids(world, model_group);
+            if !group_objects.is_empty()
+                && group_objects
+                    .iter()
+                    .all(|id| selected_object_set.contains(id))
+            {
+                model_groups.push(model_group);
+            }
+        }
+    }
+    model_groups.sort_unstable_by_key(|id| id.0);
+    model_groups.dedup();
+    let model_groups: Vec<_> = model_groups
+        .iter()
+        .copied()
+        .filter(|&group_id| {
+            !model_groups.iter().copied().any(|candidate| {
+                candidate != group_id && model_group_is_in_subtree(world, candidate, group_id)
+            })
+        })
+        .collect();
+    local_lights.sort_unstable();
+    local_lights.dedup();
+    let selected_objects: Vec<_> = selected_objects
+        .into_iter()
+        .filter(|&object_id| {
+            world.get_object(object_id).is_some_and(|object| {
+                !model_groups
+                    .iter()
+                    .any(|&group_id| object_is_in_model_group_subtree(world, object, group_id))
+            })
+        })
+        .collect();
+
+    let mut deleted = false;
+    for index in local_lights.into_iter().rev() {
+        deleted |= world.remove_local_light(index).is_some();
+    }
+    for group_id in model_groups {
+        deleted |= world.remove_model_group(group_id).is_some();
+    }
+    for object_id in selected_objects {
+        deleted |= world.remove_object(object_id).is_some();
+    }
+    deleted
+}
+
 fn apply_scene_command(
     world: &mut World,
     command: SceneCommand,
@@ -367,13 +496,15 @@ fn apply_scene_command(
             )
         }
         SceneCommand::DeleteSceneItem(selection) => {
-            let deleted = match selection {
-                SceneSelection::Model(id) => world.remove_model_group(id).is_some(),
-                SceneSelection::Part(id) | SceneSelection::Object(id) => {
-                    world.remove_object(id).is_some()
-                }
-                SceneSelection::Light(index) => world.remove_local_light(index).is_some(),
-            };
+            let deleted = delete_scene_items(world, &[selection], false);
+            Ok(if deleted {
+                SceneCommandOutcome::Applied(None)
+            } else {
+                SceneCommandOutcome::NoChange
+            })
+        }
+        SceneCommand::DeleteSceneItems(selections) => {
+            let deleted = delete_scene_items(world, &selections, true);
             Ok(if deleted {
                 SceneCommandOutcome::Applied(None)
             } else {
@@ -1433,6 +1564,7 @@ impl ApplicationHandler for App {
                     let editor_commands = debug_ui.prepare_frame(
                         &mut self.engine,
                         window,
+                        self.input.cursor_locked,
                         dt,
                         self.displayed_fps,
                         self.displayed_cpu_frame_time,
@@ -1588,7 +1720,7 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{LocalLight, ObjectId};
+    use crate::scene::{LocalLight, ModelAnimationClip, ModelAnimationPlayback, ObjectId};
 
     #[test]
     fn scene_commands_add_duplicate_and_delete_scene_objects() {
@@ -1669,6 +1801,336 @@ mod tests {
             Ok(SceneCommandOutcome::Applied(None))
         ));
         assert_eq!(world.model_groups().len(), 1);
+    }
+
+    #[test]
+    fn deleting_all_marquee_selected_model_parts_removes_the_model_subtree() {
+        let mut world = World::new();
+        let model_path = PathBuf::from("animated.glb");
+        let root = world.add_model_group("Animated", model_path, Transform::default());
+        let node = world.add_empty_node("Animated node", Transform::default());
+        world.set_model_group_parent(node, Some(root)).unwrap();
+        let group = world.model_group_mut(root).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: "Walk".to_owned(),
+            duration: 1.0,
+        }];
+        group.animation = Some(ModelAnimationPlayback {
+            playing: true,
+            ..ModelAnimationPlayback::default()
+        });
+        let first = world
+            .add_group_object(
+                root,
+                RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT),
+            )
+            .unwrap();
+        let second = world
+            .add_group_object(
+                root,
+                RenderObject::new(
+                    Transform::from_translation(Vec3::X),
+                    MESH_CUBE,
+                    MATERIAL_DEFAULT,
+                ),
+            )
+            .unwrap();
+
+        let multi_selection = [first, second];
+        let delete_command = SceneCommand::DeleteSceneItems(
+            multi_selection
+                .iter()
+                .copied()
+                .map(SceneSelection::Part)
+                .collect(),
+        );
+        apply_scene_command(&mut world, delete_command).unwrap();
+
+        assert!(world.get_object(first).is_none());
+        assert!(
+            world.get_object(second).is_none(),
+            "deleting a marquee-selected model must remove every selected part"
+        );
+        assert!(world.model_group(root).is_none());
+        assert!(world.model_group(node).is_none());
+    }
+
+    #[test]
+    fn deleting_multiple_standalone_objects_is_atomic() {
+        let mut world = World::new();
+        let first = world.add_object(RenderObject::new(
+            Transform::default(),
+            MESH_CUBE,
+            MATERIAL_DEFAULT,
+        ));
+        let second = world.add_object(RenderObject::new(
+            Transform::from_translation(Vec3::X),
+            MESH_CUBE,
+            MATERIAL_DEFAULT,
+        ));
+        let missing = ObjectId(usize::MAX);
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItems(vec![
+                    SceneSelection::Object(first),
+                    SceneSelection::Object(second),
+                    SceneSelection::Object(missing),
+                ]),
+            ),
+            Ok(SceneCommandOutcome::NoChange)
+        ));
+        assert_eq!(world.objects().len(), 2);
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItems(vec![
+                    SceneSelection::Object(first),
+                    SceneSelection::Object(second),
+                ]),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        assert!(world.objects().is_empty());
+    }
+
+    #[test]
+    fn deleting_one_model_part_keeps_the_rest_of_its_subtree() {
+        let mut world = World::new();
+        let root = world.add_model_group("Model", PathBuf::from("model.glb"), Transform::default());
+        let node = world.add_empty_node("Node", Transform::default());
+        world.set_model_group_parent(node, Some(root)).unwrap();
+        let selected = world
+            .add_group_object(
+                root,
+                RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT),
+            )
+            .unwrap();
+        let remaining = world
+            .add_group_object(
+                root,
+                RenderObject::new(
+                    Transform::from_translation(Vec3::X),
+                    MESH_CUBE,
+                    MATERIAL_DEFAULT,
+                ),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            apply_scene_command(
+                &mut world,
+                SceneCommand::DeleteSceneItems(vec![SceneSelection::Part(selected)]),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        assert!(world.get_object(selected).is_none());
+        assert!(world.get_object(remaining).is_some());
+        assert!(world.model_group(root).is_some());
+        assert!(world.model_group(node).is_some());
+    }
+
+    #[test]
+    fn deleting_a_part_during_gltf_animation_does_not_restore_it() {
+        use crate::camera::Camera;
+        use crate::engine::Engine;
+
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("models")
+            .join("Verity.glb");
+        let animation_model = crate::asset::gltf::GltfModelData::load(&model_path)
+            .unwrap()
+            .into_loaded(0, 0)
+            .unwrap();
+        let animation = animation_model.animations[0].clone();
+        let node_hierarchy = animation_model.node_hierarchy.clone();
+        let instance = animation_model.instances.first().unwrap();
+        let node_index = instance.node_index;
+        let object_name = instance.name.clone();
+        let mesh_id = instance.mesh_id;
+        let material_id = instance.material_id;
+        let skin_matrices = instance.skin_matrices.clone();
+        let morph_weights = instance.morph_weights.clone();
+        let morph_target_names = instance.morph_target_names.clone();
+
+        let mut world = World::new();
+        let root = world.add_model_group("Animated", model_path.clone(), Transform::default());
+        let node_ids = create_gltf_node_groups(&mut world, root, &node_hierarchy).unwrap();
+        let object_id = world
+            .add_group_object(
+                root,
+                RenderObject::new(node_hierarchy[node_index].transform, mesh_id, material_id)
+                    .with_name(object_name)
+                    .with_skin_matrices(skin_matrices)
+                    .with_morph_weights(morph_weights)
+                    .with_morph_target_names(morph_target_names)
+                    .with_asset_source(model_path.clone(), 0),
+            )
+            .unwrap();
+        world
+            .set_object_parent_node(object_id, Some(node_ids[node_index]))
+            .unwrap();
+        let second_object = world
+            .add_group_object(root, world.get_object(object_id).unwrap().clone())
+            .unwrap();
+        world
+            .set_object_parent_node(second_object, Some(node_ids[node_index]))
+            .unwrap();
+        let group = world.model_group_mut(root).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: animation.name,
+            duration: animation.duration,
+        }];
+        group.animation = Some(ModelAnimationPlayback {
+            playing: true,
+            ..ModelAnimationPlayback::default()
+        });
+
+        let mut engine = Engine::new(
+            world,
+            Camera {
+                eye: Vec3::new(0.0, 2.0, 6.0),
+                yaw: -90.0_f32.to_radians(),
+                pitch: 0.0,
+                up: Vec3::Y,
+                aspect: 16.0 / 9.0,
+            },
+        );
+        engine.register_animation_model(model_path, animation_model);
+        let dt = animation.duration * 0.25;
+        engine.advance_animations(dt);
+        engine.update_gltf_animations();
+        let time_before_delete = engine
+            .world()
+            .model_group(root)
+            .unwrap()
+            .animation
+            .unwrap()
+            .time;
+
+        assert!(matches!(
+            apply_scene_command(
+                engine.world_mut(),
+                SceneCommand::DeleteSceneItems(vec![SceneSelection::Part(object_id)]),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        engine.advance_animations(dt);
+        engine.update_gltf_animations();
+
+        assert!(engine.world().get_object(object_id).is_none());
+        assert!(engine.world().get_object(second_object).is_some());
+        assert!(engine.world().model_group(root).is_some());
+        let playback = engine.world().model_group(root).unwrap().animation.unwrap();
+        assert!(playback.playing);
+        assert!(playback.time > time_before_delete);
+    }
+
+    #[test]
+    fn deleting_a_playing_model_preserves_animation_in_undo_and_redo_snapshots() {
+        use crate::camera::Camera;
+        use crate::engine::Engine;
+
+        let mut world = World::new();
+        let root = world.add_model_group(
+            "Animated",
+            PathBuf::from("animated.glb"),
+            Transform::default(),
+        );
+        let node = world.add_empty_node("Animated node", Transform::default());
+        world.set_model_group_parent(node, Some(root)).unwrap();
+        let group = world.model_group_mut(root).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: "Walk".to_owned(),
+            duration: 1.0,
+        }];
+        group.animation = Some(ModelAnimationPlayback {
+            playing: true,
+            ..ModelAnimationPlayback::default()
+        });
+        let first = world
+            .add_group_object(
+                root,
+                RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT),
+            )
+            .unwrap();
+        let second = world
+            .add_group_object(
+                root,
+                RenderObject::new(
+                    Transform::from_translation(Vec3::X),
+                    MESH_CUBE,
+                    MATERIAL_DEFAULT,
+                ),
+            )
+            .unwrap();
+        let camera = Camera {
+            eye: Vec3::new(0.0, 0.0, 5.0),
+            yaw: -90.0_f32.to_radians(),
+            pitch: 0.0,
+            up: Vec3::Y,
+            aspect: 16.0 / 9.0,
+        };
+        let mut engine = Engine::new(world, camera);
+        engine.advance_animations(0.25);
+        assert_eq!(
+            engine
+                .world()
+                .model_group(root)
+                .unwrap()
+                .animation
+                .unwrap()
+                .time,
+            0.25
+        );
+        let undo_snapshot = engine.world().clone();
+
+        assert!(matches!(
+            apply_scene_command(
+                engine.world_mut(),
+                SceneCommand::DeleteSceneItems(vec![
+                    SceneSelection::Part(first),
+                    SceneSelection::Part(second),
+                ]),
+            ),
+            Ok(SceneCommandOutcome::Applied(None))
+        ));
+        let redo_snapshot = engine.world().clone();
+        engine.update_gltf_animations();
+        engine.advance_animations(0.25);
+        assert!(engine.world().model_group(root).is_none());
+        assert!(engine.world().model_group(node).is_none());
+        assert!(engine.world().get_object(first).is_none());
+        assert!(engine.world().get_object(second).is_none());
+
+        assert!(matches!(
+            apply_scene_command(
+                engine.world_mut(),
+                SceneCommand::RestoreWorld(Box::new(undo_snapshot)),
+            ),
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        ));
+        let playback = engine.world().model_group(root).unwrap().animation.unwrap();
+        assert!(playback.playing);
+        assert_eq!(playback.time, 0.25);
+        assert!(engine.world().get_object(first).is_some());
+        assert!(engine.world().get_object(second).is_some());
+
+        assert!(matches!(
+            apply_scene_command(
+                engine.world_mut(),
+                SceneCommand::RestoreWorld(Box::new(redo_snapshot)),
+            ),
+            Ok(SceneCommandOutcome::AppliedWithoutUndo)
+        ));
+        engine.advance_animations(0.25);
+        engine.update_gltf_animations();
+        assert!(engine.world().model_group(root).is_none());
+        assert!(engine.world().get_object(first).is_none());
+        assert!(engine.world().get_object(second).is_none());
     }
 
     #[test]

@@ -118,6 +118,7 @@ pub(crate) enum SceneCommand {
     RestoreWorld(Box<World>),
     DuplicateSceneItem(SceneSelection),
     DeleteSceneItem(SceneSelection),
+    DeleteSceneItems(Vec<SceneSelection>),
 }
 
 #[derive(Clone)]
@@ -1272,6 +1273,9 @@ impl DebugUi {
     ) {
         self.record_undo_snapshot(previous_world, state);
         self.selected_scene_item = selection;
+        if selection.is_none() {
+            self.multi_selection.clear();
+        }
         self.gizmo_drag = None;
         self.mark_scene_dirty();
     }
@@ -1295,6 +1299,7 @@ impl DebugUi {
         &mut self,
         engine: &mut Engine,
         window: &Window,
+        camera_cursor_captured: bool,
         frame_time: f32,
         fps: f32,
         cpu_frame_time: f32,
@@ -1477,6 +1482,10 @@ impl DebugUi {
                             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                             egui::Key::Z,
                         );
+                    if !camera_cursor_captured {
+                        delete_selection |=
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+                    }
                 }
                 save_requested |= input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
             });
@@ -1573,7 +1582,8 @@ impl DebugUi {
                         {
                             add_empty_node = true;
                         }
-                        let has_selection = selected_scene_item.is_some();
+                        let has_selection =
+                            selected_scene_item.is_some() || !self.multi_selection.is_empty();
                         if ui
                             .add_enabled(
                                 scene_io_enabled && has_selection,
@@ -2104,8 +2114,20 @@ impl DebugUi {
         if duplicate_selection && let Some(selection) = selected_scene_item {
             scene_commands.push(SceneCommand::DuplicateSceneItem(selection));
         }
-        if delete_selection && let Some(selection) = selected_scene_item {
-            scene_commands.push(SceneCommand::DeleteSceneItem(selection));
+        if delete_selection {
+            if self.multi_selection.is_empty() {
+                if let Some(selection) = selected_scene_item {
+                    scene_commands.push(SceneCommand::DeleteSceneItem(selection));
+                }
+            } else {
+                scene_commands.push(SceneCommand::DeleteSceneItems(
+                    self.multi_selection
+                        .iter()
+                        .copied()
+                        .map(SceneSelection::Part)
+                        .collect(),
+                ));
+            }
         }
         if scene_modified {
             self.mark_scene_dirty();
@@ -2290,6 +2312,67 @@ mod tests {
             settings: RendererSettings::default(),
             materials: vec![MaterialParams::default()],
         }
+    }
+
+    #[test]
+    fn multi_selected_model_deletion_is_one_undo_redo_step() {
+        let mut world = World::new();
+        let model = world.add_model_group(
+            "Animated",
+            PathBuf::from("animated.glb"),
+            Transform::default(),
+        );
+        let node = world.add_empty_node("Node", Transform::default());
+        world.set_model_group_parent(node, Some(model)).unwrap();
+        let group = world.model_group_mut(model).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: "Walk".to_owned(),
+            duration: 1.0,
+        }];
+        group.animation = Some(ModelAnimationPlayback {
+            playing: true,
+            time: 0.4,
+            ..ModelAnimationPlayback::default()
+        });
+        let first = world
+            .add_group_object(
+                model,
+                RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT),
+            )
+            .unwrap();
+        let second = world
+            .add_group_object(
+                model,
+                RenderObject::new(
+                    Transform::from_translation(Vec3::X),
+                    MESH_CUBE,
+                    MATERIAL_DEFAULT,
+                ),
+            )
+            .unwrap();
+        let selection = Some(SceneSelection::Part(first));
+        let mut history = UndoHistory::default();
+        history.record(&world, selection, &test_render_state());
+
+        world.remove_model_group(model).unwrap();
+        let mut current_selection = None;
+        let mut render_state = test_render_state();
+        assert!(history.undo(&mut world, &mut current_selection, &mut render_state));
+        assert!(current_selection == selection);
+        assert!(world.get_object(first).is_some());
+        assert!(world.get_object(second).is_some());
+        assert!(world.model_group(node).is_some());
+        let playback = world.model_group(model).unwrap().animation.unwrap();
+        assert!(playback.playing);
+        assert_eq!(playback.time, 0.4);
+        assert!(!history.undo(&mut world, &mut current_selection, &mut render_state));
+
+        assert!(history.redo(&mut world, &mut current_selection, &mut render_state));
+        assert!(current_selection.is_none());
+        assert!(world.model_group(model).is_none());
+        assert!(world.get_object(first).is_none());
+        assert!(world.get_object(second).is_none());
+        assert!(!history.redo(&mut world, &mut current_selection, &mut render_state));
     }
 
     #[test]

@@ -291,3 +291,63 @@ impl DebugUi {
         }
     }
 }
+
+pub(super) fn collect_scene_edits(
+    world: &World,
+    pending: &mut PendingSceneChanges,
+) -> Vec<SceneEdit> {
+    let mut scene_edits = Vec::new();
+    if let Some((group_id, parent)) = pending.parent_change.take()
+        && world.model_group_parent(group_id) != parent
+    {
+        scene_edits.push(SceneEdit::ReparentModelGroup(group_id, parent));
+    }
+    if let Some((selection, name)) = pending.name_change.take()
+        && selected_name(world, selection).is_some_and(|current| current != name.as_str())
+    {
+        scene_edits.push(SceneEdit::SetName(selection, name));
+    }
+    if let Some((selection, transform)) = pending.transform_change.take()
+        && selected_transform(world, selection).is_some_and(|current| {
+            current.position != transform.position
+                || current.rotation != transform.rotation
+                || current.scale != transform.scale
+        })
+    {
+        scene_edits.push(SceneEdit::SetTransform(selection, transform));
+    }
+    if let Some((group_id, mut playback)) = pending.animation_change.take()
+        && let Some(current) = world
+            .model_group(group_id)
+            .and_then(|group| group.animation)
+    {
+        if pending.pause_morph_animation.take() == Some(group_id) {
+            playback.playing = false;
+        }
+        if playback != current {
+            scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
+        }
+    } else if let Some(group_id) = pending.pause_morph_animation.take()
+        && let Some(mut playback) = world
+            .model_group(group_id)
+            .and_then(|group| group.animation)
+    {
+        playback.playing = false;
+        if world
+            .model_group(group_id)
+            .and_then(|group| group.animation)
+            != Some(playback)
+        {
+            scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
+        }
+    }
+    if let Some((selection, weights)) = pending.morph_weights_change.take()
+        && let SceneSelection::Part(object_id) | SceneSelection::Object(object_id) = selection
+        && world
+            .get_object(object_id)
+            .is_some_and(|object| object.morph_weights() != weights)
+    {
+        scene_edits.push(SceneEdit::SetMorphWeights(object_id, weights));
+    }
+    scene_edits
+}

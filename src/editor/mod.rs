@@ -29,7 +29,7 @@ mod panels;
 mod profile;
 mod selection;
 mod viewport;
-use frame::{FrameRequests, PendingSceneChanges, camera_forward};
+use frame::{FrameRequests, PendingSceneChanges, camera_forward, collect_scene_edits};
 use history::UndoHistory;
 use profile::{PROFILE_DURATION, PROFILE_WARMUP};
 #[cfg(test)]
@@ -1748,59 +1748,7 @@ impl DebugUi {
         self.sync_multi_selection(selected_scene_item);
         let render_state_modified =
             settings != settings_before || selected_params != selected_params_before;
-        let mut scene_edits = Vec::new();
-        if let Some((group_id, parent)) = pending.parent_change
-            && world.model_group_parent(group_id) != parent
-        {
-            scene_edits.push(SceneEdit::ReparentModelGroup(group_id, parent));
-        }
-        if let Some((selection, name)) = pending.name_change
-            && selected_name(&world, selection).is_some_and(|current| current != name.as_str())
-        {
-            scene_edits.push(SceneEdit::SetName(selection, name));
-        }
-        if let Some((selection, transform)) = pending.transform_change
-            && selected_transform(&world, selection).is_some_and(|current| {
-                current.position != transform.position
-                    || current.rotation != transform.rotation
-                    || current.scale != transform.scale
-            })
-        {
-            scene_edits.push(SceneEdit::SetTransform(selection, transform));
-        }
-        if let Some((group_id, mut playback)) = pending.animation_change
-            && let Some(current) = world
-                .model_group(group_id)
-                .and_then(|group| group.animation)
-        {
-            if pending.pause_morph_animation == Some(group_id) {
-                playback.playing = false;
-            }
-            if playback != current {
-                scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
-            }
-        } else if let Some(group_id) = pending.pause_morph_animation
-            && let Some(mut playback) = world
-                .model_group(group_id)
-                .and_then(|group| group.animation)
-        {
-            playback.playing = false;
-            if world
-                .model_group(group_id)
-                .and_then(|group| group.animation)
-                != Some(playback)
-            {
-                scene_edits.push(SceneEdit::SetAnimationPlayback(group_id, playback));
-            }
-        }
-        if let Some((selection, weights)) = pending.morph_weights_change
-            && let SceneSelection::Part(object_id) | SceneSelection::Object(object_id) = selection
-            && world
-                .get_object(object_id)
-                .is_some_and(|object| object.morph_weights() != weights)
-        {
-            scene_edits.push(SceneEdit::SetMorphWeights(object_id, weights));
-        }
+        let scene_edits = collect_scene_edits(&world, &mut pending);
         if render_state_modified {
             self.history
                 .record(&world, selected_scene_item, &render_state);

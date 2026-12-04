@@ -240,3 +240,54 @@ impl DebugUi {
         editor_commands
     }
 }
+
+impl DebugUi {
+    pub(super) fn apply_local_light_requests(
+        &mut self,
+        camera: &Camera,
+        world: &World,
+        add_local_light: Option<LocalLightKind>,
+        local_lights_after: &mut Vec<LocalLight>,
+        selected_scene_item: &mut Option<SceneSelection>,
+    ) -> bool {
+        let local_light_collection_change_requested = add_local_light.is_some();
+        if let Some(kind) = add_local_light {
+            let forward = camera_forward(camera);
+            let position = (camera.eye + forward * 3.0).to_array();
+            let name = match kind {
+                LocalLightKind::Point => format!("Point Light {}", world.local_lights().len() + 1),
+                LocalLightKind::Spot => format!("Spot Light {}", world.local_lights().len() + 1),
+            };
+            let light = match kind {
+                LocalLightKind::Point => LocalLight::point(name, position),
+                LocalLightKind::Spot => LocalLight::spot(name, position, forward.to_array()),
+            };
+            match world.validate_local_light(&light) {
+                Ok(()) => {
+                    let index = local_lights_after.len();
+                    local_lights_after.push(light);
+                    *selected_scene_item = Some(SceneSelection::Light(index));
+                }
+                Err(error) => self.scene_status = Some(Err(error)),
+            }
+        }
+        local_light_collection_change_requested
+    }
+
+    pub(super) fn sync_multi_selection(&mut self, selected_scene_item: Option<SceneSelection>) {
+        self.selected_scene_item = selected_scene_item;
+        match selected_scene_item {
+            Some(selection) => {
+                if let Some(id) = object_id(selection) {
+                    if !self.multi_selection.contains(&id) {
+                        self.multi_selection.clear();
+                        self.multi_selection.push(id);
+                    }
+                } else {
+                    self.multi_selection.clear();
+                }
+            }
+            None => self.multi_selection.clear(),
+        }
+    }
+}

@@ -1736,43 +1736,16 @@ impl DebugUi {
                     });
             }
         });
-        let local_light_collection_change_requested = requests.add_local_light.is_some();
-        if let Some(kind) = requests.add_local_light {
-            let forward = camera_forward(&camera);
-            let position = (camera.eye + forward * 3.0).to_array();
-            let name = match kind {
-                LocalLightKind::Point => format!("Point Light {}", world.local_lights().len() + 1),
-                LocalLightKind::Spot => format!("Spot Light {}", world.local_lights().len() + 1),
-            };
-            let light = match kind {
-                LocalLightKind::Point => LocalLight::point(name, position),
-                LocalLightKind::Spot => LocalLight::spot(name, position, forward.to_array()),
-            };
-            match world.validate_local_light(&light) {
-                Ok(()) => {
-                    let index = local_lights_after.len();
-                    local_lights_after.push(light);
-                    selected_scene_item = Some(SceneSelection::Light(index));
-                }
-                Err(error) => self.scene_status = Some(Err(error)),
-            }
-        }
+        let local_light_collection_change_requested = self.apply_local_light_requests(
+            &camera,
+            &world,
+            requests.add_local_light.take(),
+            &mut local_lights_after,
+            &mut selected_scene_item,
+        );
         let local_lights_changed = local_lights_after != local_lights_before;
         let local_lights_override = local_lights_changed.then_some(local_lights_after.as_slice());
-        self.selected_scene_item = selected_scene_item;
-        match selected_scene_item {
-            Some(selection) => {
-                if let Some(id) = object_id(selection) {
-                    if !self.multi_selection.contains(&id) {
-                        self.multi_selection.clear();
-                        self.multi_selection.push(id);
-                    }
-                } else {
-                    self.multi_selection.clear();
-                }
-            }
-            None => self.multi_selection.clear(),
-        }
+        self.sync_multi_selection(selected_scene_item);
         let render_state_modified =
             settings != settings_before || selected_params != selected_params_before;
         let mut scene_edits = Vec::new();

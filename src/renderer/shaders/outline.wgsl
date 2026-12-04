@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 struct OutlineOut {
     @builtin(position) clip: vec4<f32>,
 };

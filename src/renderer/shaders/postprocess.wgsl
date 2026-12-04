@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 fn tonemap_aces(color: vec3<f32>) -> vec3<f32> {
     let safe_color = sanitize_hdr_color(color);
     let a = 2.51;

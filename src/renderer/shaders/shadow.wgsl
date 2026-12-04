@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 struct ShadowOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv_01: vec4<f32>,

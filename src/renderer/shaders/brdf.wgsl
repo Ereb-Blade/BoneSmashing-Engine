@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow5(1.0 - clamp(cos_theta, 0.0, 1.0));
 }

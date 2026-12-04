@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 fn environment_uv(direction: vec3<f32>) -> vec2<f32> {
     let d = safe_normalize(direction, vec3<f32>(0.0, 1.0, 0.0));
     return vec2<f32>(

@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 fn shadow_visibility(
     world_pos: vec3<f32>,
     offset_normal: vec3<f32>,

@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 @fragment
 fn fs_main(
     v: VsOut,

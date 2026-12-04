@@ -1,3 +1,4 @@
+// Part of the shared shader module; depends on declarations in common.wgsl.
 struct SkyboxOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) direction: vec3<f32>,

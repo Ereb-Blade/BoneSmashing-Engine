@@ -1,3 +1,4 @@
+// Part of the shared shader module; shared declarations are defined here.
 const SHADOW_PCF_OFFSETS = array<vec2<f32>, 16>(
     vec2<f32>(-1.5, -1.5),
     vec2<f32>(-0.5, -1.5),

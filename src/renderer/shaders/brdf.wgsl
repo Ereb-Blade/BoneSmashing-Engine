@@ -10,7 +10,7 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     return alpha_squared / max(PI * denominator * denominator, 1e-6);
 }
 
-fn geometry_schlick_ggx(n_dot_direction: f32, roughness: f32) -> f32 {
+fn smith_g1_ggx(n_dot_direction: f32, roughness: f32) -> f32 {
     let alpha = roughness * roughness;
     let alpha_squared = alpha * alpha;
     let denominator = n_dot_direction
@@ -40,8 +40,7 @@ fn evaluate_direct_light(
     let h_dot_v = max(dot(half_dir, view_dir), 0.0);
     let fresnel = fresnel_schlick(h_dot_v, f0) * specular_weight;
     let distribution = distribution_ggx(n_dot_h, roughness);
-    let geometry = geometry_schlick_ggx(n_dot_v, roughness)
-        * geometry_schlick_ggx(n_dot_l, roughness);
+    let geometry = smith_g1_ggx(n_dot_v, roughness) * smith_g1_ggx(n_dot_l, roughness);
     let specular = distribution * geometry * fresnel
         / max(4.0 * n_dot_v * n_dot_l, 1e-5);
     let diffuse_weight = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);

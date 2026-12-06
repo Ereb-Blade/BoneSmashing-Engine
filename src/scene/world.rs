@@ -1,7 +1,7 @@
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 
 use crate::math::Transform;
-use crate::scene::entity::RenderObject;
+use crate::scene::entity::{ObjectComponent, RenderObject, apply_components};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,19 @@ pub struct ModelGroupId(pub usize);
 
 pub const MAX_LOCAL_LIGHTS: usize = 16;
 pub const MAX_LOCAL_SHADOW_SPOTLIGHTS: usize = 4;
+pub const MAX_COMPONENTS_PER_ENTITY: usize = 32;
+
+fn validate_components(components: &[ObjectComponent]) -> Result<(), String> {
+    if components.len() > MAX_COMPONENTS_PER_ENTITY {
+        return Err(format!(
+            "An entity can have at most {MAX_COMPONENTS_PER_ENTITY} components"
+        ));
+    }
+    for component in components {
+        component.validate()?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +119,7 @@ pub struct ModelGroup {
     gltf_node_index: Option<usize>,
     pub animation_clips: Vec<ModelAnimationClip>,
     pub animation: Option<ModelAnimationPlayback>,
+    components: Vec<ObjectComponent>,
     pub(crate) objects: Vec<ObjectId>,
 }
 
@@ -230,7 +244,6 @@ pub struct World {
     model_group_ids: Vec<ModelGroupId>,
     model_group_indices: HashMap<ModelGroupId, usize>,
     next_model_group_id: usize,
-    rotating_cube_id: Option<ObjectId>,
     cached_local_group_matrices: RefCell<HashMap<ModelGroupId, glam::Mat4>>,
     cached_world_group_matrices: RefCell<HashMap<ModelGroupId, glam::Mat4>>,
     cached_local_object_matrices: RefCell<HashMap<ObjectId, glam::Mat4>>,
@@ -258,7 +271,6 @@ impl World {
             model_group_ids: Vec::new(),
             model_group_indices: HashMap::new(),
             next_model_group_id: 0,
-            rotating_cube_id: None,
             cached_local_group_matrices: RefCell::new(HashMap::new()),
             cached_world_group_matrices: RefCell::new(HashMap::new()),
             cached_local_object_matrices: RefCell::new(HashMap::new()),
@@ -567,6 +579,7 @@ impl World {
             gltf_node_index: None,
             animation_clips: Vec::new(),
             animation: None,
+            components: Vec::new(),
             objects: Vec::new(),
         });
         self.mark_group_dirty(id);
@@ -854,9 +867,37 @@ impl World {
         world
     }
 
-    /// Явно назначаем, какой объект должен вращаться
-    pub fn set_rotating_object(&mut self, id: ObjectId) {
-        self.rotating_cube_id = Some(id);
+    pub fn set_object_components(
+        &mut self,
+        id: ObjectId,
+        components: Vec<ObjectComponent>,
+    ) -> Result<(), String> {
+        validate_components(&components)?;
+        let object = self
+            .get_object_mut(id)
+            .ok_or_else(|| "Scene object no longer exists".to_owned())?;
+        object.set_components(components);
+        self.mark_object_dirty(id);
+        Ok(())
+    }
+
+    pub fn set_model_group_components(
+        &mut self,
+        id: ModelGroupId,
+        components: Vec<ObjectComponent>,
+    ) -> Result<(), String> {
+        validate_components(&components)?;
+        let group = self
+            .model_group_mut(id)
+            .ok_or_else(|| "Model group no longer exists".to_owned())?;
+        group.components = components;
+        self.mark_group_dirty(id);
+        Ok(())
+    }
+
+    pub fn model_group_components(&self, id: ModelGroupId) -> Option<&[ObjectComponent]> {
+        self.model_group(id)
+            .map(|group| group.components.as_slice())
     }
 
     pub fn get_object(&self, id: ObjectId) -> Option<&RenderObject> {
@@ -937,9 +978,6 @@ impl World {
             self.mark_object_dirty(moved_id);
         }
         self.standalone_objects.retain(|&object_id| object_id != id);
-        if self.rotating_cube_id == Some(id) {
-            self.rotating_cube_id = None;
-        }
         if let Some(group_id) = removed.model_group()
             && let Some(group) = self.model_group_mut(group_id)
         {
@@ -1154,11 +1192,26 @@ impl World {
     }
 
     pub fn update(&mut self, dt: f32) {
-        if let Some(cube_id) = self.rotating_cube_id
-            && let Some(cube) = self.get_object_mut(cube_id)
-        {
-            let rotation_delta = Quat::from_rotation_y(1.0 * dt);
-            cube.transform.rotation = rotation_delta * cube.transform.rotation;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for index in 0..self.model_group_ids.len() {
+            let group_id = self.model_group_ids[index];
+            let changed = self
+                .model_group_mut(group_id)
+                .is_some_and(|group| apply_components(&mut group.transform, &group.components, dt));
+            if changed {
+                self.mark_group_dirty(group_id);
+            }
+        }
+        for index in 0..self.object_ids.len() {
+            let object_id = self.object_ids[index];
+            let changed = self
+                .get_object_mut(object_id)
+                .is_some_and(|object| object.update_components(dt));
+            if changed {
+                self.mark_object_dirty(object_id);
+            }
         }
     }
 
@@ -1178,7 +1231,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::core::{MaterialId, MeshId};
-    use glam::Vec3;
+    use glam::{Quat, Vec3};
 
     #[test]
     fn local_lights_validate_settings_and_respect_the_scene_limit() {
@@ -1411,14 +1464,143 @@ mod tests {
         let mut world = World::new();
         let obj = RenderObject::new(Transform::default(), MeshId(0), MaterialId(0));
         let cube_id = world.add_object(obj);
-
-        world.set_rotating_object(cube_id);
-
+        world
+            .set_object_components(
+                cube_id,
+                vec![
+                    ObjectComponent::Spin {
+                        axis: [0.0, 1.0, 0.0],
+                        degrees_per_second: 60.0,
+                    },
+                    ObjectComponent::Move {
+                        velocity: [2.0, 0.0, 0.0],
+                    },
+                ],
+            )
+            .unwrap();
         let initial_rotation = world.get_object_mut(cube_id).unwrap().transform.rotation;
         world.update(0.5);
-        let updated_rotation = world.get_object_mut(cube_id).unwrap().transform.rotation;
+        let updated_object = world.get_object(cube_id).unwrap();
+        let updated_rotation = updated_object.transform.rotation;
 
         assert_ne!(initial_rotation, updated_rotation);
+        assert_eq!(updated_object.transform.position, Vec3::X);
+    }
+
+    #[test]
+    fn component_update_applies_to_hierarchy_nodes() {
+        let mut world = World::new();
+        let node_id = world.add_empty_node("Moving node", Transform::default());
+        world
+            .set_model_group_components(
+                node_id,
+                vec![ObjectComponent::Move {
+                    velocity: [0.0, 0.0, 2.0],
+                }],
+            )
+            .unwrap();
+
+        world.update(0.5);
+
+        assert_eq!(
+            world.model_group(node_id).unwrap().transform.position,
+            Vec3::Z
+        );
+    }
+
+    #[test]
+    fn move_to_component_stops_at_target_and_zero_speed_does_not_move() {
+        let mut world = World::new();
+        let object_id = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                object_id,
+                vec![ObjectComponent::MoveTo {
+                    target_position: [1.0, 0.0, 0.0],
+                    speed: 2.0,
+                }],
+            )
+            .unwrap();
+
+        world.update(0.25);
+        assert_eq!(
+            world.get_object(object_id).unwrap().transform.position,
+            Vec3::new(0.5, 0.0, 0.0)
+        );
+        world.update(1.0);
+        assert_eq!(
+            world.get_object(object_id).unwrap().transform.position,
+            Vec3::X
+        );
+        world.update(1.0);
+        assert_eq!(
+            world.get_object(object_id).unwrap().transform.position,
+            Vec3::X
+        );
+
+        world
+            .set_object_components(
+                object_id,
+                vec![ObjectComponent::MoveTo {
+                    target_position: [5.0, 0.0, 0.0],
+                    speed: 0.0,
+                }],
+            )
+            .unwrap();
+        world.update(1.0);
+        assert_eq!(
+            world.get_object(object_id).unwrap().transform.position,
+            Vec3::X
+        );
+    }
+
+    #[test]
+    fn move_to_component_at_current_position_is_idle() {
+        let mut world = World::new();
+        let object_id = world.add_object(RenderObject::new(
+            Transform::from_translation(Vec3::new(2.0, 3.0, 4.0)),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                object_id,
+                vec![ObjectComponent::MoveTo {
+                    target_position: [2.0, 3.0, 4.0],
+                    speed: 1.0,
+                }],
+            )
+            .unwrap();
+
+        world.update(5.0);
+
+        assert_eq!(
+            world.get_object(object_id).unwrap().transform.position,
+            Vec3::new(2.0, 3.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn component_setters_reject_invalid_values_without_mutating_components() {
+        let mut world = World::new();
+        let id = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        let result = world.set_object_components(
+            id,
+            vec![ObjectComponent::Spin {
+                axis: [0.0; 3],
+                degrees_per_second: 30.0,
+            }],
+        );
+        assert!(result.is_err());
+        assert!(world.get_object(id).unwrap().components().is_empty());
     }
 
     #[test]

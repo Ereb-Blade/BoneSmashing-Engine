@@ -12,6 +12,9 @@ use crate::scene::{
     ModelGroupId, ObjectId, RenderObject, SceneFile, World, load_scene,
 };
 
+const FIXED_UPDATE_STEP: f64 = 1.0 / 60.0;
+const MAX_FRAME_DELTA: f64 = 0.1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineIoJobStatus {
     Idle,
@@ -48,6 +51,7 @@ pub struct Engine {
     sampled_animations: HashMap<ModelGroupId, AnimationSampleState>,
     animated_instances: Vec<GltfPrimitiveInstance>,
     animated_node_transforms: Vec<(usize, Transform)>,
+    update_accumulator: f64,
 }
 
 impl Engine {
@@ -60,6 +64,7 @@ impl Engine {
             sampled_animations: HashMap::new(),
             animated_instances: Vec::new(),
             animated_node_transforms: Vec::new(),
+            update_accumulator: 0.0,
         }
     }
 
@@ -75,6 +80,7 @@ impl Engine {
         let id_sequences = self.world.id_sequences();
         self.world = world;
         self.world.preserve_id_sequences(id_sequences);
+        self.update_accumulator = 0.0;
         self.sampled_animations.clear();
         self.animated_instances.clear();
         self.animated_node_transforms.clear();
@@ -323,8 +329,12 @@ impl Engine {
 
     pub fn tick(&mut self, dt: f32) {
         if dt.is_finite() && dt > 0.0 {
-            self.world.update(dt);
-            self.advance_animations(dt);
+            self.update_accumulator += f64::from(dt).min(MAX_FRAME_DELTA);
+            while self.update_accumulator >= FIXED_UPDATE_STEP {
+                self.world.update(FIXED_UPDATE_STEP as f32);
+                self.advance_animations(FIXED_UPDATE_STEP as f32);
+                self.update_accumulator -= FIXED_UPDATE_STEP;
+            }
         }
         self.update_gltf_animations();
     }
@@ -659,7 +669,15 @@ mod tests {
             MESH_CUBE,
             MATERIAL_DEFAULT,
         ));
-        world.set_rotating_object(cube_id);
+        world
+            .set_object_components(
+                cube_id,
+                vec![crate::scene::ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 60.0,
+                }],
+            )
+            .unwrap();
         let group_id = world.add_empty_node("Animated", Transform::default());
         world.model_group_mut(group_id).unwrap().animation_clips = vec![ModelAnimationClip {
             name: "Idle".to_owned(),
@@ -672,18 +690,16 @@ mod tests {
         });
         let mut engine = Engine::new(world, test_engine().camera);
 
-        engine.tick(0.25);
+        engine.tick(0.1);
 
-        assert_eq!(
-            engine
-                .world()
-                .model_group(group_id)
-                .unwrap()
-                .animation
-                .unwrap()
-                .time,
-            0.25
-        );
+        let animation_time = engine
+            .world()
+            .model_group(group_id)
+            .unwrap()
+            .animation
+            .unwrap()
+            .time;
+        assert!((animation_time - 0.1).abs() < 1e-6);
         assert_ne!(
             engine
                 .world()
@@ -693,6 +709,82 @@ mod tests {
                 .rotation,
             glam::Quat::IDENTITY
         );
+    }
+
+    #[test]
+    fn engine_tick_is_consistent_across_frame_rates() {
+        fn engine_with_moving_object() -> (Engine, ObjectId) {
+            let mut world = World::new();
+            let object_id = world.add_object(RenderObject::new(
+                Transform::default(),
+                MESH_CUBE,
+                MATERIAL_DEFAULT,
+            ));
+            world
+                .set_object_components(
+                    object_id,
+                    vec![crate::scene::ObjectComponent::MoveTo {
+                        target_position: [5.0, 0.0, 0.0],
+                        speed: 1.0,
+                    }],
+                )
+                .unwrap();
+            (Engine::new(world, test_engine().camera), object_id)
+        }
+
+        let (mut sixty_fps, sixty_fps_object) = engine_with_moving_object();
+        let (mut thirty_fps, thirty_fps_object) = engine_with_moving_object();
+
+        for _ in 0..30 {
+            sixty_fps.tick(1.0 / 60.0);
+        }
+        for _ in 0..15 {
+            thirty_fps.tick(1.0 / 30.0);
+        }
+
+        let sixty_fps_position = sixty_fps
+            .world()
+            .get_object(sixty_fps_object)
+            .unwrap()
+            .transform
+            .position;
+        let thirty_fps_position = thirty_fps
+            .world()
+            .get_object(thirty_fps_object)
+            .unwrap()
+            .transform
+            .position;
+        assert!(sixty_fps_position.distance(thirty_fps_position) < 1e-5);
+    }
+
+    #[test]
+    fn engine_tick_limits_catch_up_after_a_long_frame() {
+        let mut world = World::new();
+        let object_id = world.add_object(RenderObject::new(
+            Transform::default(),
+            MESH_CUBE,
+            MATERIAL_DEFAULT,
+        ));
+        world
+            .set_object_components(
+                object_id,
+                vec![crate::scene::ObjectComponent::MoveTo {
+                    target_position: [1.0, 0.0, 0.0],
+                    speed: 1.0,
+                }],
+            )
+            .unwrap();
+        let mut engine = Engine::new(world, test_engine().camera);
+
+        engine.tick(1.0);
+
+        let position = engine
+            .world()
+            .get_object(object_id)
+            .unwrap()
+            .transform
+            .position;
+        assert!((position.x - 0.1).abs() < 1e-5);
     }
 
     #[test]

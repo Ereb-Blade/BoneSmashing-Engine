@@ -5,7 +5,8 @@ use crate::render_settings::RendererSettings;
 use crate::scene::serialization::{SceneCamera, resolve_asset_path, store_scene_path};
 use crate::scene::{
     AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,
-    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, World,
+    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_COMPONENTS_PER_ENTITY, MAX_LOCAL_LIGHTS,
+    MAX_LOCAL_SHADOW_SPOTLIGHTS, ObjectComponent, World,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCENE_FORMAT_VERSION: u32 = 10;
+const SCENE_FORMAT_VERSION: u32 = 13;
 const MAX_SCENE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SCENE_OBJECTS: usize = 100_000;
 const MAX_SCENE_ASSETS: usize = 256;
@@ -21,6 +22,25 @@ const MAX_SCENE_GROUPS: usize = 1_000;
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+fn deserialize_components<'de, D>(deserializer: D) -> Result<Vec<ObjectComponent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Components {
+        List(Vec<ObjectComponent>),
+        Single(ObjectComponent),
+        Null(()),
+    }
+
+    match Components::deserialize(deserializer)? {
+        Components::List(components) => Ok(components),
+        Components::Single(component) => Ok(vec![component]),
+        Components::Null(()) => Ok(Vec::new()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +75,8 @@ pub struct SceneGroup {
     pub scale: [f32; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<SceneAnimationSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ObjectComponent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +168,13 @@ pub struct SceneObject {
     pub material_override: Option<SceneMaterialOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub morph_weights: Vec<f32>,
+    #[serde(
+        default,
+        alias = "component",
+        deserialize_with = "deserialize_components",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub components: Vec<ObjectComponent>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -312,6 +341,10 @@ impl SceneFile {
                     crossfade_duration: animation.crossfade_duration,
                     keyboard_control: Some(animation.keyboard_control),
                 }),
+                components: world
+                    .model_group_components(group_id)
+                    .unwrap_or_default()
+                    .to_vec(),
             });
         }
         for object in world.objects() {
@@ -370,6 +403,7 @@ impl SceneFile {
                 scale: object.transform.scale.to_array(),
                 material_override: None,
                 morph_weights: object.morph_weights().to_vec(),
+                components: object.components().to_vec(),
             });
         }
         let lights = world
@@ -538,6 +572,14 @@ impl SceneFile {
             let position = Vec3::from_array(object.position);
             let rotation = Quat::from_array(object.rotation);
             let scale = Vec3::from_array(object.scale);
+            if object.components.len() > MAX_COMPONENTS_PER_ENTITY
+                || object
+                    .components
+                    .iter()
+                    .any(|component| component.validate().is_err())
+            {
+                return Err(format!("Scene object {index} has invalid components"));
+            }
             if !position.is_finite()
                 || !rotation.is_finite()
                 || !rotation.length_squared().is_finite()
@@ -656,6 +698,11 @@ impl SceneFile {
                 || !rotation.length_squared().is_finite()
                 || rotation.length_squared() <= f32::EPSILON
                 || !scale.is_finite()
+                || group.components.len() > MAX_COMPONENTS_PER_ENTITY
+                || group
+                    .components
+                    .iter()
+                    .any(|component| component.validate().is_err())
                 || group.animation.is_some_and(|animation| {
                     !animation.speed.is_finite()
                         || !(0.1..=4.0).contains(&animation.speed)
@@ -739,7 +786,7 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
     let mut file: SceneFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Could not parse scene {}: {error}", path.display()))?;
     let legacy_scene = file.version == 1;
-    if matches!(file.version, 1..=9) {
+    if matches!(file.version, 1..=12) {
         file.version = SCENE_FORMAT_VERSION;
     }
     file.validate()?;
@@ -904,6 +951,7 @@ fn upgrade_legacy_model_groups(file: &mut SceneFile) {
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 scale: [1.0, 1.0, 1.0],
                 animation: None,
+                components: Vec::new(),
             });
             for object_index in bucket {
                 let object = &mut file.objects[object_index];
@@ -1535,6 +1583,104 @@ mod tests {
     }
 
     #[test]
+    fn multiple_components_round_trip_for_objects_and_groups() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Root", Transform::default());
+        world
+            .set_model_group_components(
+                group_id,
+                vec![ObjectComponent::Move {
+                    velocity: [0.0, 0.0, 2.0],
+                }],
+            )
+            .unwrap();
+        let object_id = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_name("Spinner"),
+        );
+        world
+            .set_object_components(
+                object_id,
+                vec![
+                    ObjectComponent::Spin {
+                        axis: [0.0, 1.0, 0.0],
+                        degrees_per_second: 45.0,
+                    },
+                    ObjectComponent::MoveTo {
+                        target_position: [1.0, 0.0, 0.0],
+                        speed: 2.5,
+                    },
+                ],
+            )
+            .unwrap();
+        let scene_path = std::env::temp_dir().join("bone_smashing_spin_component.bse-scene");
+        let file = SceneFile::from_world(&world, &scene_path).unwrap();
+        let rebuilt = crate::scene::build::build_world(&file, 1, 1, HashMap::new()).unwrap();
+        assert_eq!(
+            rebuilt.objects()[0].components(),
+            &[
+                ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 45.0,
+                },
+                ObjectComponent::MoveTo {
+                    target_position: [1.0, 0.0, 0.0],
+                    speed: 2.5,
+                },
+            ]
+        );
+        assert_eq!(
+            rebuilt.model_group_components(ModelGroupId(0)),
+            Some(
+                &[ObjectComponent::MoveTo {
+                    target_position: [0.0, 0.0, 0.0],
+                    speed: 1.0,
+                }][..]
+            )
+        );
+    }
+
+    #[test]
+    fn version_eleven_single_component_scene_remains_loadable() {
+        let mut world = World::new();
+        let id = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                id,
+                vec![ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 30.0,
+                }],
+            )
+            .unwrap();
+        let mut value = serde_json::to_value(
+            SceneFile::from_world(
+                &world,
+                &std::env::temp_dir().join("legacy_component_scene.bse-scene"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        value["version"] = serde_json::json!(11);
+        let object = value["objects"][0].as_object_mut().unwrap();
+        let components = object.remove("components").unwrap();
+        object.insert("component".to_owned(), components[0].clone());
+
+        let mut loaded: SceneFile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.version, 11);
+        loaded.version = SCENE_FORMAT_VERSION;
+        loaded.validate().unwrap();
+        assert_eq!(loaded.objects[0].components.len(), 1);
+        assert!(matches!(
+            loaded.objects[0].components[0],
+            ObjectComponent::Spin { .. }
+        ));
+    }
+
+    #[test]
     fn rebuilds_builtin_objects_from_scene_data() {
         let file = SceneFile {
             version: SCENE_FORMAT_VERSION,
@@ -1553,6 +1699,7 @@ mod tests {
                 scale: [2.0, 2.0, 2.0],
                 material_override: None,
                 morph_weights: Vec::new(),
+                components: Vec::new(),
             }],
             camera: None,
             renderer_settings: None,
@@ -1620,7 +1767,7 @@ mod tests {
             .join("city_at_sunset.bse-scene");
         let bytes = fs::read(&path).unwrap();
         let mut file: SceneFile = serde_json::from_slice(&bytes).unwrap();
-        if matches!(file.version, 1..=9) {
+        if matches!(file.version, 1..=12) {
             file.version = SCENE_FORMAT_VERSION;
         }
         file.validate().unwrap();
@@ -2102,6 +2249,7 @@ mod tests {
             scale: Vec3::ONE.to_array(),
             material_override: None,
             morph_weights: Vec::new(),
+            components: Vec::new(),
         });
         assert!(file.validate().unwrap_err().contains("invalid transform"));
     }
@@ -2125,6 +2273,7 @@ mod tests {
                 scale: Vec3::ONE.to_array(),
                 material_override: None,
                 morph_weights: vec![f32::NAN],
+                components: Vec::new(),
             }],
             camera: None,
             renderer_settings: None,
@@ -2159,6 +2308,7 @@ mod tests {
                 scale: Vec3::ONE.to_array(),
                 material_override: None,
                 morph_weights: Vec::new(),
+                components: Vec::new(),
             }],
             camera: None,
             renderer_settings: None,
@@ -2349,6 +2499,7 @@ mod tests {
                 scale: Vec3::ONE.to_array(),
                 material_override: None,
                 morph_weights: vec![0.25, 0.75],
+                components: Vec::new(),
             }],
             camera: None,
             renderer_settings: None,

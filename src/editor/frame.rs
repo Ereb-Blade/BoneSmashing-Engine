@@ -29,6 +29,7 @@ pub(super) struct PendingSceneChanges {
     pub(super) morph_weights_change: Option<(SceneSelection, Vec<f32>)>,
     pub(super) pause_morph_animation: Option<ModelGroupId>,
     pub(super) gizmo_scene_edit: Option<SceneEdit>,
+    pub(super) component_change: Option<(super::ComponentTarget, Vec<super::ObjectComponent>)>,
 }
 
 pub(super) struct HistoryFrame<'a> {
@@ -698,6 +699,19 @@ pub(super) fn collect_scene_edits(
     {
         scene_edits.push(SceneEdit::SetMorphWeights(object_id, weights));
     }
+    if let Some((target, components)) = pending.component_change.take() {
+        let current = match target {
+            super::ComponentTarget::ModelGroup(id) => world
+                .model_group_components(id)
+                .map(|values| values.to_vec()),
+            super::ComponentTarget::Object(id) => world
+                .get_object(id)
+                .map(|object| object.components().to_vec()),
+        };
+        if current.is_some_and(|current| current != components) {
+            scene_edits.push(SceneEdit::SetComponents(target, components));
+        }
+    }
     scene_edits
 }
 
@@ -985,6 +999,7 @@ impl DebugUi {
                                 parent_change: &mut pending.parent_change,
                                 name_change: &mut pending.name_change,
                                 transform_change: &mut pending.transform_change,
+                                component_change: &mut pending.component_change,
                             });
                         } else if self.active_tab == EditorTab::Lights {
                             selected_scene_item = draw_lights_panel(

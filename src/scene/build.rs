@@ -3,7 +3,20 @@ use std::path::PathBuf;
 
 use crate::core::{MaterialId, MeshId};
 use crate::scene::io::SceneFile;
-use crate::scene::{ModelGroupId, RenderObject, SceneObjectSource, World};
+use crate::scene::{ModelGroupId, ObjectComponent, RenderObject, SceneObjectSource, World};
+
+fn migrate_components(components: &[ObjectComponent], position: [f32; 3]) -> Vec<ObjectComponent> {
+    components
+        .iter()
+        .map(|component| match component {
+            ObjectComponent::Move { .. } => ObjectComponent::MoveTo {
+                target_position: position,
+                speed: 1.0,
+            },
+            component => *component,
+        })
+        .collect()
+}
 
 pub fn build_world(
     file: &SceneFile,
@@ -13,6 +26,7 @@ pub fn build_world(
 ) -> Result<World, String> {
     file.validate()?;
     let mut world = World::new();
+    let mut group_ids = Vec::with_capacity(file.groups.len());
     for group in &file.groups {
         let id = if let Some(path) = &group.path {
             let group_path = PathBuf::from(path);
@@ -31,8 +45,16 @@ pub fn build_world(
                 .set_gltf_node_index(id, Some(node_index))
                 .map_err(|error| format!("Invalid glTF node metadata: {error}"))?;
         }
+        world
+            .set_model_group_components(id, migrate_components(&group.components, group.position))
+            .map_err(|error| {
+                format!(
+                    "Invalid components for model group '{}': {error}",
+                    group.name
+                )
+            })?;
+        group_ids.push(id);
     }
-    let group_ids = world.model_group_ids().to_vec();
     for (index, group) in file.groups.iter().enumerate() {
         if let Some(parent_index) = group.parent_group {
             let parent_id = *group_ids
@@ -106,6 +128,14 @@ pub fn build_world(
         } else {
             world.add_object(render_object)
         };
+        if !object.components.is_empty() {
+            world
+                .set_object_components(
+                    object_id,
+                    migrate_components(&object.components, object.position),
+                )
+                .map_err(|error| format!("Invalid components for scene object {index}: {error}"))?;
+        }
         if let Some(parent_index) = object.parent_node {
             let parent_id = *group_ids
                 .get(parent_index)
@@ -116,4 +146,98 @@ pub fn build_world(
         }
     }
     Ok(world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
+    use crate::scene::SceneFile;
+    use crate::scene::io::{SceneGroup, SceneObject};
+    use glam::Vec3;
+
+    #[test]
+    fn legacy_move_components_are_migrated_to_idle_targets() {
+        let file = SceneFile {
+            version: 13,
+            groups: vec![SceneGroup {
+                name: "Node".to_owned(),
+                path: None,
+                parent_group: None,
+                gltf_node_index: None,
+                position: [3.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+                animation: None,
+                components: vec![ObjectComponent::Move {
+                    velocity: [0.0, 0.0, 1.0],
+                }],
+            }],
+            lights: Vec::new(),
+            objects: vec![SceneObject {
+                source: SceneObjectSource::BuiltIn {
+                    mesh_id: MESH_CUBE.0,
+                    material_id: MATERIAL_DEFAULT.0,
+                },
+                model_group: None,
+                parent_node: None,
+                name: "Object".to_owned(),
+                position: [0.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+                material_override: None,
+                morph_weights: Vec::new(),
+                components: vec![ObjectComponent::Move {
+                    velocity: [0.0, 0.0, 1.0],
+                }],
+            }],
+            camera: None,
+            renderer_settings: None,
+            environment: None,
+        };
+        let mut world = build_world(&file, 1, 1, HashMap::new()).unwrap();
+
+        assert_eq!(
+            world.model_group_components(ModelGroupId(0)),
+            Some(
+                &[ObjectComponent::MoveTo {
+                    target_position: [3.0, 0.0, 0.0],
+                    speed: 1.0,
+                }][..]
+            )
+        );
+        assert_eq!(
+            world
+                .get_object(crate::scene::ObjectId(0))
+                .unwrap()
+                .components(),
+            &[ObjectComponent::MoveTo {
+                target_position: [0.0, 2.0, 0.0],
+                speed: 1.0,
+            }]
+        );
+
+        let object_position = world
+            .get_object(crate::scene::ObjectId(0))
+            .unwrap()
+            .transform
+            .position;
+        world.update(10.0);
+        assert_eq!(
+            world
+                .get_object(crate::scene::ObjectId(0))
+                .unwrap()
+                .transform
+                .position,
+            object_position
+        );
+        assert_eq!(
+            world
+                .model_group(ModelGroupId(0))
+                .unwrap()
+                .transform
+                .position,
+            Vec3::new(3.0, 0.0, 0.0)
+        );
+    }
 }

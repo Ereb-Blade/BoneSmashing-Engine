@@ -1,5 +1,123 @@
-use glam::Mat4;
+use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObjectComponent {
+    Spin {
+        axis: [f32; 3],
+        degrees_per_second: f32,
+    },
+    Move {
+        velocity: [f32; 3],
+    },
+    MoveTo {
+        target_position: [f32; 3],
+        speed: f32,
+    },
+}
+
+impl ObjectComponent {
+    pub fn validate(self) -> Result<(), String> {
+        match self {
+            Self::Spin {
+                axis,
+                degrees_per_second,
+            } => {
+                let axis = glam::Vec3::from_array(axis);
+                if !axis.is_finite()
+                    || axis.length_squared() <= f32::EPSILON
+                    || !degrees_per_second.is_finite()
+                    || !(-3600.0..=3600.0).contains(&degrees_per_second)
+                {
+                    return Err("Spin component has invalid settings".to_owned());
+                }
+            }
+            Self::Move { velocity } => {
+                let velocity = glam::Vec3::from_array(velocity);
+                if !velocity.is_finite() || velocity.abs().max_element() > 10_000.0 {
+                    return Err("Move component has invalid settings".to_owned());
+                }
+            }
+            Self::MoveTo {
+                target_position,
+                speed,
+            } => {
+                let target_position = Vec3::from_array(target_position);
+                if !target_position.is_finite()
+                    || target_position.abs().max_element() > 100_000.0
+                    || !speed.is_finite()
+                    || !(0.0..=10_000.0).contains(&speed)
+                {
+                    return Err("Move component has invalid settings".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_components(
+    transform: &mut Transform,
+    components: &[ObjectComponent],
+    dt: f32,
+) -> bool {
+    let mut changed = false;
+    for component in components {
+        match *component {
+            ObjectComponent::Spin {
+                axis,
+                degrees_per_second,
+            } => {
+                let axis = Vec3::from_array(axis);
+                if axis.is_finite()
+                    && axis.length_squared() > f32::EPSILON
+                    && degrees_per_second.is_finite()
+                {
+                    let delta = Quat::from_axis_angle(
+                        axis.normalize(),
+                        degrees_per_second.to_radians() * dt,
+                    );
+                    transform.rotation = delta * transform.rotation;
+                    changed = true;
+                }
+            }
+            ObjectComponent::Move { velocity } => {
+                let velocity = Vec3::from_array(velocity);
+                if velocity.is_finite() {
+                    transform.position += velocity * dt;
+                    changed = true;
+                }
+            }
+            ObjectComponent::MoveTo {
+                target_position,
+                speed,
+            } => {
+                let target = Vec3::from_array(target_position);
+                if !target.is_finite() || !speed.is_finite() || speed <= 0.0 {
+                    continue;
+                }
+                let offset = target - transform.position;
+                let distance = offset.length();
+                if distance <= f32::EPSILON {
+                    continue;
+                }
+                let step = speed * dt;
+                if !step.is_finite() || step <= 0.0 {
+                    continue;
+                }
+                if step >= distance {
+                    transform.position = target;
+                } else {
+                    transform.position += offset * (step / distance);
+                }
+                changed = true;
+            }
+        }
+    }
+    changed
+}
 
 use super::world::ModelGroupId;
 use crate::core::{MaterialId, MeshId};
@@ -23,6 +141,7 @@ pub struct RenderObject {
     asset_source: Option<AssetSource>,
     model_group: Option<ModelGroupId>,
     parent_node: Option<ModelGroupId>,
+    components: Vec<ObjectComponent>,
 }
 
 impl RenderObject {
@@ -38,6 +157,7 @@ impl RenderObject {
             asset_source: None,
             model_group: None,
             parent_node: None,
+            components: Vec::new(),
         }
     }
 
@@ -72,6 +192,18 @@ impl RenderObject {
 
     pub(crate) fn set_parent_node(&mut self, parent_node: Option<ModelGroupId>) {
         self.parent_node = parent_node;
+    }
+
+    pub fn components(&self) -> &[ObjectComponent] {
+        &self.components
+    }
+
+    pub(crate) fn set_components(&mut self, components: Vec<ObjectComponent>) {
+        self.components = components;
+    }
+
+    pub(crate) fn update_components(&mut self, dt: f32) -> bool {
+        apply_components(&mut self.transform, &self.components, dt)
     }
 
     pub fn with_skin_matrices(mut self, skin_matrices: Vec<Mat4>) -> Self {

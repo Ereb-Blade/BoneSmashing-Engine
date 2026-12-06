@@ -1,8 +1,10 @@
 use crate::math::Transform;
-use crate::scene::{ModelGroupId, ObjectId, World};
+use crate::scene::{ModelGroupId, ObjectComponent, ObjectId, World};
 use std::{collections::HashMap, path::Path};
 
-use super::super::{SceneSelection, edit_transform, show_local_light_tree, show_model_group_tree};
+use super::super::{
+    ComponentTarget, SceneSelection, edit_transform, show_local_light_tree, show_model_group_tree,
+};
 
 pub(in crate::editor) struct ScenePanelContext<'a> {
     pub(in crate::editor) ui: &'a mut egui::Ui,
@@ -24,6 +26,117 @@ pub(in crate::editor) struct ScenePanelContext<'a> {
     pub(in crate::editor) parent_change: &'a mut Option<(ModelGroupId, Option<ModelGroupId>)>,
     pub(in crate::editor) name_change: &'a mut Option<(SceneSelection, String)>,
     pub(in crate::editor) transform_change: &'a mut Option<(SceneSelection, Transform)>,
+    pub(in crate::editor) component_change: &'a mut Option<(ComponentTarget, Vec<ObjectComponent>)>,
+}
+
+fn edit_components(
+    ui: &mut egui::Ui,
+    components: &mut Vec<ObjectComponent>,
+    default_target: [f32; 3],
+) -> bool {
+    let mut changed = false;
+    ui.menu_button("+ Add component", |ui| {
+        if ui.button("Spin").clicked() {
+            components.push(ObjectComponent::Spin {
+                axis: [0.0, 1.0, 0.0],
+                degrees_per_second: 60.0,
+            });
+            changed = true;
+            ui.close();
+        }
+        if ui.button("Move to").clicked() {
+            components.push(ObjectComponent::MoveTo {
+                target_position: default_target,
+                speed: 1.0,
+            });
+            changed = true;
+            ui.close();
+        }
+    });
+
+    let mut remove_index = None;
+    for (index, component) in components.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            ui.horizontal(|ui| {
+                let name = match component {
+                    ObjectComponent::Spin { .. } => "Spin",
+                    ObjectComponent::Move { .. } => "Move (legacy)",
+                    ObjectComponent::MoveTo { .. } => "Move to",
+                };
+                ui.strong(name);
+                if ui.small_button("Remove").clicked() {
+                    remove_index = Some(index);
+                }
+            });
+            match component {
+                ObjectComponent::Spin {
+                    axis,
+                    degrees_per_second,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Axis");
+                        for value in axis {
+                            changed |= ui
+                                .add(egui::DragValue::new(value).speed(0.1).range(-1.0..=1.0))
+                                .changed();
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(degrees_per_second)
+                                .speed(1.0)
+                                .range(-3600.0..=3600.0)
+                                .suffix(" deg/s"),
+                        )
+                        .changed();
+                }
+                ObjectComponent::Move { velocity } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Legacy velocity");
+                        for value in velocity {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-10_000.0..=10_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                }
+                ObjectComponent::MoveTo {
+                    target_position,
+                    speed,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Target");
+                        for value in target_position {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-100_000.0..=100_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(speed)
+                                .speed(0.1)
+                                .range(0.0..=10_000.0)
+                                .suffix(" units/s"),
+                        )
+                        .changed();
+                }
+            }
+        });
+    }
+    if let Some(index) = remove_index {
+        components.remove(index);
+        changed = true;
+    }
+    changed
 }
 
 #[allow(clippy::collapsible_if)]
@@ -47,6 +160,7 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
     let mut parent_change = *panel.parent_change;
     let mut name_change = std::mem::take(panel.name_change);
     let mut transform_change = *panel.transform_change;
+    let mut component_change = panel.component_change.clone();
 
     egui::CollapsingHeader::new("Hierarchy")
         .default_open(true)
@@ -278,6 +392,20 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
                                     transform_change =
                                         Some((SceneSelection::Model(group_id), transform));
                                 }
+                                ui.separator();
+                                ui.label("Components");
+                                let mut components = world
+                                    .model_group_components(group_id)
+                                    .unwrap_or_default()
+                                    .to_vec();
+                                if edit_components(
+                                    ui,
+                                    &mut components,
+                                    group.transform.position.to_array(),
+                                ) {
+                                    component_change =
+                                        Some((ComponentTarget::ModelGroup(group_id), components));
+                                }
                             }
                         }
                         Some(
@@ -294,6 +422,17 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
                                 let mut transform = object.transform;
                                 if edit_transform(ui, &mut transform) {
                                     transform_change = Some((selection, transform));
+                                }
+                                ui.separator();
+                                ui.label("Components");
+                                let mut components = object.components().to_vec();
+                                if edit_components(
+                                    ui,
+                                    &mut components,
+                                    object.transform.position.to_array(),
+                                ) {
+                                    component_change =
+                                        Some((ComponentTarget::Object(object_id), components));
                                 }
                             }
                         }
@@ -316,4 +455,5 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
     *panel.parent_change = parent_change;
     *panel.name_change = name_change;
     *panel.transform_change = transform_change;
+    *panel.component_change = component_change;
 }

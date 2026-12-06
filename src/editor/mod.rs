@@ -10,8 +10,8 @@ use crate::renderer::state::{
     RenderTimings, RendererEditorSnapshot, RendererProfileSnapshot, RendererStateSnapshot,
 };
 use crate::scene::{
-    LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectId,
-    RenderObject, SceneEnvironment, World,
+    LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectComponent,
+    ObjectId, RenderObject, SceneEnvironment, World,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Serialize;
@@ -88,6 +88,12 @@ pub(crate) enum SceneSelection {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentTarget {
+    ModelGroup(ModelGroupId),
+    Object(ObjectId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EditorTab {
     Scene,
     Lights,
@@ -129,6 +135,7 @@ pub(crate) enum SceneEdit {
     ReparentModelGroup(ModelGroupId, Option<ModelGroupId>),
     SetAnimationPlayback(ModelGroupId, ModelAnimationPlayback),
     SetMorphWeights(ObjectId, Vec<f32>),
+    SetComponents(ComponentTarget, Vec<ObjectComponent>),
 }
 
 impl SceneEdit {
@@ -198,6 +205,23 @@ impl SceneEdit {
                         "Scene object morph weight count does not match its morph targets"
                             .to_owned(),
                     );
+                }
+            }
+            Self::SetComponents(target, components) => {
+                if components.len() > crate::scene::world::MAX_COMPONENTS_PER_ENTITY {
+                    return Err("Too many components for scene entity".to_owned());
+                }
+                for component in components {
+                    component.validate()?;
+                }
+                match target {
+                    ComponentTarget::Object(id) if world.get_object(*id).is_none() => {
+                        return Err("Scene object no longer exists".to_owned());
+                    }
+                    ComponentTarget::ModelGroup(id) if world.model_group(*id).is_none() => {
+                        return Err("Model group no longer exists".to_owned());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -318,6 +342,28 @@ impl SceneEdit {
                     Ok(true)
                 }
             }
+            Self::SetComponents(target, components) => match target {
+                ComponentTarget::Object(id) => {
+                    let object = world
+                        .get_object(*id)
+                        .ok_or("Scene object no longer exists")?;
+                    if object.components() == components {
+                        return Ok(false);
+                    }
+                    world.set_object_components(*id, components.clone())?;
+                    Ok(true)
+                }
+                ComponentTarget::ModelGroup(id) => {
+                    let current = world
+                        .model_group_components(*id)
+                        .ok_or("Model group no longer exists")?;
+                    if current == components {
+                        return Ok(false);
+                    }
+                    world.set_model_group_components(*id, components.clone())?;
+                    Ok(true)
+                }
+            },
         }
     }
 }
@@ -2085,6 +2131,50 @@ mod tests {
         assert_eq!(undo_world.get_object(object_id).unwrap().name, "Before");
         assert!(history.redo(&mut undo_world, &mut selected, &mut render_state));
         assert_eq!(undo_world.get_object(object_id).unwrap().name, "After");
+    }
+
+    #[test]
+    fn component_edits_apply_and_undo_as_one_scene_change() {
+        let mut world = World::new();
+        let object_id = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        let components = vec![
+            ObjectComponent::Spin {
+                axis: [0.0, 1.0, 0.0],
+                degrees_per_second: 90.0,
+            },
+            ObjectComponent::Move {
+                velocity: [1.0, 0.0, 0.0],
+            },
+        ];
+        let edit = SceneEdit::SetComponents(ComponentTarget::Object(object_id), components.clone());
+        let mut updated_world =
+            world_with_pending_edits(&world, &[edit], None, None, None).unwrap();
+        assert_eq!(
+            updated_world.get_object(object_id).unwrap().components(),
+            components
+        );
+
+        let mut history = UndoHistory::default();
+        let mut selection = Some(SceneSelection::Object(object_id));
+        let mut render_state = test_render_state();
+        history.record(&world, selection, &render_state);
+        assert!(history.undo(&mut updated_world, &mut selection, &mut render_state));
+        assert!(
+            updated_world
+                .get_object(object_id)
+                .unwrap()
+                .components()
+                .is_empty()
+        );
+        assert!(history.redo(&mut updated_world, &mut selection, &mut render_state));
+        assert_eq!(
+            updated_world.get_object(object_id).unwrap().components(),
+            components
+        );
     }
 
     #[test]

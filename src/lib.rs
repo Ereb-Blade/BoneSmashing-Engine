@@ -19,5 +19,6 @@ pub use asset::ParsedAsset;
 pub use camera::Camera;
 pub use engine::Engine;
 pub use scene::{
-    LoadedScene, ModelAnimationPlayback, ObjectId, RenderObject, SceneFile, Transform, World,
+    LoadedScene, ModelAnimationPlayback, ObjectComponent, ObjectId, RenderObject, SceneFile,
+    Transform, World,
 };

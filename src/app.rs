@@ -32,8 +32,8 @@ use crate::render_settings::RendererSettings;
 use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
-    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId, ObjectId,
-    RenderObject, SceneFile, World, build_world,
+    AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
+    ObjectComponent, ObjectId, RenderObject, SceneFile, World, build_world,
 };
 
 mod runtime;
@@ -1159,7 +1159,14 @@ impl ApplicationHandler for App {
                 ));
                 self.engine
                     .world_mut()
-                    .set_rotating_object(rotating_cube_id);
+                    .set_object_components(
+                        rotating_cube_id,
+                        vec![ObjectComponent::Spin {
+                            axis: [0.0, 1.0, 0.0],
+                            degrees_per_second: 60.0,
+                        }],
+                    )
+                    .expect("new rotating cube must accept its component");
                 self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(Vec3::new(-3.0, 0.0, -2.0), Quat::IDENTITY, Vec3::splat(0.5)),
                     MESH_CUBE,

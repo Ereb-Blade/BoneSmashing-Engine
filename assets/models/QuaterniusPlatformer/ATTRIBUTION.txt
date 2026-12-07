@@ -1,0 +1,10 @@
+Platformer Game Kit character
+
+Original creator: Quaternius
+Pack: Platformer Game Kit
+Official source: https://quaternius.com/packs/ultimateplatformer.html
+Asset mirror: https://github.com/trebeljahr/quaternius-showcase/tree/main/public/glb/platformer_game_pack
+License: CC0 1.0 Universal
+License text: https://creativecommons.org/publicdomain/zero/1.0/
+
+The character GLB is included for the local gameplay demo.

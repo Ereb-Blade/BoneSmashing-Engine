@@ -28,7 +28,7 @@ impl Default for RendererSettings {
             shadows_enabled: true,
             shadow_pcf_samples: 8,
             debug_view: 0,
-            unlocked_fps: false,
+            unlocked_fps: true,
             render_scale: 0.75,
             msaa_samples: 1,
         }

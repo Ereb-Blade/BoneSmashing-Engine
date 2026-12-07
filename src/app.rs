@@ -36,8 +36,10 @@ use crate::scene::{
     ObjectComponent, ObjectId, RenderObject, SceneFile, World, build_world,
 };
 
+mod gameplay_demo;
 mod runtime;
 
+use gameplay_demo::GameplayDemo;
 use runtime::{animation_controller_target_clip, create_gltf_node_groups, ensure_gltf_node_groups};
 
 #[derive(Clone, Debug)]
@@ -246,6 +248,9 @@ pub struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     benchmark: Option<BenchmarkConfig>,
+    gameplay_demo_mode: bool,
+    gameplay_demo: Option<GameplayDemo>,
+    gameplay_environment_load_started: bool,
     benchmark_capture_started: bool,
     benchmark_run_index: u32,
     benchmark_finished: bool,
@@ -524,6 +529,9 @@ impl App {
             window: None,
             renderer: None,
             benchmark: None,
+            gameplay_demo_mode: false,
+            gameplay_demo: None,
+            gameplay_environment_load_started: false,
             benchmark_capture_started: false,
             benchmark_run_index: 0,
             benchmark_finished: false,
@@ -555,6 +563,11 @@ impl App {
         app
     }
 
+    pub fn with_gameplay_demo(mut self) -> Self {
+        self.gameplay_demo_mode = true;
+        self
+    }
+
     pub fn benchmark_completed(&self) -> bool {
         self.benchmark.is_none() || self.benchmark_finished
     }
@@ -564,7 +577,7 @@ impl App {
         engine: &mut Engine,
         path: &Path,
         parsed: ParsedAsset,
-    ) -> Result<String, String> {
+    ) -> Result<(String, ModelGroupId), String> {
         let camera = *engine.camera();
         let position = camera.eye
             + Vec3::new(
@@ -638,7 +651,7 @@ impl App {
                         })?;
                 }
                 engine.register_animation_model(path.to_path_buf(), *model);
-                Ok(format!("Imported {count} model parts"))
+                Ok((format!("Imported {count} model parts"), group))
             }
             LoadedAsset::Obj(model) => {
                 let world = engine.world_mut();
@@ -666,7 +679,7 @@ impl App {
                             format!("Could not create model group for {}", path.display())
                         })?;
                 }
-                Ok(format!("Imported OBJ model ({count} parts)"))
+                Ok((format!("Imported OBJ model ({count} parts)"), group))
             }
         }
     }
@@ -1018,7 +1031,56 @@ impl ApplicationHandler for App {
                 }
             }
 
-            if let (Some(benchmark), Some(renderer), Some(debug_ui)) = (
+            if self.gameplay_demo_mode {
+                let mut world = World::new();
+                match GameplayDemo::create(&mut world) {
+                    Ok(gameplay_demo) => self.gameplay_demo = Some(gameplay_demo),
+                    Err(error) => {
+                        eprintln!("Could not create gameplay demo: {error}");
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                self.engine.replace_world(world);
+                let player_model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets")
+                    .join("models")
+                    .join("QuaterniusPlatformer")
+                    .join("Character.glb");
+                let player_import = match crate::asset::parse_asset(&player_model_path) {
+                    Ok(parsed) => match self.renderer.as_mut() {
+                        Some(renderer) => Self::import_asset(
+                            renderer,
+                            &mut self.engine,
+                            &player_model_path,
+                            parsed,
+                        ),
+                        None => Err("Gameplay renderer is unavailable".to_owned()),
+                    },
+                    Err(error) => Err(error),
+                };
+                match player_import {
+                    Ok((_, group_id)) => {
+                        if let Some(gameplay_demo) = self.gameplay_demo.as_mut()
+                            && let Err(error) =
+                                gameplay_demo.attach_player_model(self.engine.world_mut(), group_id)
+                        {
+                            eprintln!("Could not attach animated gameplay character: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Could not load gameplay character; using cube placeholder: {error}"
+                        );
+                    }
+                }
+                self.debug_ui = None;
+                window.set_title("BoneSmashing Engine - Gameplay Demo");
+                eprintln!(
+                    "Gameplay demo: WASD move, Shift run, Space jump, 1 weapon stance, \
+                     Q duck, F punch, H hit, R shoot, G wave, Y/N yes/no, K death"
+                );
+            } else if let (Some(benchmark), Some(renderer), Some(debug_ui)) = (
                 self.benchmark.clone(),
                 self.renderer.as_mut(),
                 self.debug_ui.as_mut(),
@@ -1150,6 +1212,7 @@ impl ApplicationHandler for App {
             }
 
             if self.benchmark.is_none()
+                && !self.gameplay_demo_mode
                 && std::env::args().any(|argument| argument == "--sample-assets")
             {
                 let rotating_cube_id = self.engine.world_mut().add_object(RenderObject::new(
@@ -1361,6 +1424,17 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let is_pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(keycode) = event.physical_key {
+                    if self.gameplay_demo_mode
+                        && is_pressed
+                        && !self.input.is_key_pressed(keycode)
+                        && let Some(gameplay_demo) = self.gameplay_demo.as_mut()
+                    {
+                        match keycode {
+                            KeyCode::Space => gameplay_demo.request_jump(),
+                            KeyCode::KeyE => gameplay_demo.request_spawn(),
+                            _ => gameplay_demo.handle_animation_key(keycode),
+                        }
+                    }
                     if keycode == KeyCode::F1
                         && is_pressed
                         && let Some(debug_ui) = self.debug_ui.as_mut()
@@ -1454,7 +1528,13 @@ impl ApplicationHandler for App {
                     self.engine.camera().yaw,
                     self.engine.camera().pitch,
                 );
-                if !profile_capture_active && !keyboard_controller_active {
+                if let Some(gameplay_demo) = self.gameplay_demo.as_mut() {
+                    if let Some(target) =
+                        gameplay_demo.update(self.engine.world_mut(), &self.input, dt)
+                    {
+                        gameplay_demo.update_camera(self.engine.camera_mut(), target, &self.input);
+                    }
+                } else if !profile_capture_active && !keyboard_controller_active {
                     self.camera_controller
                         .update_camera(self.engine.camera_mut(), &self.input, dt);
                 }
@@ -1556,7 +1636,7 @@ impl ApplicationHandler for App {
                                         .record_undo_snapshot(snapshot, renderer.state_snapshot());
                                     debug_ui.mark_scene_dirty();
                                 }
-                                result
+                                result.map(|(status, _)| status)
                             }
                             Err(error) => Err(error),
                         };
@@ -1716,6 +1796,33 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.displayed_cpu_frame_time = render_started.elapsed().as_secs_f32() * 1000.0;
+                } else {
+                    if let Some(result) = renderer.poll_environment_load() {
+                        match result {
+                            Ok(Some(path)) => {
+                                eprintln!("Gameplay HDR environment loaded: {}", path.display())
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("Could not load gameplay HDR environment: {error}")
+                            }
+                        }
+                    }
+                    if !self.gameplay_environment_load_started && !renderer.environment_is_loading()
+                    {
+                        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("assets")
+                            .join("environments")
+                            .join("dikhololo_night_2k.hdr");
+                        if let Err(error) = renderer.begin_environment_load(path) {
+                            eprintln!("Could not start gameplay HDR environment load: {error}");
+                        }
+                        self.gameplay_environment_load_started = true;
+                    }
+                    let camera = *self.engine.camera();
+                    renderer.render(&camera, self.engine.world_mut(), &[], 0.0, |_, _, _, _| {
+                        Vec::new()
+                    });
                 }
                 window.request_redraw();
             }

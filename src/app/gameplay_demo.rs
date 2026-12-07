@@ -1,4 +1,5 @@
 use glam::{Quat, Vec3};
+#[cfg(test)]
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
@@ -6,8 +7,12 @@ use crate::core::{
     MATERIAL_CHROME, MATERIAL_DEFAULT, MATERIAL_GOLD, MATERIAL_RED_SHINY, MATERIAL_SILVER,
     MESH_CUBE, MESH_PLANE,
 };
-use crate::input::Input;
+use crate::engine::FrameSimulation;
+use crate::input::{GameplayAction, Input};
 use crate::math::Transform;
+use crate::physics::{
+    CharacterPhysicsConfig, CharacterPhysicsState, Collider, step_character, time_to_landing,
+};
 #[cfg(test)]
 use crate::scene::ModelAnimationTransition;
 use crate::scene::{
@@ -33,23 +38,6 @@ const CAMERA_DISTANCE: f32 = 6.5;
 const CAMERA_MOUSE_SENSITIVITY: f32 = 0.0024;
 const CAMERA_MIN_PITCH: f32 = -1.1;
 const CAMERA_MAX_PITCH: f32 = 0.0;
-
-#[derive(Clone, Copy)]
-struct Collider {
-    center: Vec3,
-    half_extents: Vec3,
-    material: crate::core::MaterialId,
-}
-
-impl Collider {
-    fn top(&self) -> f32 {
-        self.center.y + self.half_extents.y
-    }
-
-    fn bottom(&self) -> f32 {
-        self.center.y - self.half_extents.y
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct CharacterAnimations {
@@ -348,30 +336,48 @@ impl GameplayDemo {
         Ok(())
     }
 
-    pub(super) fn handle_animation_key(&mut self, keycode: KeyCode) {
-        if keycode == KeyCode::Digit1 {
-            self.weapon_mode = !self.weapon_mode;
-            return;
-        }
-        if !self.grounded {
-            return;
-        }
-        let action = match keycode {
-            KeyCode::KeyQ => Some(CharacterAction::Duck),
-            KeyCode::KeyH => Some(CharacterAction::HitReact),
-            KeyCode::KeyR => Some(CharacterAction::Shoot),
-            KeyCode::KeyF => Some(CharacterAction::Punch),
-            KeyCode::KeyK => Some(CharacterAction::Death),
-            KeyCode::KeyG => Some(CharacterAction::Wave),
-            KeyCode::KeyN => Some(CharacterAction::No),
-            KeyCode::KeyY => Some(CharacterAction::Yes),
-            _ => None,
-        };
-        if let Some(action) = action {
-            self.pending_action = Some(action);
-            self.action_locks_movement = self.grounded
-                && action.locks_movement()
-                && self.animations.action_clip(action, self.moving).is_some();
+    pub(super) fn handle_action(&mut self, action: GameplayAction) {
+        match action {
+            GameplayAction::WeaponMode => {
+                self.weapon_mode = !self.weapon_mode;
+            }
+            GameplayAction::Jump => self.request_jump(),
+            GameplayAction::Interact => self.request_spawn(),
+            GameplayAction::Duck
+            | GameplayAction::HitReact
+            | GameplayAction::Shoot
+            | GameplayAction::Punch
+            | GameplayAction::Death
+            | GameplayAction::Wave
+            | GameplayAction::Yes
+            | GameplayAction::No => {
+                if !self.grounded {
+                    return;
+                }
+                let character_action = match action {
+                    GameplayAction::Duck => CharacterAction::Duck,
+                    GameplayAction::HitReact => CharacterAction::HitReact,
+                    GameplayAction::Shoot => CharacterAction::Shoot,
+                    GameplayAction::Punch => CharacterAction::Punch,
+                    GameplayAction::Death => CharacterAction::Death,
+                    GameplayAction::Wave => CharacterAction::Wave,
+                    GameplayAction::Yes => CharacterAction::Yes,
+                    GameplayAction::No => CharacterAction::No,
+                    _ => unreachable!("character action branch"),
+                };
+                self.pending_action = Some(character_action);
+                self.action_locks_movement = self.grounded
+                    && character_action.locks_movement()
+                    && self
+                        .animations
+                        .action_clip(character_action, self.moving)
+                        .is_some();
+            }
+            GameplayAction::MoveForward
+            | GameplayAction::MoveBackward
+            | GameplayAction::MoveLeft
+            | GameplayAction::MoveRight
+            | GameplayAction::Sprint => {}
         }
     }
 
@@ -474,16 +480,16 @@ impl GameplayDemo {
         let forward = Vec3::new(self.camera_yaw.cos(), 0.0, self.camera_yaw.sin());
         let right = forward.cross(Vec3::Y).normalize_or_zero();
         let mut direction = Vec3::ZERO;
-        if input.is_key_pressed(KeyCode::KeyW) {
+        if input.is_action_pressed(GameplayAction::MoveForward) {
             direction += forward;
         }
-        if input.is_key_pressed(KeyCode::KeyS) {
+        if input.is_action_pressed(GameplayAction::MoveBackward) {
             direction -= forward;
         }
-        if input.is_key_pressed(KeyCode::KeyA) {
+        if input.is_action_pressed(GameplayAction::MoveLeft) {
             direction -= right;
         }
-        if input.is_key_pressed(KeyCode::KeyD) {
+        if input.is_action_pressed(GameplayAction::MoveRight) {
             direction += right;
         }
         direction = direction.normalize_or_zero();
@@ -502,74 +508,39 @@ impl GameplayDemo {
         }
 
         self.previous_feet = self.feet;
-        let mut feet = self.feet;
 
-        self.running =
-            input.is_key_pressed(KeyCode::ShiftLeft) || input.is_key_pressed(KeyCode::ShiftRight);
+        self.running = input.is_action_pressed(GameplayAction::Sprint);
         let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
-        self.velocity.x = direction.x * speed;
-        self.velocity.z = direction.z * speed;
-
-        let was_grounded = self.grounded;
-        if self.jump_requested && self.grounded {
-            self.velocity.y = JUMP_SPEED;
-            self.grounded = false;
+        let physics_step = step_character(
+            CharacterPhysicsState {
+                feet: self.feet,
+                velocity: self.velocity,
+                grounded: self.grounded,
+            },
+            self.jump_requested,
+            direction * speed,
+            FIXED_STEP,
+            CharacterPhysicsConfig {
+                jump_speed: JUMP_SPEED,
+                gravity: GRAVITY,
+                height: PLAYER_HEIGHT,
+                half_width: PLAYER_HALF_EXTENTS.x,
+                half_depth: PLAYER_HALF_EXTENTS.z,
+                head_skin: HEAD_SKIN,
+            },
+            &self.colliders,
+        );
+        if self.jump_requested && physics_step.was_grounded {
             self.landing_animation_requested = false;
             self.pending_action = Some(CharacterAction::Jump);
         }
         self.jump_requested = false;
-        self.velocity.y -= GRAVITY * FIXED_STEP;
+        self.velocity = physics_step.velocity;
+        self.grounded = physics_step.grounded;
+        let feet = physics_step.feet;
 
-        // Horizontal movement, one axis at a time so the player slides along walls.
-        let try_x = Vec3::new(feet.x + self.velocity.x * FIXED_STEP, feet.y, feet.z);
-        if !self.blocked(try_x) {
-            feet.x = try_x.x;
-        }
-        let try_z = Vec3::new(feet.x, feet.y, feet.z + self.velocity.z * FIXED_STEP);
-        if !self.blocked(try_z) {
-            feet.z = try_z.z;
-        }
-
-        // Vertical movement.
-        let next_y = feet.y + self.velocity.y * FIXED_STEP;
-        if self.velocity.y <= 0.0 {
-            // Highest surface between the feet and where they would end up.
-            // The ground plane at y = 0 is always a candidate.
-            let floor = self
-                .colliders
-                .iter()
-                .filter(|collider| Self::overlaps_xz(feet, collider))
-                .map(Collider::top)
-                .filter(|top| *top <= feet.y && *top >= next_y)
-                .fold(0.0_f32, f32::max);
-            if next_y <= floor {
-                feet.y = floor;
-                self.velocity.y = 0.0;
-                self.grounded = true;
-            } else {
-                feet.y = next_y;
-                self.grounded = false;
-            }
-        } else {
-            // Lowest underside between the head and where it would end up.
-            let head = feet.y + PLAYER_HEIGHT;
-            let ceiling = self
-                .colliders
-                .iter()
-                .filter(|collider| Self::overlaps_xz(feet, collider))
-                .map(Collider::bottom)
-                .filter(|bottom| *bottom >= head && *bottom <= next_y + PLAYER_HEIGHT)
-                .fold(f32::INFINITY, f32::min);
-            if ceiling.is_finite() {
-                feet.y = ceiling - PLAYER_HEIGHT - HEAD_SKIN;
-                self.velocity.y = 0.0;
-            } else {
-                feet.y = next_y;
-            }
-            self.grounded = false;
-        }
-
-        if !was_grounded && self.grounded && !self.landing_animation_requested {
+        if !physics_step.was_grounded && physics_step.grounded && !self.landing_animation_requested
+        {
             self.pending_action = Some(CharacterAction::JumpLand);
             self.landing_animation_requested = self.animations.jump_land.is_some();
         } else if !self.grounded
@@ -592,29 +563,14 @@ impl GameplayDemo {
     }
 
     fn time_to_landing(&self, feet: Vec3) -> Option<f32> {
-        let time_to_height = |height: f32| {
-            let distance = feet.y - height;
-            if distance < 0.0 {
-                return None;
-            }
-            let discriminant = self.velocity.y * self.velocity.y + 2.0 * GRAVITY * distance;
-            let time = (self.velocity.y + discriminant.sqrt()) / GRAVITY;
-            (time.is_finite() && time >= 0.0).then_some(time)
-        };
-
-        let mut earliest = time_to_height(0.0);
-        for collider in &self.colliders {
-            let Some(time) = time_to_height(collider.top()) else {
-                continue;
-            };
-            let predicted_feet = feet + Vec3::new(self.velocity.x, 0.0, self.velocity.z) * time;
-            if Self::overlaps_xz(predicted_feet, collider)
-                && earliest.is_none_or(|current| time < current)
-            {
-                earliest = Some(time);
-            }
-        }
-        earliest
+        time_to_landing(
+            feet,
+            self.velocity,
+            GRAVITY,
+            &self.colliders,
+            PLAYER_HALF_EXTENTS.x,
+            PLAYER_HALF_EXTENTS.z,
+        )
     }
 
     fn update_player_animation(&mut self, playback: &mut ModelAnimationPlayback) {
@@ -705,19 +661,6 @@ impl GameplayDemo {
         self.action_locks_movement = false;
     }
 
-    fn blocked(&self, feet: Vec3) -> bool {
-        self.colliders.iter().any(|collider| {
-            feet.y < collider.top()
-                && feet.y + PLAYER_HEIGHT > collider.bottom()
-                && Self::overlaps_xz(feet, collider)
-        })
-    }
-
-    fn overlaps_xz(feet: Vec3, collider: &Collider) -> bool {
-        (feet.x - collider.center.x).abs() < PLAYER_HALF_EXTENTS.x + collider.half_extents.x
-            && (feet.z - collider.center.z).abs() < PLAYER_HALF_EXTENTS.z + collider.half_extents.z
-    }
-
     #[cfg(test)]
     fn center(&self) -> Vec3 {
         self.feet + Vec3::Y * PLAYER_HALF_EXTENTS.y
@@ -728,6 +671,28 @@ impl GameplayDemo {
         self.feet = feet;
         self.previous_feet = feet;
         self.velocity = Vec3::ZERO;
+    }
+}
+
+impl FrameSimulation for GameplayDemo {
+    fn update(&mut self, world: &mut World, input: &Input, dt: f32) -> Option<Vec3> {
+        GameplayDemo::update(self, world, input, dt)
+    }
+
+    fn handle_action(&mut self, action: GameplayAction) {
+        GameplayDemo::handle_action(self, action);
+    }
+
+    fn attach_player_model(
+        &mut self,
+        world: &mut World,
+        group_id: ModelGroupId,
+    ) -> Result<(), String> {
+        GameplayDemo::attach_player_model(self, world, group_id)
+    }
+
+    fn update_camera(&mut self, camera: &mut crate::camera::Camera, target: Vec3, input: &Input) {
+        GameplayDemo::update_camera(self, camera, target, input);
     }
 }
 
@@ -885,7 +850,7 @@ mod tests {
         model.animation = Some(ModelAnimationPlayback::default());
         demo.attach_player_model(&mut world, group).unwrap();
 
-        demo.handle_animation_key(KeyCode::KeyF);
+        demo.handle_action(GameplayAction::Punch);
         demo.update(&mut world, &Input::new(), FIXED_STEP);
 
         let playback = world.model_group(group).unwrap().animation.unwrap();
@@ -952,14 +917,14 @@ mod tests {
         let mut saw_landing_animation = false;
         for _ in 0..90 {
             if !demo.grounded && saw_airborne_idle && !requested_action_in_air {
-                demo.handle_animation_key(KeyCode::KeyF);
+                demo.handle_action(GameplayAction::Punch);
                 requested_action_in_air = true;
             }
             if !demo.grounded
                 && demo.landing_animation_requested
                 && !requested_action_before_landing
             {
-                demo.handle_animation_key(KeyCode::KeyF);
+                demo.handle_action(GameplayAction::Punch);
                 requested_action_before_landing = true;
             }
             let was_grounded = demo.grounded;

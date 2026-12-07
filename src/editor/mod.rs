@@ -3,7 +3,7 @@ use crate::asset::ParsedAsset;
 use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
 use crate::engine::{Engine, EngineIoJobStatus};
-use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobResult};
+use crate::io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobResult};
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
 use crate::renderer::state::{
@@ -790,6 +790,7 @@ pub struct DebugUi {
     asset_path: String,
     asset_status: Option<Result<String, String>>,
     asset_request: Option<(PathBuf, Result<ParsedAsset, String>)>,
+    active_asset_job: Option<IoJobId>,
     asset_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     scene_path: String,
     scene_dirty: bool,
@@ -800,6 +801,7 @@ pub struct DebugUi {
     scene_load_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     scene_save_request: Option<PathBuf>,
     scene_load_request: Option<(PathBuf, Result<LoadedScene, String>)>,
+    active_scene_load_job: Option<IoJobId>,
     scene_environment_request: Option<Option<PathBuf>>,
     scene_environment_load_pending: bool,
     selected_scene_item: Option<SceneSelection>,
@@ -1038,6 +1040,7 @@ impl DebugUi {
             asset_path: String::new(),
             asset_status: None,
             asset_request: None,
+            active_asset_job: None,
             asset_dialog: None,
             scene_path: String::new(),
             scene_dirty: false,
@@ -1048,6 +1051,7 @@ impl DebugUi {
             scene_load_dialog: None,
             scene_save_request: None,
             scene_load_request: None,
+            active_scene_load_job: None,
             scene_environment_request: None,
             scene_environment_load_pending: false,
             selected_scene_item: None,

@@ -367,19 +367,28 @@ impl DebugUi {
         requests: &mut FrameRequests,
     ) {
         match engine.poll_io_job() {
-            IoJobPoll::Completed(result) => match *result {
+            IoJobPoll::Completed { id, result } => match *result {
                 IoJobResult::AssetImport { path, result } => {
-                    self.asset_request = Some((path, result));
-                    self.asset_status = Some(Ok("Preparing model for GPU upload...".to_owned()));
+                    if self.active_asset_job == Some(id) {
+                        self.active_asset_job = None;
+                        self.asset_request = Some((path, result));
+                        self.asset_status =
+                            Some(Ok("Preparing model for GPU upload...".to_owned()));
+                    }
                 }
                 IoJobResult::SceneLoad { path, result } => {
-                    self.scene_load_request = Some((path, result));
+                    if self.active_scene_load_job == Some(id) {
+                        self.active_scene_load_job = None;
+                        self.scene_load_request = Some((path, result));
+                    }
                 }
             },
-            IoJobPoll::Failed { kind, error } => {
-                if kind == IoJobKind::AssetImport {
+            IoJobPoll::Failed { id, kind, error } => {
+                if kind == IoJobKind::AssetImport && self.active_asset_job == Some(id) {
+                    self.active_asset_job = None;
                     self.asset_status = Some(Err(error));
-                } else {
+                } else if kind == IoJobKind::SceneLoad && self.active_scene_load_job == Some(id) {
+                    self.active_scene_load_job = None;
                     self.scene_status = Some(Err(error));
                 }
             }
@@ -404,8 +413,13 @@ impl DebugUi {
             match dialog.try_recv() {
                 Ok(Some(path)) => {
                     self.asset_path = path.display().to_string();
+                    if let Some(active_job) = self.active_asset_job.take() {
+                        engine.cancel_io_job(active_job);
+                    }
+                    self.asset_request = None;
                     match engine.start_asset_import(&path) {
-                        Ok(()) => {
+                        Ok(id) => {
+                            self.active_asset_job = Some(id);
                             self.asset_status = Some(Ok("Reading model data...".to_owned()));
                         }
                         Err(error) => {
@@ -442,8 +456,13 @@ impl DebugUi {
         if let Some(dialog) = &self.scene_load_dialog {
             match dialog.try_recv() {
                 Ok(Some(path)) => {
+                    if let Some(active_job) = self.active_scene_load_job.take() {
+                        engine.cancel_io_job(active_job);
+                    }
+                    self.scene_load_request = None;
                     match engine.start_scene_load(&path) {
-                        Ok(()) => {
+                        Ok(id) => {
+                            self.active_scene_load_job = Some(id);
                             self.scene_status =
                                 Some(Ok("Reading scene and model files...".to_owned()));
                         }

@@ -1,19 +1,39 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::asset::gltf::{AnimationClipSample, GltfPrimitiveInstance, LoadedGltfModel};
+use glam::Vec3;
+
+use crate::asset::gltf::{
+    AnimationClipSample, GltfNodeInfo, GltfPrimitiveInstance, LoadedGltfModel,
+};
 use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
 use crate::camera::Camera;
-use crate::io_jobs::{IoJobKind, IoJobPoll, IoJobQueue};
+use crate::input::{GameplayAction, Input};
+use crate::io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobQueue};
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
+use crate::renderer::assets::LoadedAsset;
 use crate::scene::{
-    LoadedScene, ModelAnimationClip, ModelAnimationPlayback, ModelAnimationTransition,
-    ModelGroupId, ObjectId, RenderObject, SceneFile, World, load_scene,
+    AnimationKeyboardControl, LoadedScene, ModelAnimationClip, ModelAnimationPlayback,
+    ModelAnimationTransition, ModelGroupId, ObjectId, RenderObject, SceneFile, World, load_scene,
 };
 
 const FIXED_UPDATE_STEP: f64 = 1.0 / 60.0;
 const MAX_FRAME_DELTA: f64 = 0.1;
+
+pub trait FrameSimulation {
+    fn update(&mut self, world: &mut World, input: &Input, dt: f32) -> Option<Vec3>;
+
+    fn handle_action(&mut self, action: GameplayAction);
+
+    fn attach_player_model(
+        &mut self,
+        world: &mut World,
+        group_id: ModelGroupId,
+    ) -> Result<(), String>;
+
+    fn update_camera(&mut self, camera: &mut Camera, target: Vec3, input: &Input);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineIoJobStatus {
@@ -46,6 +66,8 @@ fn animation_sample_state(playback: ModelAnimationPlayback) -> AnimationSampleSt
 pub struct Engine {
     world: World,
     camera: Camera,
+    frame_simulation: Option<Box<dyn FrameSimulation>>,
+    frame_simulation_target: Option<Vec3>,
     io_jobs: IoJobQueue,
     animation_models: HashMap<PathBuf, LoadedGltfModel>,
     sampled_animations: HashMap<ModelGroupId, AnimationSampleState>,
@@ -59,6 +81,8 @@ impl Engine {
         Self {
             world,
             camera,
+            frame_simulation: None,
+            frame_simulation_target: None,
             io_jobs: IoJobQueue::default(),
             animation_models: HashMap::new(),
             sampled_animations: HashMap::new(),
@@ -81,9 +105,44 @@ impl Engine {
         self.world = world;
         self.world.preserve_id_sequences(id_sequences);
         self.update_accumulator = 0.0;
+        self.frame_simulation_target = None;
         self.sampled_animations.clear();
         self.animated_instances.clear();
         self.animated_node_transforms.clear();
+    }
+
+    pub fn set_frame_simulation(&mut self, simulation: Box<dyn FrameSimulation>) {
+        self.frame_simulation = Some(simulation);
+        self.frame_simulation_target = None;
+    }
+
+    pub fn clear_frame_simulation(&mut self) {
+        self.frame_simulation = None;
+        self.frame_simulation_target = None;
+    }
+
+    pub fn handle_frame_action(&mut self, action: GameplayAction) {
+        if let Some(simulation) = self.frame_simulation.as_mut() {
+            simulation.handle_action(action);
+        }
+    }
+
+    pub fn attach_frame_simulation_player_model(
+        &mut self,
+        group_id: ModelGroupId,
+    ) -> Result<(), String> {
+        let Some(simulation) = self.frame_simulation.as_mut() else {
+            return Err("No frame simulation is active".to_owned());
+        };
+        simulation.attach_player_model(&mut self.world, group_id)
+    }
+
+    pub fn update_frame_simulation_camera(&mut self, input: &Input) {
+        if let (Some(simulation), Some(target)) =
+            (self.frame_simulation.as_mut(), self.frame_simulation_target)
+        {
+            simulation.update_camera(&mut self.camera, target, input);
+        }
     }
 
     pub fn register_animation_model(&mut self, path: PathBuf, model: LoadedGltfModel) {
@@ -185,6 +244,118 @@ impl Engine {
         }
     }
 
+    pub fn import_loaded_asset(
+        &mut self,
+        path: &Path,
+        loaded: LoadedAsset,
+    ) -> Result<(String, ModelGroupId), String> {
+        let position = self.camera.eye
+            + Vec3::new(
+                self.camera.yaw.cos() * self.camera.pitch.cos(),
+                self.camera.pitch.sin(),
+                self.camera.yaw.sin() * self.camera.pitch.cos(),
+            )
+            .normalize()
+                * 4.0;
+
+        match loaded {
+            LoadedAsset::Gltf(model) => {
+                let count = model.instances.len();
+                let name = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Model");
+                let group = self.world.add_model_group(
+                    name,
+                    path.to_path_buf(),
+                    Transform::from_translation(position),
+                );
+                let node_ids =
+                    create_gltf_node_groups(&mut self.world, group, &model.node_hierarchy)?;
+                if !model.animations.is_empty()
+                    && let Some(group) = self.world.model_group_mut(group)
+                {
+                    group.animation_clips = model
+                        .animations
+                        .iter()
+                        .map(|animation| ModelAnimationClip {
+                            name: animation.name.clone(),
+                            duration: animation.duration,
+                        })
+                        .collect();
+                    group.animation = Some(ModelAnimationPlayback {
+                        keyboard_control: AnimationKeyboardControl::for_clips(
+                            &group.animation_clips,
+                        ),
+                        ..ModelAnimationPlayback::default()
+                    });
+                }
+                for (instance_index, instance) in model.instances.iter().enumerate() {
+                    let node_id = *node_ids.get(instance.node_index).ok_or_else(|| {
+                        format!(
+                            "Model instance {instance_index} references missing glTF node {}",
+                            instance.node_index
+                        )
+                    })?;
+                    let object_id = self
+                        .world
+                        .add_group_object(
+                            group,
+                            RenderObject::new(
+                                Transform::default(),
+                                instance.mesh_id,
+                                instance.material_id,
+                            )
+                            .with_name(instance.name.clone())
+                            .with_skin_matrices(instance.skin_matrices.clone())
+                            .with_morph_weights(instance.morph_weights.clone())
+                            .with_morph_target_names(instance.morph_target_names.clone())
+                            .with_asset_source(path.to_path_buf(), instance_index),
+                        )
+                        .ok_or_else(|| {
+                            format!("Could not create model group for {}", path.display())
+                        })?;
+                    self.world
+                        .set_object_parent_node(object_id, Some(node_id))
+                        .map_err(|error| {
+                            format!("Could not attach model part to its glTF node: {error}")
+                        })?;
+                }
+                self.register_animation_model(path.to_path_buf(), *model);
+                Ok((format!("Imported {count} model parts"), group))
+            }
+            LoadedAsset::Obj(model) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Model");
+                let group = self.world.add_model_group(
+                    name,
+                    path.to_path_buf(),
+                    Transform::from_translation(position),
+                );
+                let count = model.instances.len();
+                for (instance_index, instance) in model.instances.into_iter().enumerate() {
+                    self.world
+                        .add_group_object(
+                            group,
+                            RenderObject::new(
+                                Transform::default(),
+                                instance.mesh_id,
+                                instance.material_id,
+                            )
+                            .with_name(instance.name)
+                            .with_asset_source(path.to_path_buf(), instance_index),
+                        )
+                        .ok_or_else(|| {
+                            format!("Could not create model group for {}", path.display())
+                        })?;
+                }
+                Ok((format!("Imported OBJ model ({count} parts)"), group))
+            }
+        }
+    }
+
     pub fn load_asset(&mut self, path: &Path) -> Result<ParsedAsset, String> {
         parse_asset(path)
     }
@@ -193,13 +364,13 @@ impl Engine {
         load_scene(path)
     }
 
-    pub fn start_asset_import(&mut self, path: &Path) -> Result<(), String> {
+    pub fn start_asset_import(&mut self, path: &Path) -> Result<IoJobId, String> {
         self.io_jobs
             .start_asset_import(path.to_path_buf())
             .map_err(|error| format!("Could not start model import: {error}"))
     }
 
-    pub fn start_scene_load(&mut self, path: &Path) -> Result<(), String> {
+    pub fn start_scene_load(&mut self, path: &Path) -> Result<IoJobId, String> {
         self.io_jobs
             .start_scene_load(path.to_path_buf())
             .map_err(|error| format!("Could not start scene loading: {error}"))
@@ -221,7 +392,11 @@ impl Engine {
         self.io_jobs.is_busy()
     }
 
-    pub fn cancel_io_job(&mut self) {
+    pub fn cancel_io_job(&mut self, id: IoJobId) {
+        self.io_jobs.cancel_job(id);
+    }
+
+    pub fn cancel_all_io_jobs(&mut self) {
         self.io_jobs.cancel();
     }
 
@@ -328,6 +503,11 @@ impl Engine {
     }
 
     pub fn tick(&mut self, dt: f32) {
+        let input = Input::new();
+        self.tick_with_input(dt, &input);
+    }
+
+    pub fn tick_with_input(&mut self, dt: f32, input: &Input) {
         if dt.is_finite() && dt > 0.0 {
             self.update_accumulator += f64::from(dt).min(MAX_FRAME_DELTA);
             while self.update_accumulator >= FIXED_UPDATE_STEP {
@@ -336,6 +516,10 @@ impl Engine {
                 self.update_accumulator -= FIXED_UPDATE_STEP;
             }
         }
+        self.frame_simulation_target = self
+            .frame_simulation
+            .as_mut()
+            .and_then(|simulation| simulation.update(&mut self.world, input, dt));
         self.update_gltf_animations();
     }
 
@@ -531,6 +715,71 @@ fn advance_clip_time(
     }
 }
 
+pub(crate) fn create_gltf_node_groups(
+    world: &mut World,
+    model_group: ModelGroupId,
+    nodes: &[GltfNodeInfo],
+) -> Result<Vec<ModelGroupId>, String> {
+    ensure_gltf_node_groups(world, model_group, nodes)
+}
+
+pub(crate) fn ensure_gltf_node_groups(
+    world: &mut World,
+    model_group: ModelGroupId,
+    nodes: &[GltfNodeInfo],
+) -> Result<Vec<ModelGroupId>, String> {
+    let mut node_ids = vec![None; nodes.len()];
+    let mut existing_nodes = vec![false; nodes.len()];
+    for (node_index, node_id) in world.gltf_node_groups(model_group) {
+        let Some(slot) = node_ids.get_mut(node_index) else {
+            return Err(format!(
+                "Scene model group references missing glTF node {node_index}"
+            ));
+        };
+        if slot.replace(node_id).is_some() {
+            return Err(format!(
+                "Scene model group contains duplicate glTF node index {node_index}"
+            ));
+        }
+        existing_nodes[node_index] = true;
+    }
+
+    for (index, node) in nodes.iter().enumerate() {
+        if node_ids[index].is_none() {
+            let id = world.add_empty_node(node.name.clone(), node.transform);
+            world
+                .set_gltf_node_index(id, Some(index))
+                .map_err(|error| format!("Could not tag glTF node {index}: {error}"))?;
+            node_ids[index] = Some(id);
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if existing_nodes[index] {
+            continue;
+        }
+        let parent = match node.parent_index {
+            Some(parent_index) => {
+                node_ids
+                    .get(parent_index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!("glTF node {index} references missing parent {parent_index}")
+                    })?
+            }
+            None => model_group,
+        };
+        let id = node_ids[index].expect("all glTF nodes were created");
+        world
+            .set_model_group_parent(id, Some(parent))
+            .map_err(|error| format!("Could not build glTF node hierarchy: {error}"))?;
+    }
+    node_ids
+        .into_iter()
+        .map(|id| id.ok_or_else(|| "Could not create glTF node".to_owned()))
+        .collect()
+}
+
 impl Default for Engine {
     fn default() -> Self {
         let camera = Camera {
@@ -548,9 +797,83 @@ impl Default for Engine {
 mod tests {
     use super::*;
     use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
+    use crate::renderer::assets::{LoadedObjInstance, LoadedObjModel};
+
+    #[derive(Default)]
+    struct TestFrameSimulation {
+        actions: usize,
+        target: Option<Vec3>,
+    }
+
+    impl FrameSimulation for TestFrameSimulation {
+        fn update(&mut self, _world: &mut World, _input: &Input, _dt: f32) -> Option<Vec3> {
+            self.target = Some(Vec3::new(1.0, 2.0, 3.0));
+            self.target
+        }
+
+        fn handle_action(&mut self, _action: GameplayAction) {
+            self.actions += 1;
+        }
+
+        fn attach_player_model(
+            &mut self,
+            _world: &mut World,
+            _group_id: ModelGroupId,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn update_camera(&mut self, camera: &mut Camera, target: Vec3, _input: &Input) {
+            camera.eye = target;
+        }
+    }
 
     fn test_engine() -> Engine {
         Engine::default()
+    }
+
+    #[test]
+    fn engine_owns_frame_simulation_lifecycle() {
+        let mut engine = test_engine();
+        engine.set_frame_simulation(Box::new(TestFrameSimulation::default()));
+        engine.handle_frame_action(GameplayAction::Jump);
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        engine.update_frame_simulation_camera(&Input::new());
+
+        assert_eq!(engine.camera().eye, Vec3::new(1.0, 2.0, 3.0));
+        engine.clear_frame_simulation();
+        assert_eq!(engine.frame_simulation_target, None);
+    }
+
+    #[test]
+    fn engine_import_loaded_obj_creates_runtime_model_group() {
+        let mut engine = test_engine();
+        let loaded = LoadedAsset::Obj(LoadedObjModel {
+            instances: vec![LoadedObjInstance {
+                name: "Cube".to_owned(),
+                mesh_id: MESH_CUBE,
+                material_id: MATERIAL_DEFAULT,
+            }],
+        });
+
+        let (status, group_id) = engine
+            .import_loaded_asset(Path::new("sample.obj"), loaded)
+            .unwrap();
+
+        assert_eq!(status, "Imported OBJ model (1 parts)");
+        let group = engine.world().model_group(group_id).unwrap();
+        assert_eq!(group.source_path.as_deref(), Some(Path::new("sample.obj")));
+        assert_eq!(group.objects.len(), 1);
+        assert_eq!(
+            engine
+                .world()
+                .get_object(group.objects[0])
+                .unwrap()
+                .asset_source()
+                .unwrap()
+                .path,
+            PathBuf::from("sample.obj")
+        );
     }
 
     #[test]
@@ -573,21 +896,26 @@ mod tests {
             engine.io_job_status(IoJobKind::AssetImport),
             EngineIoJobStatus::Idle
         );
-        assert!(
-            engine
-                .start_asset_import(&std::env::temp_dir().join("missing-model.glb"))
-                .is_ok()
-        );
+        let asset_id = engine
+            .start_asset_import(&std::env::temp_dir().join("missing-model.glb"))
+            .unwrap();
         assert_eq!(
             engine.io_job_status(IoJobKind::AssetImport),
             EngineIoJobStatus::Loading
         );
-        assert!(
-            engine
-                .start_scene_load(&std::env::temp_dir().join("missing-scene.json"))
-                .is_err()
+        let scene_id = engine
+            .start_scene_load(&std::env::temp_dir().join("missing-scene.json"))
+            .unwrap();
+        assert_eq!(
+            engine.io_job_status(IoJobKind::SceneLoad),
+            EngineIoJobStatus::Loading
         );
-        engine.cancel_io_job();
+        engine.cancel_io_job(asset_id);
+        assert_eq!(
+            engine.io_job_status(IoJobKind::AssetImport),
+            EngineIoJobStatus::Idle
+        );
+        engine.cancel_io_job(scene_id);
         assert_eq!(
             engine.io_job_status(IoJobKind::AssetImport),
             EngineIoJobStatus::Idle

@@ -8,12 +8,13 @@ pub mod engine;
 pub mod input;
 mod io_jobs;
 pub mod math;
+pub mod physics;
 pub mod render_settings;
 pub mod renderer;
 pub mod scene;
 
 pub use engine::EngineIoJobStatus;
-pub use io_jobs::{IoJobKind, IoJobPoll, IoJobResult};
+pub use io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobResult};
 
 pub use asset::ParsedAsset;
 pub use camera::Camera;

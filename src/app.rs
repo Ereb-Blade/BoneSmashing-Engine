@@ -1,5 +1,5 @@
 use glam::{Quat, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,8 +13,6 @@ use winit::{
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
-use crate::asset::ParsedAsset;
-use crate::asset::gltf::LoadedGltfModel;
 use crate::camera::{Camera, CameraController};
 use crate::config::{CAMERA_SENSITIVITY, CAMERA_SPEED};
 use crate::core::{
@@ -29,18 +27,17 @@ use crate::engine::Engine;
 use crate::input::Input;
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
-use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
     AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
-    ObjectComponent, ObjectId, RenderObject, SceneFile, World, build_world,
+    ObjectComponent, ObjectId, RenderObject, World,
 };
 
 mod gameplay_demo;
 mod runtime;
 
 use gameplay_demo::GameplayDemo;
-use runtime::{animation_controller_target_clip, create_gltf_node_groups, ensure_gltf_node_groups};
+use runtime::{animation_controller_target_clip, create_gltf_node_groups, restore_scene};
 
 #[derive(Clone, Debug)]
 pub struct BenchmarkConfig {
@@ -249,7 +246,6 @@ pub struct App {
     renderer: Option<Renderer>,
     benchmark: Option<BenchmarkConfig>,
     gameplay_demo_mode: bool,
-    gameplay_demo: Option<GameplayDemo>,
     gameplay_environment_load_started: bool,
     benchmark_capture_started: bool,
     benchmark_run_index: u32,
@@ -530,7 +526,6 @@ impl App {
             renderer: None,
             benchmark: None,
             gameplay_demo_mode: false,
-            gameplay_demo: None,
             gameplay_environment_load_started: false,
             benchmark_capture_started: false,
             benchmark_run_index: 0,
@@ -570,337 +565,6 @@ impl App {
 
     pub fn benchmark_completed(&self) -> bool {
         self.benchmark.is_none() || self.benchmark_finished
-    }
-
-    fn import_asset(
-        renderer: &mut Renderer,
-        engine: &mut Engine,
-        path: &Path,
-        parsed: ParsedAsset,
-    ) -> Result<(String, ModelGroupId), String> {
-        let camera = *engine.camera();
-        let position = camera.eye
-            + Vec3::new(
-                camera.yaw.cos() * camera.pitch.cos(),
-                camera.pitch.sin(),
-                camera.yaw.sin() * camera.pitch.cos(),
-            )
-            .normalize()
-                * 4.0;
-
-        match renderer.load_parsed_asset(parsed, path)? {
-            LoadedAsset::Gltf(model) => {
-                let count = model.instances.len();
-                let name = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("Model");
-                let world = engine.world_mut();
-                let group = world.add_model_group(
-                    name,
-                    path.to_path_buf(),
-                    Transform::from_translation(position),
-                );
-                let node_ids = create_gltf_node_groups(world, group, &model.node_hierarchy)?;
-                if !model.animations.is_empty()
-                    && let Some(group) = world.model_group_mut(group)
-                {
-                    group.animation_clips = model
-                        .animations
-                        .iter()
-                        .map(|animation| ModelAnimationClip {
-                            name: animation.name.clone(),
-                            duration: animation.duration,
-                        })
-                        .collect();
-                    group.animation = Some(ModelAnimationPlayback {
-                        keyboard_control: AnimationKeyboardControl::for_clips(
-                            &group.animation_clips,
-                        ),
-                        ..ModelAnimationPlayback::default()
-                    });
-                }
-                for (instance_index, instance) in model.instances.iter().enumerate() {
-                    let node_id = *node_ids.get(instance.node_index).ok_or_else(|| {
-                        format!(
-                            "Model instance {instance_index} references missing glTF node {}",
-                            instance.node_index
-                        )
-                    })?;
-                    let object_id = world
-                        .add_group_object(
-                            group,
-                            RenderObject::new(
-                                Transform::default(),
-                                instance.mesh_id,
-                                instance.material_id,
-                            )
-                            .with_name(instance.name.clone())
-                            .with_skin_matrices(instance.skin_matrices.clone())
-                            .with_morph_weights(instance.morph_weights.clone())
-                            .with_morph_target_names(instance.morph_target_names.clone())
-                            .with_asset_source(path.to_path_buf(), instance_index),
-                        )
-                        .ok_or_else(|| {
-                            format!("Could not create model group for {}", path.display())
-                        })?;
-                    world
-                        .set_object_parent_node(object_id, Some(node_id))
-                        .map_err(|error| {
-                            format!("Could not attach model part to its glTF node: {error}")
-                        })?;
-                }
-                engine.register_animation_model(path.to_path_buf(), *model);
-                Ok((format!("Imported {count} model parts"), group))
-            }
-            LoadedAsset::Obj(model) => {
-                let world = engine.world_mut();
-                let group = world.add_model_group(
-                    path.file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Model"),
-                    path.to_path_buf(),
-                    Transform::from_translation(position),
-                );
-                let count = model.instances.len();
-                for (instance_index, instance) in model.instances.into_iter().enumerate() {
-                    world
-                        .add_group_object(
-                            group,
-                            RenderObject::new(
-                                Transform::default(),
-                                instance.mesh_id,
-                                instance.material_id,
-                            )
-                            .with_name(instance.name)
-                            .with_asset_source(path.to_path_buf(), instance_index),
-                        )
-                        .ok_or_else(|| {
-                            format!("Could not create model group for {}", path.display())
-                        })?;
-                }
-                Ok((format!("Imported OBJ model ({count} parts)"), group))
-            }
-        }
-    }
-
-    fn restore_scene(
-        renderer: &mut Renderer,
-        loaded: crate::scene::LoadedScene,
-    ) -> Result<(World, SceneFile, HashMap<PathBuf, LoadedGltfModel>), String> {
-        let original_mesh_count = renderer.meshes.len();
-        let original_material_count = renderer.materials.len();
-        let crate::scene::LoadedScene { file, assets } = loaded;
-        let result = (|| {
-            let mut asset_instances = std::collections::HashMap::with_capacity(assets.len());
-            let mut animation_models = HashMap::new();
-            for (path, parsed) in assets {
-                let instances = match renderer.load_parsed_asset(parsed, &path)? {
-                    LoadedAsset::Gltf(model) => {
-                        let instances = model
-                            .instances
-                            .iter()
-                            .enumerate()
-                            .map(|(index, instance)| {
-                                RenderObject::new(
-                                    Transform::default(),
-                                    instance.mesh_id,
-                                    instance.material_id,
-                                )
-                                .with_name(instance.name.clone())
-                                .with_skin_matrices(instance.skin_matrices.clone())
-                                .with_morph_weights(instance.morph_weights.clone())
-                                .with_morph_target_names(instance.morph_target_names.clone())
-                                .with_asset_source(path.clone(), index)
-                            })
-                            .collect();
-                        animation_models.insert(path.clone(), *model);
-                        instances
-                    }
-                    LoadedAsset::Obj(model) => model
-                        .instances
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, instance)| {
-                            RenderObject::new(
-                                Transform::default(),
-                                instance.mesh_id,
-                                instance.material_id,
-                            )
-                            .with_name(instance.name)
-                            .with_asset_source(path.clone(), index)
-                        })
-                        .collect(),
-                };
-                asset_instances.insert(path, instances);
-            }
-            let mut world = build_world(
-                &file,
-                crate::core::MESH_SPHERE.0 + 1,
-                crate::core::MATERIAL_GLASS.0 + 1,
-                asset_instances,
-            )?;
-            let model_group_ids = world.model_group_ids().to_vec();
-            for model_group_id in &model_group_ids {
-                let Some(path) = world
-                    .model_group(*model_group_id)
-                    .and_then(|group| group.source_path.clone())
-                else {
-                    continue;
-                };
-                let Some(model) = animation_models.get(&path) else {
-                    continue;
-                };
-                let node_ids =
-                    ensure_gltf_node_groups(&mut world, *model_group_id, &model.node_hierarchy)?;
-                let object_ids = world
-                    .model_group(*model_group_id)
-                    .expect("model group must exist")
-                    .objects
-                    .clone();
-                for object_id in object_ids {
-                    let Some(asset) = world
-                        .get_object(object_id)
-                        .and_then(|object| object.asset_source())
-                    else {
-                        continue;
-                    };
-                    if asset.path != path
-                        || world
-                            .get_object(object_id)
-                            .is_some_and(|object| object.parent_node().is_some())
-                    {
-                        continue;
-                    }
-                    let instance = model.instances.get(asset.instance_index).ok_or_else(|| {
-                        format!(
-                            "Scene object references invalid model instance {}",
-                            asset.instance_index
-                        )
-                    })?;
-                    let parent_node = *node_ids.get(instance.node_index).ok_or_else(|| {
-                        format!(
-                            "Model instance references missing glTF node {}",
-                            instance.node_index
-                        )
-                    })?;
-                    world
-                        .set_object_parent_node(object_id, Some(parent_node))
-                        .map_err(|error| {
-                            format!("Could not restore glTF object hierarchy: {error}")
-                        })?;
-                }
-            }
-            let saved_group_ids: Vec<_> = world
-                .model_group_ids()
-                .iter()
-                .take(file.groups.len())
-                .copied()
-                .collect();
-            for (index, group_id) in saved_group_ids.into_iter().enumerate() {
-                let group_path = world
-                    .model_group(group_id)
-                    .ok_or_else(|| format!("Scene model group {index} was not created"))?
-                    .source_path
-                    .clone();
-                let saved_animation = file.groups[index].animation;
-                let Some(group_path) = group_path else {
-                    continue;
-                };
-                let Some(model) = animation_models.get(&group_path) else {
-                    if saved_animation.is_some() {
-                        return Err(format!(
-                            "Scene model group '{}' has animation settings but its model has no animation data",
-                            file.groups[index].name
-                        ));
-                    }
-                    continue;
-                };
-                let clips: Vec<_> = model
-                    .animations
-                    .iter()
-                    .map(|animation| ModelAnimationClip {
-                        name: animation.name.clone(),
-                        duration: animation.duration,
-                    })
-                    .collect();
-                if clips.is_empty() {
-                    if saved_animation.is_some() {
-                        return Err(format!(
-                            "Scene model group '{}' has animation settings but its model has no animation data",
-                            file.groups[index].name
-                        ));
-                    }
-                    continue;
-                }
-                if let Some(saved_animation) = saved_animation
-                    && saved_animation.clip_index >= clips.len()
-                {
-                    return Err(format!(
-                        "Scene model group '{}' references a missing animation clip",
-                        file.groups[index].name
-                    ));
-                }
-                let mut playback = ModelAnimationPlayback {
-                    keyboard_control: AnimationKeyboardControl::for_clips(&clips),
-                    ..ModelAnimationPlayback::default()
-                };
-                if let Some(saved_animation) = saved_animation {
-                    playback.clip_index = saved_animation.clip_index;
-                    playback.speed = saved_animation.speed;
-                    playback.looping = saved_animation.looping;
-                    playback.playing = saved_animation.playing;
-                    playback.crossfade_duration = saved_animation.crossfade_duration;
-                    if let Some(keyboard_control) = saved_animation.keyboard_control {
-                        if [
-                            keyboard_control.idle_clip_index,
-                            keyboard_control.walk_clip_index,
-                            keyboard_control.run_clip_index,
-                        ]
-                        .iter()
-                        .any(|clip_index| *clip_index >= clips.len())
-                        {
-                            return Err(format!(
-                                "Scene model group '{}' keyboard controller references a missing animation clip",
-                                file.groups[index].name
-                            ));
-                        }
-                        playback.keyboard_control = keyboard_control;
-                    }
-                }
-                let group = world
-                    .model_group_mut(group_id)
-                    .ok_or_else(|| format!("Scene model group {index} was not created"))?;
-                group.animation_clips = clips;
-                group.animation = Some(playback);
-            }
-            renderer.retain_scene_assets(
-                world.objects_mut(),
-                crate::core::MESH_SPHERE.0 + 1,
-                crate::core::MATERIAL_GLASS.0 + 1,
-            )?;
-            for (saved_object, object) in file.objects.iter().zip(world.objects()) {
-                if let Some(material_override) = saved_object.material_override {
-                    let mut params =
-                        renderer
-                            .material_params(object.material_id.0)
-                            .ok_or_else(|| {
-                                format!(
-                                    "Scene object '{}' references a missing material",
-                                    saved_object.name
-                                )
-                            })?;
-                    params.roughness = material_override.roughness;
-                    params.metallic = material_override.metallic;
-                    renderer.set_material_params(object.material_id.0, params);
-                }
-            }
-            Ok((world, file, animation_models))
-        })();
-        if result.is_err() {
-            renderer.discard_assets_after(original_mesh_count, original_material_count);
-        }
-        result
     }
 
     fn update_keyboard_animation_controller(
@@ -1034,14 +698,16 @@ impl ApplicationHandler for App {
             if self.gameplay_demo_mode {
                 let mut world = World::new();
                 match GameplayDemo::create(&mut world) {
-                    Ok(gameplay_demo) => self.gameplay_demo = Some(gameplay_demo),
+                    Ok(gameplay_demo) => {
+                        self.engine.replace_world(world);
+                        self.engine.set_frame_simulation(Box::new(gameplay_demo));
+                    }
                     Err(error) => {
                         eprintln!("Could not create gameplay demo: {error}");
                         event_loop.exit();
                         return;
                     }
                 }
-                self.engine.replace_world(world);
                 let player_model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("assets")
                     .join("models")
@@ -1049,21 +715,22 @@ impl ApplicationHandler for App {
                     .join("Character.glb");
                 let player_import = match crate::asset::parse_asset(&player_model_path) {
                     Ok(parsed) => match self.renderer.as_mut() {
-                        Some(renderer) => Self::import_asset(
-                            renderer,
-                            &mut self.engine,
-                            &player_model_path,
-                            parsed,
-                        ),
+                        Some(renderer) => {
+                            match renderer.load_parsed_asset(parsed, &player_model_path) {
+                                Ok(loaded) => {
+                                    self.engine.import_loaded_asset(&player_model_path, loaded)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
                         None => Err("Gameplay renderer is unavailable".to_owned()),
                     },
                     Err(error) => Err(error),
                 };
                 match player_import {
                     Ok((_, group_id)) => {
-                        if let Some(gameplay_demo) = self.gameplay_demo.as_mut()
-                            && let Err(error) =
-                                gameplay_demo.attach_player_model(self.engine.world_mut(), group_id)
+                        if let Err(error) =
+                            self.engine.attach_frame_simulation_player_model(group_id)
                         {
                             eprintln!("Could not attach animated gameplay character: {error}");
                         }
@@ -1087,7 +754,7 @@ impl ApplicationHandler for App {
             ) && benchmark.object_count.is_none()
             {
                 match crate::scene::load_scene(&benchmark.scene_path)
-                    .and_then(|loaded| Self::restore_scene(renderer, loaded))
+                    .and_then(|loaded| restore_scene(renderer, loaded))
                 {
                     Ok((world, file, animation_models)) => {
                         self.engine
@@ -1346,7 +1013,9 @@ impl ApplicationHandler for App {
                             }
                         }
 
-                        Err(error) => eprintln!("Не удалось загрузить glTF-модель: {error}"),
+                        Err(error) => eprintln!(
+                            "РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ glTF-РјРѕРґРµР»СЊ: {error}"
+                        ),
                     }
 
                     let obj_model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1371,7 +1040,9 @@ impl ApplicationHandler for App {
                                     .with_asset_source(obj_model, 0),
                             );
                         }
-                        Err(error) => eprintln!("Не удалось загрузить OBJ-модель: {error}"),
+                        Err(error) => eprintln!(
+                            "РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ OBJ-РјРѕРґРµР»СЊ: {error}"
+                        ),
                     }
                 }
             }
@@ -1424,15 +1095,16 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let is_pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(keycode) = event.physical_key {
-                    if self.gameplay_demo_mode
-                        && is_pressed
-                        && !self.input.is_key_pressed(keycode)
-                        && let Some(gameplay_demo) = self.gameplay_demo.as_mut()
+                    if !ui_consumed
+                        || keycode == KeyCode::F1
+                        || keycode == KeyCode::Escape
+                        || !is_pressed
                     {
-                        match keycode {
-                            KeyCode::Space => gameplay_demo.request_jump(),
-                            KeyCode::KeyE => gameplay_demo.request_spawn(),
-                            _ => gameplay_demo.handle_animation_key(keycode),
+                        self.input.process_key(keycode, is_pressed);
+                    }
+                    if self.gameplay_demo_mode && is_pressed {
+                        for action in self.input.take_action_edges() {
+                            self.engine.handle_frame_action(action);
                         }
                     }
                     if keycode == KeyCode::F1
@@ -1446,13 +1118,6 @@ impl ApplicationHandler for App {
                         window.set_cursor_visible(true);
                         self.input.cursor_locked = false;
                         self.input.reset_mouse_delta();
-                    }
-                    if !ui_consumed
-                        || keycode == KeyCode::F1
-                        || keycode == KeyCode::Escape
-                        || !is_pressed
-                    {
-                        self.input.process_key(keycode, is_pressed);
                     }
                 }
             }
@@ -1528,12 +1193,13 @@ impl ApplicationHandler for App {
                     self.engine.camera().yaw,
                     self.engine.camera().pitch,
                 );
-                if let Some(gameplay_demo) = self.gameplay_demo.as_mut() {
-                    if let Some(target) =
-                        gameplay_demo.update(self.engine.world_mut(), &self.input, dt)
-                    {
-                        gameplay_demo.update_camera(self.engine.camera_mut(), target, &self.input);
-                    }
+                let world_update_started = Instant::now();
+                if !profile_capture_active {
+                    self.engine.tick_with_input(dt, &self.input);
+                }
+                let world_update_cpu_ms = world_update_started.elapsed().as_secs_f32() * 1000.0;
+                if self.gameplay_demo_mode {
+                    self.engine.update_frame_simulation_camera(&self.input);
                 } else if !profile_capture_active && !keyboard_controller_active {
                     self.camera_controller
                         .update_camera(self.engine.camera_mut(), &self.input, dt);
@@ -1550,11 +1216,6 @@ impl ApplicationHandler for App {
                 }
                 self.input.reset_mouse_delta();
 
-                let world_update_started = Instant::now();
-                if !profile_capture_active {
-                    self.engine.tick(dt);
-                }
-                let world_update_cpu_ms = world_update_started.elapsed().as_secs_f32() * 1000.0;
                 let animation_started = Instant::now();
                 let animation_cpu_ms = animation_started.elapsed().as_secs_f32() * 1000.0;
                 renderer.record_update_timings(world_update_cpu_ms, animation_cpu_ms);
@@ -1589,7 +1250,7 @@ impl ApplicationHandler for App {
                         debug_ui.scene_save_finished(path, result);
                     }
                     if let Some((path, loaded)) = debug_ui.take_scene_load_request() {
-                        match loaded.and_then(|loaded| Self::restore_scene(renderer, loaded)) {
+                        match loaded.and_then(|loaded| restore_scene(renderer, loaded)) {
                             Ok((world, file, animation_models)) => {
                                 self.engine
                                     .apply_loaded_scene(world, &file, animation_models);
@@ -1629,8 +1290,10 @@ impl ApplicationHandler for App {
                         let result = match parsed {
                             Ok(parsed) => {
                                 let snapshot = self.engine.world().clone();
-                                let result =
-                                    Self::import_asset(renderer, &mut self.engine, &path, parsed);
+                                let result = match renderer.load_parsed_asset(parsed, &path) {
+                                    Ok(loaded) => self.engine.import_loaded_asset(&path, loaded),
+                                    Err(error) => Err(error),
+                                };
                                 if result.is_ok() {
                                     debug_ui
                                         .record_undo_snapshot(snapshot, renderer.state_snapshot());

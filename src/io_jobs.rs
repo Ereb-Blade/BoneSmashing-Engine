@@ -10,6 +10,9 @@ pub enum IoJobKind {
     SceneLoad,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IoJobId(u64);
+
 pub enum IoJobResult {
     AssetImport {
         path: std::path::PathBuf,
@@ -23,28 +26,42 @@ pub enum IoJobResult {
 
 pub enum IoJobPoll {
     Pending,
-    Completed(Box<IoJobResult>),
-    Failed { kind: IoJobKind, error: String },
+    Completed {
+        id: IoJobId,
+        result: Box<IoJobResult>,
+    },
+    Failed {
+        id: IoJobId,
+        kind: IoJobKind,
+        error: String,
+    },
 }
 
 struct ActiveJob {
+    id: IoJobId,
     kind: IoJobKind,
     receiver: mpsc::Receiver<IoJobResult>,
 }
 
-#[derive(Default)]
 pub struct IoJobQueue {
-    active: Option<ActiveJob>,
+    active: Vec<ActiveJob>,
+    next_id: u64,
+}
+
+impl Default for IoJobQueue {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            next_id: 1,
+        }
+    }
 }
 
 impl IoJobQueue {
-    pub(crate) fn start_asset_import(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
-        if self.active.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "another I/O job is already running",
-            ));
-        }
+    pub(crate) fn start_asset_import(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> std::io::Result<IoJobId> {
         let (sender, receiver) = mpsc::channel();
         let worker_path = path.clone();
         thread::Builder::new()
@@ -56,20 +73,19 @@ impl IoJobQueue {
                     result,
                 });
             })?;
-        self.active = Some(ActiveJob {
+        let id = self.allocate_id();
+        self.active.push(ActiveJob {
+            id,
             kind: IoJobKind::AssetImport,
             receiver,
         });
-        Ok(())
+        Ok(id)
     }
 
-    pub(crate) fn start_scene_load(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
-        if self.active.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "another I/O job is already running",
-            ));
-        }
+    pub(crate) fn start_scene_load(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> std::io::Result<IoJobId> {
         let (sender, receiver) = mpsc::channel();
         let worker_path = path.clone();
         thread::Builder::new()
@@ -80,51 +96,63 @@ impl IoJobQueue {
                     result: load_scene(&worker_path),
                 });
             })?;
-        self.active = Some(ActiveJob {
+        let id = self.allocate_id();
+        self.active.push(ActiveJob {
+            id,
             kind: IoJobKind::SceneLoad,
             receiver,
         });
-        Ok(())
+        Ok(id)
+    }
+
+    fn allocate_id(&mut self) -> IoJobId {
+        let id = IoJobId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.active = None;
+        self.active.clear();
+    }
+
+    pub(crate) fn cancel_job(&mut self, id: IoJobId) {
+        if let Some(index) = self.active.iter().position(|active| active.id == id) {
+            self.active.remove(index);
+        }
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.active.is_some()
+        !self.active.is_empty()
     }
 
     pub(crate) fn is_busy_kind(&self, kind: IoJobKind) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| active.kind == kind)
+        self.active.iter().any(|active| active.kind == kind)
     }
 
     pub(crate) fn poll(&mut self) -> IoJobPoll {
-        let result = match self.active.as_ref() {
-            Some(active) => match active.receiver.try_recv() {
-                Ok(result) => Some(IoJobPoll::Completed(Box::new(result))),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(IoJobPoll::Failed {
-                    kind: active.kind,
-                    error: "I/O worker failed unexpectedly".to_owned(),
-                }),
-            },
-            None => None,
-        };
-        match result {
-            Some(IoJobPoll::Completed(result)) => {
-                self.active = None;
-                IoJobPoll::Completed(result)
+        for index in 0..self.active.len() {
+            let active = &self.active[index];
+            match active.receiver.try_recv() {
+                Ok(result) => {
+                    let id = active.id;
+                    self.active.remove(index);
+                    return IoJobPoll::Completed {
+                        id,
+                        result: Box::new(result),
+                    };
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let active = self.active.remove(index);
+                    return IoJobPoll::Failed {
+                        id: active.id,
+                        kind: active.kind,
+                        error: "I/O worker failed unexpectedly".to_owned(),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            Some(IoJobPoll::Failed { kind, error }) => {
-                self.active = None;
-                IoJobPoll::Failed { kind, error }
-            }
-            Some(IoJobPoll::Pending) => IoJobPoll::Pending,
-            None => IoJobPoll::Pending,
         }
+        IoJobPoll::Pending
     }
 }
 
@@ -133,28 +161,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn job_queue_tracks_asset_and_scene_kinds_without_overlap() {
+    fn job_queue_tracks_asset_and_scene_kinds_concurrently() {
         let mut jobs = IoJobQueue::default();
         assert!(!jobs.is_busy());
-        assert!(
-            jobs.start_asset_import(std::env::temp_dir().join("missing-model.glb"))
-                .is_ok()
-        );
+        let asset_id = jobs
+            .start_asset_import(std::env::temp_dir().join("missing-model.glb"))
+            .unwrap();
         assert!(jobs.is_busy_kind(IoJobKind::AssetImport));
-        assert!(
-            jobs.start_scene_load(std::env::temp_dir().join("missing-scene.json"))
-                .is_err()
-        );
-        jobs.cancel();
+        let scene_id = jobs
+            .start_scene_load(std::env::temp_dir().join("missing-scene.json"))
+            .unwrap();
+        assert!(jobs.is_busy_kind(IoJobKind::SceneLoad));
+        assert_ne!(asset_id, scene_id);
+        jobs.cancel_job(asset_id);
+        assert!(jobs.is_busy_kind(IoJobKind::SceneLoad));
+        assert!(!jobs.is_busy_kind(IoJobKind::AssetImport));
+        jobs.cancel_job(scene_id);
         assert!(!jobs.is_busy());
     }
 
     #[test]
     fn canceled_job_cannot_report_completion() {
         let mut jobs = IoJobQueue::default();
-        jobs.start_asset_import(std::env::temp_dir().join("missing-model.glb"))
+        let id = jobs
+            .start_asset_import(std::env::temp_dir().join("missing-model.glb"))
             .unwrap();
-        jobs.cancel();
+        jobs.cancel_job(id);
         assert!(matches!(jobs.poll(), IoJobPoll::Pending));
     }
 }

@@ -222,7 +222,7 @@ mod tests {
             .unwrap()
             .transform
             .position;
-        world.update(10.0);
+        world.update(10.0).unwrap();
         assert_eq!(
             world
                 .get_object(crate::scene::ObjectId(0))

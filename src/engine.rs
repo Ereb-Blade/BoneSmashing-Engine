@@ -508,18 +508,25 @@ impl Engine {
     }
 
     pub fn tick_with_input(&mut self, dt: f32, input: &Input) {
+        let mut fixed_updates = 0;
         if dt.is_finite() && dt > 0.0 {
             self.update_accumulator += f64::from(dt).min(MAX_FRAME_DELTA);
             while self.update_accumulator >= FIXED_UPDATE_STEP {
-                self.world.update(FIXED_UPDATE_STEP as f32);
-                self.advance_animations(FIXED_UPDATE_STEP as f32);
+                if let Err(error) = self.world.update(FIXED_UPDATE_STEP as f32) {
+                    eprintln!("Не удалось обновить физическое тело сцены: {error}");
+                }
                 self.update_accumulator -= FIXED_UPDATE_STEP;
+                fixed_updates += 1;
             }
         }
         self.frame_simulation_target = self
             .frame_simulation
             .as_mut()
             .and_then(|simulation| simulation.update(&mut self.world, input, dt));
+        // Advance clips only after the simulation has reacted to this frame's actions.
+        for _ in 0..fixed_updates {
+            self.advance_animations(FIXED_UPDATE_STEP as f32);
+        }
         self.update_gltf_animations();
     }
 

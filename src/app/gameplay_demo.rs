@@ -3,10 +3,9 @@ use glam::{Quat, Vec3};
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
-use crate::core::{
-    MATERIAL_CHROME, MATERIAL_DEFAULT, MATERIAL_GOLD, MATERIAL_RED_SHINY, MATERIAL_SILVER,
-    MESH_CUBE, MESH_PLANE,
-};
+use crate::core::{MATERIAL_CHROME, MATERIAL_GOLD, MATERIAL_RED_SHINY, MESH_CUBE};
+#[cfg(test)]
+use crate::core::{MATERIAL_DEFAULT, MATERIAL_SILVER, MESH_PLANE, MESH_SPHERE};
 use crate::engine::FrameSimulation;
 use crate::input::{GameplayAction, Input};
 use crate::math::Transform;
@@ -14,30 +13,148 @@ use crate::physics::{
     CharacterPhysicsConfig, CharacterPhysicsState, Collider, step_character, time_to_landing,
 };
 #[cfg(test)]
-use crate::scene::ModelAnimationTransition;
+use crate::scene::{LocalLight, ModelAnimationTransition};
 use crate::scene::{
-    LocalLight, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId, ObjectId, RenderObject,
-    World,
+    ModelAnimationClip, ModelAnimationPlayback, ModelGroupId, ObjectComponent, ObjectId,
+    RenderObject, World,
 };
 
 const FIXED_STEP: f32 = 1.0 / 60.0;
 const MAX_FRAME_DELTA: f32 = 0.1;
+#[cfg(test)]
+const GROUND_PLANE_HALF_SIZE: f32 = 10.0;
+#[cfg(test)]
+const GROUND_CENTER_Z: f32 = -8.0;
+#[cfg(test)]
+const GROUND_Z_SCALE: f32 = 2.0;
 const PLAYER_HALF_EXTENTS: Vec3 = Vec3::new(0.35, 0.85, 0.35);
-const PLAYER_HEIGHT: f32 = PLAYER_HALF_EXTENTS.y * 2.0;
+const PLAYER_STEP_HEIGHT: f32 = 0.3;
 const HEAD_SKIN: f32 = 1e-4;
 const WALK_SPEED: f32 = 4.0;
 const RUN_SPEED: f32 = 6.5;
-const JUMP_SPEED: f32 = 7.0;
-const GRAVITY: f32 = 18.0;
+const JUMP_SPEED: f32 = 4.8;
+const GRAVITY: f32 = 8.0;
 const PLAYER_TURN_RESPONSE: f32 = 8.0;
 const GAMEPLAY_CROSSFADE_SECONDS: f32 = 0.2;
 const JUMP_CROSSFADE_SECONDS: f32 = 0.04;
 const LANDING_ANTICIPATION_SECONDS: f32 = 0.2;
 const AIRBORNE_CROSSFADE_SECONDS: f32 = 0.08;
-const CAMERA_DISTANCE: f32 = 6.5;
+const CAMERA_DISTANCE: f32 = 4.5;
 const CAMERA_MOUSE_SENSITIVITY: f32 = 0.0024;
 const CAMERA_MIN_PITCH: f32 = -1.1;
 const CAMERA_MAX_PITCH: f32 = 0.0;
+pub(super) const GAMEPLAY_PLAYER_GROUP_NAME: &str = "Gameplay Character";
+
+fn player_half_extents_from_group(world: &World, group_id: ModelGroupId) -> Result<Vec3, String> {
+    let components = world
+        .model_group_components(group_id)
+        .ok_or_else(|| "Gameplay character model group no longer exists".to_owned())?;
+    let mut capsule = components.iter().filter_map(|component| match component {
+        ObjectComponent::CapsuleCollider {
+            center,
+            radius,
+            half_height,
+        } => Some((*center, *radius, *half_height)),
+        _ => None,
+    });
+    let (center, radius, half_height) = capsule.next().ok_or_else(|| {
+        "Gameplay character must have exactly one CapsuleCollider component".to_owned()
+    })?;
+    if capsule.next().is_some() {
+        return Err(
+            "Gameplay character must have exactly one CapsuleCollider component".to_owned(),
+        );
+    }
+
+    let half_height = radius + half_height;
+    let center = Vec3::from_array(center);
+    if center.x.abs() > 1e-4 || center.z.abs() > 1e-4 || (center.y - half_height).abs() > 1e-4 {
+        return Err(
+            "Gameplay character CapsuleCollider must be centered above the group origin".to_owned(),
+        );
+    }
+    Ok(Vec3::new(radius, half_height, radius))
+}
+
+#[cfg(test)]
+fn add_level_box(
+    world: &mut World,
+    name: impl Into<String>,
+    center: Vec3,
+    half_extents: Vec3,
+    material: crate::core::MaterialId,
+    with_collider: bool,
+) -> Collider {
+    let object = RenderObject::new(
+        Transform::new(center, Quat::IDENTITY, half_extents * 2.0),
+        MESH_CUBE,
+        material,
+    );
+    let object = if with_collider {
+        object.with_component(ObjectComponent::BoxCollider {
+            center: [0.0; 3],
+            half_extents: [0.5; 3],
+        })
+    } else {
+        object
+    };
+    world.add_object(object.with_name(name));
+    Collider::aabb(center, half_extents, material)
+}
+
+#[cfg(test)]
+fn add_solid_box(
+    world: &mut World,
+    colliders: &mut Vec<Collider>,
+    name: impl Into<String>,
+    center: Vec3,
+    half_extents: Vec3,
+    material: crate::core::MaterialId,
+) {
+    colliders.push(add_level_box(
+        world,
+        name,
+        center,
+        half_extents,
+        material,
+        true,
+    ));
+}
+
+#[cfg(test)]
+fn add_solid_dome(
+    world: &mut World,
+    colliders: &mut Vec<Collider>,
+    name: impl Into<String>,
+    center: Vec3,
+    half_extents: Vec3,
+    material: crate::core::MaterialId,
+) {
+    world.add_object(
+        RenderObject::new(
+            Transform::new(center, Quat::IDENTITY, half_extents),
+            MESH_SPHERE,
+            material,
+        )
+        .with_component(ObjectComponent::BoxCollider {
+            center: [0.0; 3],
+            half_extents: [1.0; 3],
+        })
+        .with_name(name),
+    );
+    colliders.push(Collider::aabb(center, half_extents, material));
+}
+
+#[cfg(test)]
+fn add_detail_box(
+    world: &mut World,
+    name: impl Into<String>,
+    center: Vec3,
+    half_extents: Vec3,
+    material: crate::core::MaterialId,
+) {
+    add_level_box(world, name, center, half_extents, material, false);
+}
 
 #[derive(Clone, Copy, Default)]
 struct CharacterAnimations {
@@ -63,35 +180,34 @@ struct CharacterAnimations {
 
 impl CharacterAnimations {
     fn from_clips(clips: &[ModelAnimationClip]) -> Self {
-        let find = |name: &str| {
+        let find = |names: &[&str]| {
             clips.iter().position(|clip| {
-                clip.name
-                    .rsplit('|')
-                    .next()
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(name))
+                clip.name.rsplit('|').next().is_some_and(|suffix| {
+                    names.iter().any(|name| suffix.eq_ignore_ascii_case(name))
+                })
             })
         };
-        let idle = find("Idle").or_else(|| (!clips.is_empty()).then_some(0));
+        let idle = find(&["Idle", "parado"]).or_else(|| (!clips.is_empty()).then_some(0));
 
         Self {
             idle,
-            walk: find("Walk").or(idle),
-            run: find("Run"),
-            idle_gun: find("Idle_Gun"),
-            idle_shoot: find("Idle_Shoot"),
-            jump: find("Jump"),
-            jump_idle: find("Jump_Idle"),
-            jump_land: find("Jump_Land"),
-            duck: find("Duck"),
-            hit_react: find("HitReact"),
-            no: find("No"),
-            punch: find("Punch"),
-            run_gun: find("Run_Gun"),
-            run_shoot: find("Run_Shoot"),
-            walk_gun: find("Walk_Gun"),
-            wave: find("Wave"),
-            yes: find("Yes"),
-            death: find("Death"),
+            walk: find(&["Walk", "andar"]).or(idle),
+            run: find(&["Run", "correr"]),
+            idle_gun: find(&["Idle_Gun"]),
+            idle_shoot: find(&["Idle_Shoot"]),
+            jump: find(&["Jump", "pular"]),
+            jump_idle: find(&["Jump_Idle"]),
+            jump_land: find(&["Jump_Land"]),
+            duck: find(&["Duck"]),
+            hit_react: find(&["HitReact"]),
+            no: find(&["No"]),
+            punch: find(&["Punch"]),
+            run_gun: find(&["Run_Gun"]),
+            run_shoot: find(&["Run_Shoot"]),
+            walk_gun: find(&["Walk_Gun"]),
+            wave: find(&["Wave", "acenar"]),
+            yes: find(&["Yes"]),
+            death: find(&["Death"]),
         }
     }
 
@@ -117,9 +233,10 @@ impl CharacterAnimations {
         running: bool,
         armed: bool,
         airborne: bool,
+        jumping: bool,
     ) -> Option<usize> {
-        if airborne {
-            return self.jump_idle.or(self.jump).or(self.idle);
+        if airborne && jumping {
+            return self.jump_idle.or(self.idle);
         }
         if moving && running {
             return if armed {
@@ -134,6 +251,9 @@ impl CharacterAnimations {
             } else {
                 self.walk
             };
+        }
+        if airborne {
+            return self.idle;
         }
         if armed {
             self.idle_gun.or(self.idle)
@@ -187,6 +307,7 @@ fn switch_gameplay_clip(
 pub(super) struct GameplayDemo {
     player: ObjectId,
     player_group: Option<ModelGroupId>,
+    player_half_extents: Vec3,
     /// Bottom centre of the player box. Standing on a surface means `feet.y == top` exactly.
     feet: Vec3,
     previous_feet: Vec3,
@@ -201,6 +322,7 @@ pub(super) struct GameplayDemo {
     action_locks_movement: bool,
     velocity: Vec3,
     grounded: bool,
+    jumping: bool,
     moving: bool,
     running: bool,
     accumulator: f32,
@@ -211,10 +333,79 @@ pub(super) struct GameplayDemo {
 }
 
 impl GameplayDemo {
+    #[cfg(test)]
     pub(super) fn create(world: &mut World) -> Result<Self, String> {
-        world.add_object(RenderObject::new(
-            Transform::from_translation(Vec3::ZERO),
-            MESH_PLANE,
+        Self::create_procedural(world)
+    }
+
+    pub(super) fn from_loaded_scene(world: &mut World) -> Result<Self, String> {
+        let mut player_groups = world.model_group_ids().iter().copied().filter(|group_id| {
+            world
+                .model_group(*group_id)
+                .is_some_and(|group| group.name == GAMEPLAY_PLAYER_GROUP_NAME)
+        });
+        let player_group = player_groups.next().ok_or_else(|| {
+            format!("Gameplay scene is missing the '{GAMEPLAY_PLAYER_GROUP_NAME}' model group")
+        })?;
+        if player_groups.next().is_some() {
+            return Err(format!(
+                "Gameplay scene contains more than one '{GAMEPLAY_PLAYER_GROUP_NAME}' model group"
+            ));
+        }
+        let player_half_extents = player_half_extents_from_group(world, player_group)?;
+        let spawn_position = world
+            .model_group(player_group)
+            .ok_or_else(|| "Gameplay character model group no longer exists".to_owned())?
+            .transform
+            .position;
+        let player = world.add_object(
+            RenderObject::new(
+                Transform::new(
+                    spawn_position + Vec3::Y * player_half_extents.y,
+                    Quat::IDENTITY,
+                    Vec3::new(0.8, 1.0, 0.8),
+                ),
+                MESH_CUBE,
+                MATERIAL_RED_SHINY,
+            )
+            .with_name("Player"),
+        );
+        let colliders = world.physics_colliders_excluding_group(player_group)?;
+        let mut demo = Self::from_player_and_colliders(player, colliders);
+        demo.player_half_extents = player_half_extents;
+        demo.player_group = Some(player_group);
+        demo.feet = spawn_position;
+        demo.previous_feet = spawn_position;
+        demo.attach_player_model(world, player_group)?;
+        Ok(demo)
+    }
+
+    #[cfg(test)]
+    fn create_procedural(world: &mut World) -> Result<Self, String> {
+        let mut colliders = Vec::new();
+        world.add_object(
+            RenderObject::new(
+                Transform::new(
+                    Vec3::new(0.0, 0.0, GROUND_CENTER_Z),
+                    Quat::IDENTITY,
+                    Vec3::new(1.0, 1.0, GROUND_Z_SCALE),
+                ),
+                MESH_PLANE,
+                MATERIAL_DEFAULT,
+            )
+            .with_name("Training yard ground")
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0, -0.01, 0.0],
+                half_extents: [GROUND_PLANE_HALF_SIZE, 0.01, GROUND_PLANE_HALF_SIZE],
+            }),
+        );
+        colliders.push(Collider::aabb(
+            Vec3::new(0.0, -0.01, GROUND_CENTER_Z),
+            Vec3::new(
+                GROUND_PLANE_HALF_SIZE,
+                0.01,
+                GROUND_PLANE_HALF_SIZE * GROUND_Z_SCALE,
+            ),
             MATERIAL_DEFAULT,
         ));
 
@@ -231,37 +422,212 @@ impl GameplayDemo {
             .with_name("Player"),
         );
 
-        let colliders = vec![
-            Collider {
-                center: Vec3::new(2.0, 0.5, -2.0),
-                half_extents: Vec3::new(1.0, 0.5, 0.5),
-                material: MATERIAL_GOLD,
-            },
-            Collider {
-                center: Vec3::new(-2.0, 0.5, -3.0),
-                half_extents: Vec3::splat(0.5),
-                material: MATERIAL_CHROME,
-            },
-            Collider {
-                center: Vec3::new(0.0, 0.25, -3.5),
-                half_extents: Vec3::new(0.7, 0.25, 0.5),
-                material: MATERIAL_SILVER,
-            },
-            Collider {
-                center: Vec3::new(0.0, 0.75, -4.5),
-                half_extents: Vec3::new(0.7, 0.75, 0.5),
-                material: MATERIAL_GOLD,
-            },
-        ];
-        for collider in &colliders {
-            world.add_object(
-                RenderObject::new(
-                    Transform::new(collider.center, Quat::IDENTITY, collider.half_extents * 2.0),
-                    MESH_CUBE,
-                    collider.material,
-                )
-                .with_name("Arena block"),
+        for side in [-1.0, 1.0] {
+            add_solid_box(
+                world,
+                &mut colliders,
+                "Perimeter wall",
+                Vec3::new(side * 8.6, 1.5, -8.0),
+                Vec3::new(0.25, 1.5, 14.0),
+                MATERIAL_DEFAULT,
             );
+        }
+        add_solid_box(
+            world,
+            &mut colliders,
+            "Rear perimeter wall",
+            Vec3::new(0.0, 1.5, -22.0),
+            Vec3::new(8.6, 1.5, 0.25),
+            MATERIAL_DEFAULT,
+        );
+
+        for side in [-1.0, 1.0] {
+            add_solid_box(
+                world,
+                &mut colliders,
+                "Gate pillar",
+                Vec3::new(side * 3.2, 1.8, -1.8),
+                Vec3::new(0.28, 1.8, 0.3),
+                MATERIAL_CHROME,
+            );
+            add_solid_box(
+                world,
+                &mut colliders,
+                "Gate pillar cap",
+                Vec3::new(side * 3.2, 3.7, -1.8),
+                Vec3::new(0.45, 0.12, 0.45),
+                MATERIAL_GOLD,
+            );
+        }
+        add_solid_box(
+            world,
+            &mut colliders,
+            "Gate lintel",
+            Vec3::new(0.0, 3.32, -1.8),
+            Vec3::new(3.2, 0.22, 0.34),
+            MATERIAL_CHROME,
+        );
+
+        add_solid_box(
+            world,
+            &mut colliders,
+            "Upper plaza",
+            Vec3::new(0.0, 0.6, -10.0),
+            Vec3::new(5.2, 0.6, 3.0),
+            MATERIAL_SILVER,
+        );
+        add_solid_box(
+            world,
+            &mut colliders,
+            "East lookout",
+            Vec3::new(6.6, 0.6, -10.0),
+            Vec3::new(1.4, 0.6, 3.0),
+            MATERIAL_DEFAULT,
+        );
+        for index in 0..8 {
+            let rise = 0.15 * (index + 1) as f32;
+            let center_y = rise * 0.5;
+            let center_z = -3.4 - index as f32 * 0.48;
+            add_solid_box(
+                world,
+                &mut colliders,
+                format!("Main stair {}", index + 1),
+                Vec3::new(0.0, center_y, center_z),
+                Vec3::new(2.2, center_y, 0.24),
+                MATERIAL_CHROME,
+            );
+            add_detail_box(
+                world,
+                "Main stair nosing",
+                Vec3::new(0.0, rise + 0.012, center_z + 0.22),
+                Vec3::new(2.12, 0.012, 0.045),
+                MATERIAL_GOLD,
+            );
+            for side in [-1.0, 1.0] {
+                add_solid_box(
+                    world,
+                    &mut colliders,
+                    "Stair curb",
+                    Vec3::new(side * 2.32, rise + 0.12, center_z),
+                    Vec3::new(0.12, 0.12, 0.24),
+                    MATERIAL_GOLD,
+                );
+            }
+        }
+
+        for index in 0..8 {
+            let rise = 0.15 * (index + 1) as f32;
+            let center_y = rise * 0.5;
+            let center_z = -3.4 - index as f32 * 0.48;
+            add_solid_box(
+                world,
+                &mut colliders,
+                format!("Lookout stair {}", index + 1),
+                Vec3::new(6.6, center_y, center_z),
+                Vec3::new(1.15, center_y, 0.24),
+                MATERIAL_SILVER,
+            );
+            add_detail_box(
+                world,
+                "Lookout stair nosing",
+                Vec3::new(6.6, rise + 0.012, center_z + 0.22),
+                Vec3::new(1.08, 0.012, 0.045),
+                MATERIAL_GOLD,
+            );
+        }
+
+        for side in [-1.0, 1.0] {
+            add_solid_box(
+                world,
+                &mut colliders,
+                "Upper plaza column",
+                Vec3::new(side * 4.35, 1.75, -10.0),
+                Vec3::new(0.28, 1.15, 0.28),
+                MATERIAL_CHROME,
+            );
+            add_solid_box(
+                world,
+                &mut colliders,
+                "Upper plaza column capital",
+                Vec3::new(side * 4.35, 2.98, -10.0),
+                Vec3::splat(0.42),
+                MATERIAL_GOLD,
+            );
+        }
+
+        add_solid_box(
+            world,
+            &mut colliders,
+            "Relay beacon pedestal",
+            Vec3::new(0.0, 1.47, -12.0),
+            Vec3::new(0.5, 0.27, 0.5),
+            MATERIAL_CHROME,
+        );
+        colliders.push(Collider::sphere(
+            Vec3::new(0.0, 2.12, -12.0),
+            0.84,
+            MATERIAL_GOLD,
+        ));
+        world.add_object(
+            RenderObject::new(
+                Transform::new(
+                    Vec3::new(0.0, 2.12, -12.0),
+                    Quat::IDENTITY,
+                    Vec3::splat(0.84),
+                ),
+                MESH_SPHERE,
+                MATERIAL_GOLD,
+            )
+            .with_component(ObjectComponent::SphereCollider {
+                center: [0.0; 3],
+                radius: 1.0,
+            })
+            .with_name("Relay beacon"),
+        );
+
+        for (index, (x, z)) in [(-5.4, -2.5), (5.4, -2.5), (-5.1, -6.0), (5.1, -6.0)]
+            .into_iter()
+            .enumerate()
+        {
+            add_solid_dome(
+                world,
+                &mut colliders,
+                format!("Bunker mound {}", index + 1),
+                Vec3::new(x, 0.48, z),
+                Vec3::new(0.8, 0.48, 0.7),
+                if index % 2 == 0 {
+                    MATERIAL_DEFAULT
+                } else {
+                    MATERIAL_CHROME
+                },
+            );
+        }
+
+        for side in [-1.0, 1.0] {
+            for z in [-3.0, -15.0] {
+                let lamp_center = Vec3::new(side * 7.4, 2.85, z);
+                add_solid_box(
+                    world,
+                    &mut colliders,
+                    "Yard lamp column",
+                    Vec3::new(side * 7.4, 1.35, z),
+                    Vec3::new(0.18, 1.35, 0.18),
+                    MATERIAL_CHROME,
+                );
+                colliders.push(Collider::sphere(lamp_center, 0.42, MATERIAL_GOLD));
+                world.add_object(
+                    RenderObject::new(
+                        Transform::new(lamp_center, Quat::IDENTITY, Vec3::splat(0.42)),
+                        MESH_SPHERE,
+                        MATERIAL_GOLD,
+                    )
+                    .with_component(ObjectComponent::SphereCollider {
+                        center: [0.0; 3],
+                        radius: 1.0,
+                    })
+                    .with_name("Yard lamp"),
+                );
+            }
         }
 
         let mut amber_light = LocalLight::point("Amber", [0.0, 3.0, -3.0]);
@@ -276,20 +642,32 @@ impl GameplayDemo {
         cyan_light.range = 12.0;
         world.add_local_light(cyan_light)?;
 
-        let mut pink_light = LocalLight::point("Pink", [4.0, 2.5, -5.0]);
+        let mut pink_light = LocalLight::point("Lookout", [6.5, 3.5, -10.0]);
         pink_light.color = [1.0, 0.08, 0.45];
         pink_light.intensity = 24.0;
-        pink_light.range = 11.0;
+        pink_light.range = 10.0;
         world.add_local_light(pink_light)?;
 
-        Ok(Self {
+        let scene_colliders = world.physics_colliders()?;
+        if scene_colliders != colliders {
+            return Err(
+                "Gameplay demo collider components do not match its level geometry".to_owned(),
+            );
+        }
+
+        Ok(Self::from_player_and_colliders(player, scene_colliders))
+    }
+
+    fn from_player_and_colliders(player: ObjectId, colliders: Vec<Collider>) -> Self {
+        Self {
             player,
             player_group: None,
+            player_half_extents: PLAYER_HALF_EXTENTS,
             feet: Vec3::ZERO,
             previous_feet: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             camera_yaw: -std::f32::consts::FRAC_PI_2,
-            camera_pitch: -1.05,
+            camera_pitch: -0.5,
             animations: CharacterAnimations::default(),
             weapon_mode: false,
             pending_action: None,
@@ -298,6 +676,7 @@ impl GameplayDemo {
             action_locks_movement: false,
             velocity: Vec3::ZERO,
             grounded: true,
+            jumping: false,
             moving: false,
             running: false,
             accumulator: 0.0,
@@ -305,7 +684,7 @@ impl GameplayDemo {
             spawn_requested: false,
             spawned_cube_count: 0,
             colliders,
-        })
+        }
     }
 
     pub(super) fn attach_player_model(
@@ -412,7 +791,7 @@ impl GameplayDemo {
         // when the display refresh rate is not 60 Hz.
         let alpha = (self.accumulator / FIXED_STEP).clamp(0.0, 1.0);
         let feet = self.previous_feet.lerp(self.feet, alpha);
-        let center = feet + Vec3::Y * PLAYER_HALF_EXTENTS.y;
+        let center = feet + Vec3::Y * self.player_half_extents.y;
 
         if let Some(player) = world.get_object_mut(self.player) {
             player.transform.position = center;
@@ -466,13 +845,17 @@ impl GameplayDemo {
                 MESH_CUBE,
                 material,
             )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            })
             .with_name(format!("Spawned cube {}", self.spawned_cube_count + 1)),
         );
-        self.colliders.push(Collider {
-            center: position,
-            half_extents,
-            material,
-        });
+        self.colliders = match self.player_group {
+            Some(player_group) => world.physics_colliders_excluding_group(player_group),
+            None => world.physics_colliders(),
+        }
+        .expect("spawned cube has a valid box collider");
         self.spawned_cube_count += 1;
     }
 
@@ -523,9 +906,10 @@ impl GameplayDemo {
             CharacterPhysicsConfig {
                 jump_speed: JUMP_SPEED,
                 gravity: GRAVITY,
-                height: PLAYER_HEIGHT,
-                half_width: PLAYER_HALF_EXTENTS.x,
-                half_depth: PLAYER_HALF_EXTENTS.z,
+                height: self.player_half_extents.y * 2.0,
+                half_width: self.player_half_extents.x,
+                half_depth: self.player_half_extents.z,
+                step_height: PLAYER_STEP_HEIGHT,
                 head_skin: HEAD_SKIN,
             },
             &self.colliders,
@@ -533,10 +917,14 @@ impl GameplayDemo {
         if self.jump_requested && physics_step.was_grounded {
             self.landing_animation_requested = false;
             self.pending_action = Some(CharacterAction::Jump);
+            self.jumping = !physics_step.grounded;
         }
         self.jump_requested = false;
         self.velocity = physics_step.velocity;
         self.grounded = physics_step.grounded;
+        if !physics_step.was_grounded && physics_step.grounded {
+            self.jumping = false;
+        }
         let feet = physics_step.feet;
 
         if !physics_step.was_grounded && physics_step.grounded && !self.landing_animation_requested
@@ -568,8 +956,8 @@ impl GameplayDemo {
             self.velocity,
             GRAVITY,
             &self.colliders,
-            PLAYER_HALF_EXTENTS.x,
-            PLAYER_HALF_EXTENTS.z,
+            self.player_half_extents.x,
+            self.player_half_extents.z,
         )
     }
 
@@ -640,6 +1028,7 @@ impl GameplayDemo {
             self.running,
             self.weapon_mode,
             !self.grounded,
+            self.jumping,
         ) else {
             return;
         };
@@ -663,7 +1052,7 @@ impl GameplayDemo {
 
     #[cfg(test)]
     fn center(&self) -> Vec3 {
-        self.feet + Vec3::Y * PLAYER_HALF_EXTENTS.y
+        self.feet + Vec3::Y * self.player_half_extents.y
     }
 
     #[cfg(test)]
@@ -710,6 +1099,67 @@ mod tests {
         }
     }
 
+    fn add_gameplay_character_group(world: &mut World) {
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("models")
+            .join("Scitizia")
+            .join("lu.glb");
+        let crate::asset::ParsedAsset::Gltf(model) =
+            crate::asset::parse_asset(&model_path).unwrap()
+        else {
+            panic!("gameplay character must be a glTF asset");
+        };
+        let group = world.add_model_group(
+            GAMEPLAY_PLAYER_GROUP_NAME,
+            model_path.clone(),
+            Transform::new(
+                Vec3::ZERO,
+                Quat::from_rotation_y(std::f32::consts::PI),
+                Vec3::ONE,
+            ),
+        );
+        world
+            .set_model_group_components(
+                group,
+                vec![ObjectComponent::CapsuleCollider {
+                    center: [0.0, PLAYER_HALF_EXTENTS.y, 0.0],
+                    radius: PLAYER_HALF_EXTENTS.x,
+                    half_height: PLAYER_HALF_EXTENTS.y - PLAYER_HALF_EXTENTS.x,
+                }],
+            )
+            .expect("gameplay character capsule is valid");
+        for instance_index in 0..model.instance_count() {
+            let object = RenderObject::new(Transform::default(), MESH_CUBE, MATERIAL_DEFAULT)
+                .with_name(format!("Gameplay Character part {instance_index}"))
+                .with_asset_source(model_path.clone(), instance_index);
+            world
+                .add_group_object(group, object)
+                .expect("asset group accepts its glTF primitives");
+        }
+    }
+
+    fn normalize_asset_paths(file: &mut crate::scene::SceneFile, scene_path: &std::path::Path) {
+        let scene_directory = scene_path.parent().unwrap();
+        let canonicalize = |path: &mut String| {
+            *path = crate::scene::serialization::resolve_asset_path(path, scene_directory)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+        };
+        for group in &mut file.groups {
+            if let Some(path) = &mut group.path {
+                canonicalize(path);
+            }
+        }
+        for object in &mut file.objects {
+            if let crate::scene::SceneObjectSource::Asset { path, .. } = &mut object.source {
+                canonicalize(path);
+            }
+        }
+    }
+
     #[test]
     fn player_moves_and_camera_follows() {
         let mut world = World::new();
@@ -723,7 +1173,8 @@ mod tests {
 
         let position = world.get_object(demo.player).unwrap().transform.position;
         assert!(position.z < 0.0);
-        assert!(camera.eye.y > position.y + 5.5);
+        assert!(camera.eye.y > target.y);
+        assert!(camera.eye.y < target.y + CAMERA_DISTANCE * 0.6);
         assert!((camera.eye.distance(target) - CAMERA_DISTANCE).abs() < 0.001);
         assert!(camera.eye.z > position.z);
     }
@@ -743,7 +1194,7 @@ mod tests {
             world.get_object(demo.player).unwrap().transform.position.y > PLAYER_HALF_EXTENTS.y
         );
 
-        for _ in 0..60 {
+        for _ in 0..90 {
             demo.update(&mut world, &input, 1.0 / 60.0);
         }
         let target = world.get_object(demo.player).unwrap().transform.position;
@@ -755,10 +1206,27 @@ mod tests {
     }
 
     #[test]
+    fn gate_lintel_blocks_a_jump_through_its_beam() {
+        let mut world = World::new();
+        let mut demo = GameplayDemo::create(&mut world).unwrap();
+        demo.teleport(Vec3::new(0.0, 0.0, -1.8));
+        demo.request_jump();
+
+        let mut highest_feet = 0.0_f32;
+        for _ in 0..90 {
+            demo.update(&mut world, &Input::new(), FIXED_STEP);
+            highest_feet = highest_feet.max(demo.feet.y);
+        }
+
+        assert!(highest_feet < 1.41);
+        assert!(demo.grounded);
+    }
+
+    #[test]
     fn player_stops_at_a_block() {
         let mut world = World::new();
         let mut demo = GameplayDemo::create(&mut world).unwrap();
-        demo.teleport(Vec3::new(2.0, 0.0, 0.0));
+        demo.teleport(Vec3::new(5.4, 0.0, 0.0));
         let mut input = Input::new();
         input.process_key(KeyCode::KeyW, true);
 
@@ -767,23 +1235,281 @@ mod tests {
         }
 
         assert!(demo.feet.z < 0.0);
-        assert!(demo.feet.z > -1.2);
+        assert!(demo.feet.z > -2.0);
         assert!(!demo.moving);
     }
 
     #[test]
-    fn player_stays_on_top_of_blocks() {
+    fn packaged_training_yard_matches_procedural_layout() {
+        let scene_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("training_yard.bse-scene");
+        let mut loaded = crate::scene::load_scene(&scene_path).unwrap();
+
+        let mut expected_world = World::new();
+        let demo = GameplayDemo::create_procedural(&mut expected_world).unwrap();
+        expected_world.remove_object(demo.player).unwrap();
+        add_gameplay_character_group(&mut expected_world);
+        let mut expected_file =
+            crate::scene::SceneFile::from_world(&expected_world, &scene_path).unwrap();
+        normalize_asset_paths(&mut expected_file, &scene_path);
+        normalize_asset_paths(&mut loaded.file, &scene_path);
+
+        assert_eq!(
+            serde_json::to_value(expected_file).unwrap(),
+            serde_json::to_value(loaded.file).unwrap()
+        );
+    }
+
+    #[test]
+    fn training_yard_scene_contains_gameplay_character_asset() {
+        let scene_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("training_yard.bse-scene");
+        let loaded = crate::scene::load_scene(&scene_path).unwrap();
+        let player_group_index = loaded
+            .file
+            .groups
+            .iter()
+            .position(|group| group.name == GAMEPLAY_PLAYER_GROUP_NAME)
+            .expect("training yard contains its gameplay character group");
+        let crate::asset::ParsedAsset::Gltf(model) = loaded.assets.values().next().unwrap() else {
+            panic!("gameplay character scene reference is a glTF asset");
+        };
+        let character_objects = loaded
+            .file
+            .objects
+            .iter()
+            .filter(|object| object.model_group == Some(player_group_index))
+            .count();
+
+        assert_eq!(loaded.assets.len(), 1);
+        assert_eq!(character_objects, model.instance_count());
+    }
+
+    #[test]
+    fn gameplay_controller_uses_the_scene_character_and_spawn_position() {
+        let mut world = World::new();
+        let spawn = Vec3::new(1.5, 0.0, -0.75);
+        let player_group = world.add_empty_node(
+            GAMEPLAY_PLAYER_GROUP_NAME,
+            Transform::from_translation(spawn),
+        );
+        world
+            .set_model_group_components(
+                player_group,
+                vec![ObjectComponent::CapsuleCollider {
+                    center: [0.0, 1.1, 0.0],
+                    radius: 0.45,
+                    half_height: 0.65,
+                }],
+            )
+            .unwrap();
+        let group = world.model_group_mut(player_group).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+        }];
+        group.animation = Some(ModelAnimationPlayback::default());
+
+        let demo = GameplayDemo::from_loaded_scene(&mut world).unwrap();
+
+        assert_eq!(demo.feet, spawn);
+        assert!((demo.player_half_extents - Vec3::new(0.45, 1.1, 0.45)).length() < 1e-5);
+        assert_eq!(demo.player_group, Some(player_group));
+        assert!(demo.colliders.is_empty());
+        assert!(world.get_object(demo.player).is_none());
+        let group = world.model_group(player_group).unwrap();
+        assert_eq!(group.transform.position, spawn);
+        assert!(group.animation.unwrap().playing);
+    }
+
+    #[test]
+    fn gameplay_controller_requires_a_scene_capsule_collider() {
+        let mut world = World::new();
+        world.add_empty_node(
+            GAMEPLAY_PLAYER_GROUP_NAME,
+            Transform::from_translation(Vec3::ZERO),
+        );
+
+        let error = GameplayDemo::from_loaded_scene(&mut world)
+            .err()
+            .expect("scene without a capsule collider is rejected");
+
+        assert!(error.contains("exactly one CapsuleCollider"));
+    }
+
+    #[test]
+    fn gameplay_yard_has_visible_stairs_and_matching_colliders() {
+        let mut world = World::new();
+        let demo = GameplayDemo::create(&mut world).unwrap();
+
+        let main_stairs = world
+            .objects()
+            .iter()
+            .filter(|object| {
+                object
+                    .name
+                    .strip_prefix("Main stair ")
+                    .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+            })
+            .count();
+        let lookout_stairs = world
+            .objects()
+            .iter()
+            .filter(|object| {
+                object
+                    .name
+                    .strip_prefix("Lookout stair ")
+                    .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+            })
+            .count();
+        let bunker_mounds = world
+            .objects()
+            .iter()
+            .filter(|object| {
+                object.name.starts_with("Bunker mound ") && object.mesh_id == MESH_SPHERE
+            })
+            .count();
+
+        assert_eq!(main_stairs, 8);
+        assert_eq!(lookout_stairs, 8);
+        assert_eq!(bunker_mounds, 4);
+        let ground = world
+            .objects()
+            .iter()
+            .find(|object| object.name == "Training yard ground")
+            .expect("gameplay yard includes its ground plane");
+        let ground_half_length = GROUND_PLANE_HALF_SIZE * ground.transform.scale.z;
+        assert!(ground.transform.position.z - ground_half_length <= -22.25);
+        assert!(ground.transform.position.z + ground_half_length >= 6.0);
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center.x == 0.0
+                && collider.center.z == -3.4
+                && (collider.top() - 0.15).abs() < f32::EPSILON
+        }));
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center.x == 6.6
+                && collider.center.z == -3.4
+                && (collider.top() - 0.15).abs() < f32::EPSILON
+        }));
+    }
+
+    #[test]
+    fn gameplay_yard_large_details_have_matching_colliders() {
+        let mut world = World::new();
+        let demo = GameplayDemo::create(&mut world).unwrap();
+
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center == Vec3::new(4.35, 2.98, -10.0)
+                && collider.half_extents == Vec3::splat(0.42)
+        }));
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center == Vec3::new(-4.35, 2.98, -10.0)
+                && collider.half_extents == Vec3::splat(0.42)
+        }));
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center == Vec3::new(3.2, 3.7, -1.8)
+                && collider.half_extents == Vec3::new(0.45, 0.12, 0.45)
+        }));
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center == Vec3::new(0.0, 2.12, -12.0)
+                && collider.half_extents == Vec3::splat(0.84)
+                && collider.shape == crate::physics::ColliderShape::Sphere { radius: 0.84 }
+        }));
+        assert!(demo.colliders.iter().any(|collider| {
+            collider.center == Vec3::new(7.4, 2.85, -3.0)
+                && collider.half_extents == Vec3::splat(0.42)
+                && collider.shape == crate::physics::ColliderShape::Sphere { radius: 0.42 }
+        }));
+        assert!(crate::physics::blocked(
+            Vec3::new(5.0, 1.2, -10.0),
+            &demo.colliders,
+            PLAYER_HALF_EXTENTS.x,
+            PLAYER_HALF_EXTENTS.z,
+            PLAYER_HALF_EXTENTS.y * 2.0,
+        ));
+    }
+
+    #[test]
+    fn adjacent_plazas_and_top_stairs_meet_without_overlapping() {
+        let mut world = World::new();
+        GameplayDemo::create(&mut world).unwrap();
+        let object = |name: &str| {
+            world
+                .objects()
+                .iter()
+                .find(|object| object.name == name)
+                .unwrap()
+        };
+        let upper_plaza = object("Upper plaza");
+        let east_lookout = object("East lookout");
+        let upper_plaza_right =
+            upper_plaza.transform.position.x + upper_plaza.transform.scale.x * 0.5;
+        let east_lookout_left =
+            east_lookout.transform.position.x - east_lookout.transform.scale.x * 0.5;
+        assert!((upper_plaza_right - east_lookout_left).abs() < 1e-5);
+
+        for (stairs_name, platform_name) in [
+            ("Main stair 8", "Upper plaza"),
+            ("Lookout stair 8", "East lookout"),
+        ] {
+            let stairs = object(stairs_name);
+            let platform = object(platform_name);
+            let stairs_far_edge = stairs.transform.position.z - stairs.transform.scale.z * 0.5;
+            let platform_front_edge =
+                platform.transform.position.z + platform.transform.scale.z * 0.5;
+            assert!((stairs_far_edge - platform_front_edge).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn player_walks_up_the_main_stairs_to_the_upper_plaza() {
         let mut world = World::new();
         let mut demo = GameplayDemo::create(&mut world).unwrap();
-        // Above the tall gold block, whose top is at 1.5.
-        demo.teleport(Vec3::new(0.0, 2.0, -4.5));
+        let mut input = Input::new();
+        input.process_key(KeyCode::KeyW, true);
+
+        for _ in 0..105 {
+            demo.update(&mut world, &input, FIXED_STEP);
+        }
+
+        assert!(demo.feet.z < -5.0);
+        assert!((demo.feet.y - 1.2).abs() < f32::EPSILON);
+        assert!(demo.grounded);
+    }
+
+    #[test]
+    fn player_can_reach_the_east_lookout_by_its_stairs() {
+        let mut world = World::new();
+        let mut demo = GameplayDemo::create(&mut world).unwrap();
+        demo.teleport(Vec3::new(6.6, 0.0, 0.0));
+        let mut input = Input::new();
+        input.process_key(KeyCode::KeyW, true);
+
+        for _ in 0..110 {
+            demo.update(&mut world, &input, FIXED_STEP);
+        }
+
+        assert!(demo.feet.z < -6.5);
+        assert!((demo.feet.y - 1.2).abs() < f32::EPSILON);
+        assert!(demo.grounded);
+    }
+
+    #[test]
+    fn player_stays_on_top_of_upper_plaza() {
+        let mut world = World::new();
+        let mut demo = GameplayDemo::create(&mut world).unwrap();
+        demo.teleport(Vec3::new(0.0, 2.0, -10.0));
         demo.grounded = false;
 
         for _ in 0..120 {
             demo.update(&mut world, &Input::new(), FIXED_STEP);
         }
 
-        assert_eq!(demo.feet.y, 1.5);
+        assert_eq!(demo.feet.y, 1.2);
         assert!(demo.grounded);
     }
 
@@ -878,6 +1604,72 @@ mod tests {
 
         demo.update(&mut world, &input, FIXED_STEP);
         assert!(demo.feet.z < locked_position.z);
+    }
+
+    #[test]
+    fn jump_animation_advances_on_the_takeoff_frame() {
+        let mut world = World::new();
+        let mut demo = GameplayDemo::create(&mut world).unwrap();
+        let group = world.add_empty_node("Player", Transform::default());
+        let clips = ["Idle", "Jump"]
+            .into_iter()
+            .map(|name| ModelAnimationClip {
+                name: format!("CharacterArmature|{name}"),
+                duration: 1.0,
+            })
+            .collect();
+        let model = world.model_group_mut(group).unwrap();
+        model.animation_clips = clips;
+        model.animation = Some(ModelAnimationPlayback::default());
+        demo.attach_player_model(&mut world, group).unwrap();
+
+        let mut engine = crate::engine::Engine::new(world, test_camera());
+        engine.set_frame_simulation(Box::new(demo));
+        engine.handle_frame_action(GameplayAction::Jump);
+        engine.tick_with_input(0.1, &Input::new());
+
+        let playback = engine
+            .world()
+            .model_group(group)
+            .unwrap()
+            .animation
+            .unwrap();
+        assert_eq!(playback.clip_index, 1);
+        assert!(playback.time > 0.05);
+    }
+
+    #[test]
+    fn walking_down_a_stair_does_not_play_the_jump_clip() {
+        let mut world = World::new();
+        let mut demo = GameplayDemo::create(&mut world).unwrap();
+        let group = world.add_empty_node("Player", Transform::default());
+        let clips = ["Idle", "Walk", "Jump"]
+            .into_iter()
+            .map(|name| ModelAnimationClip {
+                name: format!("CharacterArmature|{name}"),
+                duration: 1.0,
+            })
+            .collect();
+        let model = world.model_group_mut(group).unwrap();
+        model.animation_clips = clips;
+        model.animation = Some(ModelAnimationPlayback::default());
+        demo.attach_player_model(&mut world, group).unwrap();
+        demo.teleport(Vec3::new(0.0, 0.3, -3.88));
+        let mut input = Input::new();
+        input.process_key(KeyCode::KeyS, true);
+
+        let mut saw_airborne_frame = false;
+        for _ in 0..30 {
+            demo.update(&mut world, &input, FIXED_STEP);
+            if !demo.grounded {
+                saw_airborne_frame = true;
+                let playback = world.model_group(group).unwrap().animation.unwrap();
+                assert_eq!(playback.clip_index, 1);
+            }
+        }
+
+        assert!(saw_airborne_frame);
+        assert!(demo.grounded);
     }
 
     #[test]
@@ -1162,5 +1954,75 @@ mod tests {
         mapped_indices.sort_unstable();
         mapped_indices.dedup();
         assert_eq!(mapped_indices.len(), 18);
+    }
+
+    #[test]
+    fn scitizia_character_asset_imports_with_gameplay_clips() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("models")
+            .join("Scitizia")
+            .join("lu.glb");
+        let parsed = crate::asset::gltf::GltfModelData::load(&path).unwrap();
+        assert_eq!(parsed.images.len(), 1);
+        assert!(!parsed.primitives.is_empty());
+        let mut loaded = parsed.into_loaded(0, 0).unwrap();
+
+        assert_eq!(loaded.animations.len(), 10);
+        let clips = loaded
+            .animations
+            .iter()
+            .map(|clip| ModelAnimationClip {
+                name: clip.name.clone(),
+                duration: clip.duration,
+            })
+            .collect::<Vec<_>>();
+        let animations = CharacterAnimations::from_clips(&clips);
+        let jump_duration = clips[animations.jump.unwrap()].duration;
+        let physics_flight_duration = 2.0 * JUMP_SPEED / GRAVITY;
+        assert!((jump_duration - physics_flight_duration).abs() < 0.02);
+
+        let walk_index = animations.walk.unwrap();
+        let bind_pose = loaded
+            .instances
+            .iter()
+            .find(|instance| !instance.skin_matrices.is_empty())
+            .unwrap()
+            .skin_matrices
+            .clone();
+        assert_eq!(bind_pose.len(), 19);
+        let mut sampled_instances = Vec::new();
+        loaded
+            .sample_animation_with_nodes_into(
+                walk_index,
+                clips[walk_index].duration * 0.25,
+                &mut sampled_instances,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let sampled_pose = sampled_instances
+            .iter()
+            .find(|instance| !instance.skin_matrices.is_empty())
+            .unwrap();
+        assert!(
+            sampled_pose
+                .skin_matrices
+                .iter()
+                .zip(&bind_pose)
+                .any(|(sampled, bind)| !sampled.abs_diff_eq(*bind, 1e-4))
+        );
+
+        for (index, expected_name) in [
+            (animations.idle, "parado"),
+            (animations.walk, "andar"),
+            (animations.run, "correr"),
+            (animations.jump, "pular"),
+            (animations.wave, "acenar"),
+        ] {
+            assert_eq!(
+                index.map(|index| clips[index].name.as_str()),
+                Some(expected_name)
+            );
+        }
     }
 }

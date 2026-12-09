@@ -293,20 +293,7 @@ impl SceneFile {
         {
             let stored_path = if let Some(source_path) = &group.source_path {
                 if !stored_asset_paths.contains_key(source_path) {
-                    let path = fs::canonicalize(source_path).map_err(|error| {
-                        format!(
-                            "Could not resolve model path {}: {error}",
-                            source_path.display()
-                        )
-                    })?;
-                    let stored_path = path
-                        .strip_prefix(&scene_directory)
-                        .unwrap_or(&path)
-                        .to_str()
-                        .ok_or_else(|| {
-                            format!("Model path is not valid UTF-8: {}", path.display())
-                        })?
-                        .to_owned();
+                    let stored_path = store_scene_path(source_path, &scene_directory)?;
                     stored_asset_paths.insert(source_path.clone(), stored_path);
                 }
                 Some(
@@ -350,20 +337,7 @@ impl SceneFile {
         for object in world.objects() {
             let source = if let Some(asset) = object.asset_source() {
                 if !stored_asset_paths.contains_key(&asset.path) {
-                    let path = fs::canonicalize(&asset.path).map_err(|error| {
-                        format!(
-                            "Could not resolve model path {}: {error}",
-                            asset.path.display()
-                        )
-                    })?;
-                    let stored_path = path
-                        .strip_prefix(&scene_directory)
-                        .unwrap_or(&path)
-                        .to_str()
-                        .ok_or_else(|| {
-                            format!("Model path is not valid UTF-8: {}", path.display())
-                        })?
-                        .to_owned();
+                    let stored_path = store_scene_path(&asset.path, &scene_directory)?;
                     stored_asset_paths.insert(asset.path.clone(), stored_path);
                 }
                 let stored_path = stored_asset_paths
@@ -572,11 +546,23 @@ impl SceneFile {
             let position = Vec3::from_array(object.position);
             let rotation = Quat::from_array(object.rotation);
             let scale = Vec3::from_array(object.scale);
+            let has_physics_body = object
+                .components
+                .iter()
+                .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
             if object.components.len() > MAX_COMPONENTS_PER_ENTITY
                 || object
                     .components
                     .iter()
                     .any(|component| component.validate().is_err())
+                || crate::scene::entity::validate_component_set(&object.components).is_err()
+                || (has_physics_body
+                    && (object.model_group.is_some()
+                        || object.parent_node.is_some()
+                        || crate::scene::world::validate_physics_body_transform(&Transform::new(
+                            position, rotation, scale,
+                        ))
+                        .is_err()))
             {
                 return Err(format!("Scene object {index} has invalid components"));
             }
@@ -683,6 +669,10 @@ impl SceneFile {
             let position = Vec3::from_array(group.position);
             let rotation = Quat::from_array(group.rotation);
             let scale = Vec3::from_array(group.scale);
+            let has_physics_body = group
+                .components
+                .iter()
+                .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
             if group.name.trim().is_empty()
                 || group
                     .path
@@ -703,6 +693,13 @@ impl SceneFile {
                     .components
                     .iter()
                     .any(|component| component.validate().is_err())
+                || crate::scene::entity::validate_component_set(&group.components).is_err()
+                || (has_physics_body
+                    && (group.parent_group.is_some()
+                        || crate::scene::world::validate_physics_body_transform(&Transform::new(
+                            position, rotation, scale,
+                        ))
+                        .is_err()))
                 || group.animation.is_some_and(|animation| {
                     !animation.speed.is_finite()
                         || !(0.1..=4.0).contains(&animation.speed)
@@ -1589,9 +1586,18 @@ mod tests {
         world
             .set_model_group_components(
                 group_id,
-                vec![ObjectComponent::Move {
-                    velocity: [0.0, 0.0, 2.0],
-                }],
+                vec![
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [0.0; 3],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ],
             )
             .unwrap();
         let object_id = world.add_object(
@@ -1608,6 +1614,19 @@ mod tests {
                     ObjectComponent::MoveTo {
                         target_position: [1.0, 0.0, 0.0],
                         speed: 2.5,
+                    },
+                    ObjectComponent::BoxCollider {
+                        center: [0.0, 0.25, 0.0],
+                        half_extents: [0.5, 0.75, 0.5],
+                    },
+                    ObjectComponent::SphereCollider {
+                        center: [0.0, 1.0, 0.0],
+                        radius: 0.25,
+                    },
+                    ObjectComponent::CapsuleCollider {
+                        center: [1.0, 0.0, 0.0],
+                        radius: 0.25,
+                        half_height: 0.5,
                     },
                 ],
             )
@@ -1626,15 +1645,59 @@ mod tests {
                     target_position: [1.0, 0.0, 0.0],
                     speed: 2.5,
                 },
+                ObjectComponent::BoxCollider {
+                    center: [0.0, 0.25, 0.0],
+                    half_extents: [0.5, 0.75, 0.5],
+                },
+                ObjectComponent::SphereCollider {
+                    center: [0.0, 1.0, 0.0],
+                    radius: 0.25,
+                },
+                ObjectComponent::CapsuleCollider {
+                    center: [1.0, 0.0, 0.0],
+                    radius: 0.25,
+                    half_height: 0.5,
+                },
             ]
+        );
+        let colliders = rebuilt.physics_colliders().unwrap();
+        assert_eq!(colliders.len(), 4);
+        assert_eq!(colliders[0].center, Vec3::ZERO);
+        assert_eq!(
+            colliders[0].shape,
+            crate::physics::ColliderShape::Capsule {
+                radius: 0.25,
+                half_height: 0.5,
+            }
+        );
+        assert_eq!(colliders[1].center, Vec3::new(0.0, 0.25, 0.0));
+        assert_eq!(colliders[1].half_extents, Vec3::new(0.5, 0.75, 0.5));
+        assert_eq!(
+            colliders[2].shape,
+            crate::physics::ColliderShape::Sphere { radius: 0.25 }
+        );
+        assert_eq!(
+            colliders[3].shape,
+            crate::physics::ColliderShape::Capsule {
+                radius: 0.25,
+                half_height: 0.5
+            }
         );
         assert_eq!(
             rebuilt.model_group_components(ModelGroupId(0)),
             Some(
-                &[ObjectComponent::MoveTo {
-                    target_position: [0.0, 0.0, 0.0],
-                    speed: 1.0,
-                }][..]
+                &[
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [0.0; 3],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ][..]
             )
         );
     }

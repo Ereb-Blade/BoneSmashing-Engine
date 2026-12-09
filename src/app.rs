@@ -696,57 +696,41 @@ impl ApplicationHandler for App {
             }
 
             if self.gameplay_demo_mode {
-                let mut world = World::new();
-                match GameplayDemo::create(&mut world) {
-                    Ok(gameplay_demo) => {
-                        self.engine.replace_world(world);
-                        self.engine.set_frame_simulation(Box::new(gameplay_demo));
+                let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets")
+                    .join("scenes")
+                    .join("training_yard.bse-scene");
+                let gameplay_scene = crate::scene::load_scene(&scene_path).and_then(|loaded| {
+                    let renderer = self
+                        .renderer
+                        .as_mut()
+                        .ok_or_else(|| "Gameplay renderer is unavailable".to_owned())?;
+                    restore_scene(renderer, loaded)
+                });
+                match gameplay_scene {
+                    Ok((world, file, animation_models)) => {
+                        self.engine
+                            .apply_loaded_scene(world, &file, animation_models);
+                        match GameplayDemo::from_loaded_scene(self.engine.world_mut()) {
+                            Ok(gameplay_demo) => {
+                                self.engine.set_frame_simulation(Box::new(gameplay_demo));
+                            }
+                            Err(error) => {
+                                eprintln!("Could not initialize gameplay character: {error}");
+                                event_loop.exit();
+                                return;
+                            }
+                        }
                     }
                     Err(error) => {
-                        eprintln!("Could not create gameplay demo: {error}");
+                        eprintln!("Could not load gameplay scene: {error}");
                         event_loop.exit();
                         return;
                     }
                 }
-                let player_model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("assets")
-                    .join("models")
-                    .join("QuaterniusPlatformer")
-                    .join("Character.glb");
-                let player_import = match crate::asset::parse_asset(&player_model_path) {
-                    Ok(parsed) => match self.renderer.as_mut() {
-                        Some(renderer) => {
-                            match renderer.load_parsed_asset(parsed, &player_model_path) {
-                                Ok(loaded) => {
-                                    self.engine.import_loaded_asset(&player_model_path, loaded)
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        None => Err("Gameplay renderer is unavailable".to_owned()),
-                    },
-                    Err(error) => Err(error),
-                };
-                match player_import {
-                    Ok((_, group_id)) => {
-                        if let Err(error) =
-                            self.engine.attach_frame_simulation_player_model(group_id)
-                        {
-                            eprintln!("Could not attach animated gameplay character: {error}");
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "Could not load gameplay character; using cube placeholder: {error}"
-                        );
-                    }
-                }
                 self.debug_ui = None;
                 window.set_title("BoneSmashing Engine - Gameplay Demo");
-                eprintln!(
-                    "Gameplay demo: WASD move, Shift run, Space jump, 1 weapon stance, \
-                     Q duck, F punch, H hit, R shoot, G wave, Y/N yes/no, K death"
-                );
+                eprintln!("Gameplay demo: WASD move, Shift run, Space jump, E spawn cube, G wave");
             } else if let (Some(benchmark), Some(renderer), Some(debug_ui)) = (
                 self.benchmark.clone(),
                 self.renderer.as_mut(),
@@ -843,11 +827,17 @@ impl ApplicationHandler for App {
                 debug_ui.scene_loaded(scene_path, None);
                 eprintln!("Synthetic benchmark scene loaded: {object_count} objects");
             } else {
-                self.engine.world_mut().add_object(RenderObject::new(
-                    Transform::from_translation(Vec3::new(0.0, -1.0, 0.0)),
-                    MESH_PLANE,
-                    MATERIAL_DEFAULT,
-                ));
+                self.engine.world_mut().add_object(
+                    RenderObject::new(
+                        Transform::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+                        MESH_PLANE,
+                        MATERIAL_DEFAULT,
+                    )
+                    .with_component(ObjectComponent::BoxCollider {
+                        center: [0.0, -0.01, 0.0],
+                        half_extents: [10.0, 0.01, 10.0],
+                    }),
+                );
 
                 self.engine.world_mut().add_object(RenderObject::new(
                     Transform::new(

@@ -2,7 +2,7 @@ use glam::{Mat4, Quat, Vec3};
 
 use crate::camera::Camera;
 use crate::math::Transform;
-use crate::scene::{LocalLight, LocalLightKind, ObjectId, World};
+use crate::scene::{LocalLight, LocalLightKind, ObjectComponent, ObjectId, World};
 
 use super::SceneEdit;
 use super::SceneSelection;
@@ -60,6 +60,171 @@ pub(super) fn project_to_screen(
         screen_rect.left() + (ndc.x + 1.0) * 0.5 * screen_rect.width(),
         screen_rect.top() + (1.0 - ndc.y) * 0.5 * screen_rect.height(),
     ))
+}
+
+fn collider_wireframe_segments(world_matrix: Mat4, component: ObjectComponent) -> Vec<[Vec3; 2]> {
+    let axis_x = world_matrix.x_axis.truncate();
+    let axis_y = world_matrix.y_axis.truncate();
+    let axis_z = world_matrix.z_axis.truncate();
+    let mut segments = Vec::new();
+    match component {
+        ObjectComponent::BoxCollider {
+            center,
+            half_extents,
+        } => {
+            let center = world_matrix.transform_point3(Vec3::from_array(center));
+            let local_half_extents = Vec3::from_array(half_extents);
+            let half_extents = Vec3::new(
+                axis_x.x.abs() * local_half_extents.x
+                    + axis_y.x.abs() * local_half_extents.y
+                    + axis_z.x.abs() * local_half_extents.z,
+                axis_x.y.abs() * local_half_extents.x
+                    + axis_y.y.abs() * local_half_extents.y
+                    + axis_z.y.abs() * local_half_extents.z,
+                axis_x.z.abs() * local_half_extents.x
+                    + axis_y.z.abs() * local_half_extents.y
+                    + axis_z.z.abs() * local_half_extents.z,
+            );
+            let corners = (0..8)
+                .map(|index| {
+                    center
+                        + Vec3::new(
+                            if index & 1 == 0 { -1.0 } else { 1.0 } * half_extents.x,
+                            if index & 2 == 0 { -1.0 } else { 1.0 } * half_extents.y,
+                            if index & 4 == 0 { -1.0 } else { 1.0 } * half_extents.z,
+                        )
+                })
+                .collect::<Vec<_>>();
+            for index in 0..8 {
+                for bit in [1, 2, 4] {
+                    if index & bit == 0 {
+                        segments.push([corners[index], corners[index | bit]]);
+                    }
+                }
+            }
+        }
+        ObjectComponent::SphereCollider { center, radius } => {
+            let center = world_matrix.transform_point3(Vec3::from_array(center));
+            let radius = radius * axis_x.length().max(axis_y.length()).max(axis_z.length());
+            append_circle_segments(&mut segments, center, Vec3::X, Vec3::Y, radius);
+            append_circle_segments(&mut segments, center, Vec3::X, Vec3::Z, radius);
+            append_circle_segments(&mut segments, center, Vec3::Y, Vec3::Z, radius);
+        }
+        ObjectComponent::CapsuleCollider {
+            center,
+            radius,
+            half_height,
+        } => {
+            let center = world_matrix.transform_point3(Vec3::from_array(center));
+            let vertical_axis = axis_y.normalize_or_zero();
+            if vertical_axis.length_squared() <= f32::EPSILON
+                || vertical_axis.x.abs() > 1e-4
+                || vertical_axis.z.abs() > 1e-4
+            {
+                return segments;
+            }
+            let radius = radius * axis_x.length().max(axis_z.length());
+            let half_height = half_height * axis_y.length();
+            if half_height <= f32::EPSILON {
+                append_circle_segments(&mut segments, center, Vec3::X, Vec3::Y, radius);
+                append_circle_segments(&mut segments, center, Vec3::X, Vec3::Z, radius);
+                append_circle_segments(&mut segments, center, Vec3::Y, Vec3::Z, radius);
+                return segments;
+            }
+            for y in [-half_height, 0.0, half_height] {
+                append_circle_segments(
+                    &mut segments,
+                    center + Vec3::Y * y,
+                    Vec3::X,
+                    Vec3::Z,
+                    radius,
+                );
+            }
+            for side in 0..8 {
+                let angle = std::f32::consts::TAU * side as f32 / 8.0;
+                let radial = Vec3::new(angle.cos(), 0.0, angle.sin()) * radius;
+                let lower_center = center - Vec3::Y * half_height;
+                let mut previous = lower_center - Vec3::Y * radius;
+                for step in 1..=8 {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::FRAC_PI_2 * step as f32 / 8.0;
+                    let point =
+                        lower_center + radial * angle.cos() + Vec3::Y * (radius * angle.sin());
+                    segments.push([previous, point]);
+                    previous = point;
+                }
+                segments.push([
+                    center - Vec3::Y * half_height + radial,
+                    center + Vec3::Y * half_height + radial,
+                ]);
+                let upper_center = center + Vec3::Y * half_height;
+                previous = upper_center + radial;
+                for step in 1..=8 {
+                    let angle = std::f32::consts::FRAC_PI_2 * step as f32 / 8.0;
+                    let point =
+                        upper_center + radial * angle.cos() + Vec3::Y * (radius * angle.sin());
+                    segments.push([previous, point]);
+                    previous = point;
+                }
+            }
+        }
+        _ => {}
+    }
+    segments
+}
+
+fn append_circle_segments(
+    segments: &mut Vec<[Vec3; 2]>,
+    center: Vec3,
+    axis_u: Vec3,
+    axis_v: Vec3,
+    radius: f32,
+) {
+    const CIRCLE_SEGMENTS: usize = 24;
+    for index in 0..CIRCLE_SEGMENTS {
+        let angle_a = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+        let angle_b = std::f32::consts::TAU * (index + 1) as f32 / CIRCLE_SEGMENTS as f32;
+        let point = |angle: f32| center + (axis_u * angle.cos() + axis_v * angle.sin()) * radius;
+        segments.push([point(angle_a), point(angle_b)]);
+    }
+}
+
+fn paint_selected_colliders(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    screen_rect: egui::Rect,
+    camera: &Camera,
+    world: &World,
+    selected: Option<SceneSelection>,
+) {
+    let (world_matrix, components) = match selected {
+        Some(SceneSelection::Model(id)) => {
+            let Some(components) = world.model_group_components(id) else {
+                return;
+            };
+            (world.model_group_world_matrix(id), components)
+        }
+        Some(SceneSelection::Part(id) | SceneSelection::Object(id)) => {
+            let Some(object) = world.get_object(id) else {
+                return;
+            };
+            (world.group_model_matrix(object), object.components())
+        }
+        Some(SceneSelection::Light(_)) | None => return,
+    };
+    let view_projection = camera.build_view_projection_matrix();
+    let painter = ui.painter().with_clip_rect(viewport_rect);
+    let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(40, 225, 255));
+    for component in components.iter().copied() {
+        for [start, end] in collider_wireframe_segments(world_matrix, component) {
+            if let (Some(start), Some(end)) = (
+                project_to_screen(start, view_projection, screen_rect),
+                project_to_screen(end, view_projection, screen_rect),
+            ) {
+                painter.line_segment([start, end], stroke);
+            }
+        }
+    }
 }
 
 pub(super) fn axis_vector(axis: usize) -> Vec3 {
@@ -514,6 +679,8 @@ pub(super) fn paint_scene_gizmo(
     let union_modifier = context.input(|input| input.modifiers.ctrl || input.modifiers.shift);
     let view_projection = camera.build_view_projection_matrix();
     let pointer_is_in_viewport = pointer.is_some_and(|position| viewport_rect.contains(position));
+
+    paint_selected_colliders(ui, viewport_rect, screen_rect, camera, world, *selected);
 
     if primary_pressed && pointer_is_in_viewport {
         if let Some(pointer_position) = pointer {
@@ -985,4 +1152,41 @@ pub(super) fn paint_scene_gizmo(
     }
     painter.circle_filled(center, 4.0, egui::Color32::WHITE);
     scene_edit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_wireframe_matches_radius_and_total_half_height() {
+        let segments = collider_wireframe_segments(
+            Mat4::IDENTITY,
+            ObjectComponent::CapsuleCollider {
+                center: [0.0, 1.5, 0.0],
+                radius: 0.5,
+                half_height: 1.0,
+            },
+        );
+        let points = segments.into_iter().flatten().collect::<Vec<_>>();
+        let min = points.iter().copied().reduce(Vec3::min).unwrap();
+        let max = points.iter().copied().reduce(Vec3::max).unwrap();
+
+        assert!(min.abs_diff_eq(Vec3::new(-0.5, 0.0, -0.5), 1e-5));
+        assert!(max.abs_diff_eq(Vec3::new(0.5, 3.0, 0.5), 1e-5));
+    }
+
+    #[test]
+    fn box_collider_wireframe_has_twelve_edges() {
+        let segments = collider_wireframe_segments(
+            Mat4::IDENTITY,
+            ObjectComponent::BoxCollider {
+                center: [0.0, 1.0, 0.0],
+                half_extents: [0.5, 1.0, 0.25],
+            },
+        );
+
+        assert_eq!(segments.len(), 12);
+        assert!(segments.iter().flatten().all(|point| point.is_finite()));
+    }
 }

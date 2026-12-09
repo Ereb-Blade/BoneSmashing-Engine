@@ -1,0 +1,9 @@
+Scitizia: people
+
+Character: Lu Arantes (modelos/lu.glb)
+Creator: kayquer
+Source: https://github.com/kayquer/scitizia-pessoas-64
+Pinned revision: 6b06065b84e0c363e6240922830fc1f3d36131c2
+License: CC0 1.0 Universal; see LICENSE in this directory.
+
+The character is a humanoid skinned model with ten embedded animation clips.

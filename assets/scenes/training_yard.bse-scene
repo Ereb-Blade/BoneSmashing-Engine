@@ -1,0 +1,3117 @@
+{
+  "version": 13,
+  "groups": [
+    {
+      "name": "Gameplay Character",
+      "path": "../models/Scitizia/lu.glb",
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        1.0,
+        0.0,
+        -4.371139e-8
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "components": [
+        {
+          "type": "capsule_collider",
+          "center": [
+            0.0,
+            0.85,
+            0.0
+          ],
+          "radius": 0.35,
+          "half_height": 0.5
+        }
+      ]
+    }
+  ],
+  "lights": [
+    {
+      "name": "Amber",
+      "kind": "point",
+      "enabled": true,
+      "position": [
+        0.0,
+        3.0,
+        -3.0
+      ],
+      "direction": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "color": [
+        1.0,
+        0.28,
+        0.08
+      ],
+      "intensity": 35.0,
+      "range": 14.0,
+      "inner_cone_degrees": 20.0,
+      "outer_cone_degrees": 30.0
+    },
+    {
+      "name": "Cyan",
+      "kind": "point",
+      "enabled": true,
+      "position": [
+        -4.0,
+        2.5,
+        -2.0
+      ],
+      "direction": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "color": [
+        0.08,
+        0.7,
+        1.0
+      ],
+      "intensity": 28.0,
+      "range": 12.0,
+      "inner_cone_degrees": 20.0,
+      "outer_cone_degrees": 30.0
+    },
+    {
+      "name": "Lookout",
+      "kind": "point",
+      "enabled": true,
+      "position": [
+        6.5,
+        3.5,
+        -10.0
+      ],
+      "direction": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "color": [
+        1.0,
+        0.08,
+        0.45
+      ],
+      "intensity": 24.0,
+      "range": 10.0,
+      "inner_cone_degrees": 20.0,
+      "outer_cone_degrees": 30.0
+    }
+  ],
+  "objects": [
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 1,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Training yard ground",
+      "position": [
+        0.0,
+        0.0,
+        -8.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        2.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            -0.01,
+            0.0
+          ],
+          "half_extents": [
+            10.0,
+            0.01,
+            10.0
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp",
+      "position": [
+        7.4,
+        2.85,
+        -15.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.42,
+        0.42,
+        0.42
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "sphere_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.0
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Perimeter wall",
+      "position": [
+        -8.6,
+        1.5,
+        -8.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.5,
+        3.0,
+        28.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Perimeter wall",
+      "position": [
+        8.6,
+        1.5,
+        -8.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.5,
+        3.0,
+        28.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Rear perimeter wall",
+      "position": [
+        0.0,
+        1.5,
+        -22.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        17.2,
+        3.0,
+        0.5
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Gate pillar",
+      "position": [
+        -3.2,
+        1.8,
+        -1.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.56,
+        3.6,
+        0.6
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Gate pillar cap",
+      "position": [
+        -3.2,
+        3.7,
+        -1.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.9,
+        0.24,
+        0.9
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Gate pillar",
+      "position": [
+        3.2,
+        1.8,
+        -1.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.56,
+        3.6,
+        0.6
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Gate pillar cap",
+      "position": [
+        3.2,
+        3.7,
+        -1.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.9,
+        0.24,
+        0.9
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Gate lintel",
+      "position": [
+        0.0,
+        3.32,
+        -1.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        6.4,
+        0.44,
+        0.68
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Upper plaza",
+      "position": [
+        0.0,
+        0.6,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        10.4,
+        1.2,
+        6.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "East lookout",
+      "position": [
+        6.6,
+        0.6,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.8,
+        1.2,
+        6.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 1",
+      "position": [
+        0.0,
+        0.075,
+        -3.4
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.15,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.162,
+        -3.18
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        0.27,
+        -3.4
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        0.27,
+        -3.4
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 2",
+      "position": [
+        0.0,
+        0.15,
+        -3.88
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.3,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.312,
+        -3.66
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        0.42000002,
+        -3.88
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        0.42000002,
+        -3.88
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 3",
+      "position": [
+        0.0,
+        0.22500001,
+        -4.36
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.45000002,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.462,
+        -4.1400003
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        0.57,
+        -4.36
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        0.57,
+        -4.36
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 4",
+      "position": [
+        0.0,
+        0.3,
+        -4.84
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.6,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.61200005,
+        -4.6200004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        0.72,
+        -4.84
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        0.72,
+        -4.84
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 5",
+      "position": [
+        0.0,
+        0.375,
+        -5.32
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.75,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.762,
+        -5.1000004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        0.87,
+        -5.32
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        0.87,
+        -5.32
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 6",
+      "position": [
+        0.0,
+        0.45000002,
+        -5.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        0.90000004,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        0.91200006,
+        -5.5800004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        1.02,
+        -5.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        1.02,
+        -5.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 7",
+      "position": [
+        0.0,
+        0.52500004,
+        -6.2799997
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        1.0500001,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        1.062,
+        -6.06
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        1.1700001,
+        -6.2799997
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        1.1700001,
+        -6.2799997
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair 8",
+      "position": [
+        0.0,
+        0.6,
+        -6.76
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.4,
+        1.2,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Main stair nosing",
+      "position": [
+        0.0,
+        1.212,
+        -6.5400004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        4.24,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        -2.32,
+        1.32,
+        -6.76
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Stair curb",
+      "position": [
+        2.32,
+        1.32,
+        -6.76
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.24,
+        0.24,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 1",
+      "position": [
+        6.6,
+        0.075,
+        -3.4
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.15,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.162,
+        -3.18
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 2",
+      "position": [
+        6.6,
+        0.15,
+        -3.88
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.3,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.312,
+        -3.66
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 3",
+      "position": [
+        6.6,
+        0.22500001,
+        -4.36
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.45000002,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.462,
+        -4.1400003
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 4",
+      "position": [
+        6.6,
+        0.3,
+        -4.84
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.6,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.61200005,
+        -4.6200004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 5",
+      "position": [
+        6.6,
+        0.375,
+        -5.32
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.75,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.762,
+        -5.1000004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 6",
+      "position": [
+        6.6,
+        0.45000002,
+        -5.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        0.90000004,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        0.91200006,
+        -5.5800004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 7",
+      "position": [
+        6.6,
+        0.52500004,
+        -6.2799997
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        1.0500001,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        1.062,
+        -6.06
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 3
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair 8",
+      "position": [
+        6.6,
+        0.6,
+        -6.76
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.3,
+        1.2,
+        0.48
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Lookout stair nosing",
+      "position": [
+        6.6,
+        1.212,
+        -6.5400004
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        2.16,
+        0.024,
+        0.09
+      ],
+      "material_override": null
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Upper plaza column",
+      "position": [
+        -4.35,
+        1.75,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.56,
+        2.3,
+        0.56
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Upper plaza column capital",
+      "position": [
+        -4.35,
+        2.98,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.84,
+        0.84,
+        0.84
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Upper plaza column",
+      "position": [
+        4.35,
+        1.75,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.56,
+        2.3,
+        0.56
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Upper plaza column capital",
+      "position": [
+        4.35,
+        2.98,
+        -10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.84,
+        0.84,
+        0.84
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Relay beacon pedestal",
+      "position": [
+        0.0,
+        1.47,
+        -12.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        0.54,
+        1.0
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Relay beacon",
+      "position": [
+        0.0,
+        2.12,
+        -12.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.84,
+        0.84,
+        0.84
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "sphere_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.0
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Bunker mound 1",
+      "position": [
+        -5.4,
+        0.48,
+        -2.5
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.8,
+        0.48,
+        0.7
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Bunker mound 2",
+      "position": [
+        5.4,
+        0.48,
+        -2.5
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.8,
+        0.48,
+        0.7
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 0
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Bunker mound 3",
+      "position": [
+        -5.1,
+        0.48,
+        -6.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.8,
+        0.48,
+        0.7
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Bunker mound 4",
+      "position": [
+        5.1,
+        0.48,
+        -6.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.8,
+        0.48,
+        0.7
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp column",
+      "position": [
+        -7.4,
+        1.35,
+        -3.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.36,
+        2.7,
+        0.36
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp",
+      "position": [
+        -7.4,
+        2.85,
+        -3.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.42,
+        0.42,
+        0.42
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "sphere_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.0
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp column",
+      "position": [
+        -7.4,
+        1.35,
+        -15.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.36,
+        2.7,
+        0.36
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp",
+      "position": [
+        -7.4,
+        2.85,
+        -15.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.42,
+        0.42,
+        0.42
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "sphere_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.0
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp column",
+      "position": [
+        7.4,
+        1.35,
+        -3.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.36,
+        2.7,
+        0.36
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 2,
+        "material_id": 4
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp",
+      "position": [
+        7.4,
+        2.85,
+        -3.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.42,
+        0.42,
+        0.42
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "sphere_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.0
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "built_in",
+        "mesh_id": 0,
+        "material_id": 2
+      },
+      "model_group": null,
+      "parent_node": null,
+      "name": "Yard lamp column",
+      "position": [
+        7.4,
+        1.35,
+        -15.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        0.36,
+        2.7,
+        0.36
+      ],
+      "material_override": null,
+      "components": [
+        {
+          "type": "box_collider",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Scitizia/lu.glb",
+        "instance_index": 0
+      },
+      "model_group": 0,
+      "parent_node": null,
+      "name": "Gameplay Character part 0",
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "material_override": null
+    }
+  ],
+  "camera": null,
+  "renderer_settings": null,
+  "environment": null
+}

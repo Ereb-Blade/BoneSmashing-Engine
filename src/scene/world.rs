@@ -1,7 +1,10 @@
 use glam::{Mat4, Vec3};
 
+use crate::core::{MATERIAL_DEFAULT, MaterialId};
 use crate::math::Transform;
-use crate::scene::entity::{ObjectComponent, RenderObject, apply_components};
+use crate::scene::entity::{
+    ObjectComponent, RenderObject, apply_components, validate_component_set,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +28,164 @@ fn validate_components(components: &[ObjectComponent]) -> Result<(), String> {
     }
     for component in components {
         component.validate()?;
+    }
+    validate_component_set(components)
+}
+
+fn append_colliders(
+    colliders: &mut Vec<crate::physics::Collider>,
+    matrix: Mat4,
+    components: &[ObjectComponent],
+    material: MaterialId,
+    entity_name: &str,
+) -> Result<(), String> {
+    let axis_x = matrix.x_axis.truncate();
+    let axis_y = matrix.y_axis.truncate();
+    let axis_z = matrix.z_axis.truncate();
+    for component in components {
+        let collider = match *component {
+            ObjectComponent::BoxCollider {
+                center,
+                half_extents,
+            } => {
+                let center = matrix.transform_point3(Vec3::from_array(center));
+                let local_half_extents = Vec3::from_array(half_extents);
+                let half_extents = Vec3::new(
+                    axis_x.x.abs() * local_half_extents.x
+                        + axis_y.x.abs() * local_half_extents.y
+                        + axis_z.x.abs() * local_half_extents.z,
+                    axis_x.y.abs() * local_half_extents.x
+                        + axis_y.y.abs() * local_half_extents.y
+                        + axis_z.y.abs() * local_half_extents.z,
+                    axis_x.z.abs() * local_half_extents.x
+                        + axis_y.z.abs() * local_half_extents.y
+                        + axis_z.z.abs() * local_half_extents.z,
+                );
+                crate::physics::Collider::aabb(center, half_extents, material)
+            }
+            ObjectComponent::SphereCollider { center, radius } => {
+                let center = matrix.transform_point3(Vec3::from_array(center));
+                let world_radius =
+                    radius * axis_x.length().max(axis_y.length()).max(axis_z.length());
+                crate::physics::Collider::sphere(center, world_radius, material)
+            }
+            ObjectComponent::CapsuleCollider {
+                center,
+                radius,
+                half_height,
+            } => {
+                let center = matrix.transform_point3(Vec3::from_array(center));
+                let vertical_axis = axis_y.normalize_or_zero();
+                if vertical_axis.length_squared() <= f32::EPSILON
+                    || vertical_axis.x.abs() > 1e-4
+                    || vertical_axis.z.abs() > 1e-4
+                {
+                    return Err(format!(
+                        "Capsule collider on '{entity_name}' must stay aligned to world vertical"
+                    ));
+                }
+                let world_radius = radius * axis_x.length().max(axis_z.length());
+                let world_half_height = half_height * axis_y.length();
+                crate::physics::Collider::capsule(center, world_radius, world_half_height, material)
+            }
+            _ => continue,
+        };
+        if !collider.is_valid() {
+            return Err(format!(
+                "Collider on '{entity_name}' has an invalid world transform"
+            ));
+        }
+        colliders.push(collider);
+    }
+    Ok(())
+}
+
+fn step_scene_physics_body(
+    transform: &mut Transform,
+    components: &mut [ObjectComponent],
+    dt: f32,
+    colliders: &[crate::physics::Collider],
+) -> Result<bool, String> {
+    if dt > 1.0 {
+        return Err("PhysicsBody timestep must not exceed one second".to_owned());
+    }
+    let mut capsule = None;
+    let mut body = None;
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            ObjectComponent::CapsuleCollider {
+                center,
+                radius,
+                half_height,
+            } => {
+                if capsule.replace((*center, *radius, *half_height)).is_some() {
+                    return Err("PhysicsBody requires exactly one CapsuleCollider".to_owned());
+                }
+            }
+            ObjectComponent::PhysicsBody {
+                velocity,
+                gravity,
+                grounded,
+            } => {
+                if body.is_some() {
+                    return Err("An entity can have only one PhysicsBody".to_owned());
+                }
+                body = Some((index, *velocity, *gravity, *grounded));
+            }
+            _ => {}
+        }
+    }
+    let (center, radius, capsule_half_height) =
+        capsule.ok_or_else(|| "PhysicsBody requires exactly one CapsuleCollider".to_owned())?;
+    let (body_index, velocity, gravity, grounded) =
+        body.ok_or_else(|| "PhysicsBody component no longer exists".to_owned())?;
+    let total_half_height = radius + capsule_half_height;
+    let center = Vec3::from_array(center);
+    if center.abs().max_element() > 1e-4 {
+        return Err("PhysicsBody capsule must be centered on the entity origin".to_owned());
+    }
+
+    let previous_position = transform.position;
+    let physics_step = crate::physics::step_character(
+        crate::physics::CharacterPhysicsState {
+            feet: previous_position - Vec3::Y * total_half_height,
+            velocity: Vec3::from_array(velocity),
+            grounded,
+        },
+        false,
+        Vec3::from_array(velocity),
+        dt,
+        crate::physics::CharacterPhysicsConfig {
+            jump_speed: 0.0,
+            gravity,
+            height: total_half_height * 2.0,
+            half_width: radius,
+            half_depth: radius,
+            step_height: 0.3,
+            head_skin: 1e-4,
+        },
+        colliders,
+    );
+    transform.position = physics_step.feet + Vec3::Y * total_half_height;
+    components[body_index] = ObjectComponent::PhysicsBody {
+        velocity: physics_step.velocity.to_array(),
+        gravity,
+        grounded: physics_step.grounded,
+    };
+    Ok(previous_position != transform.position
+        || physics_step.velocity.to_array() != velocity
+        || physics_step.grounded != grounded)
+}
+
+pub(crate) fn validate_physics_body_transform(transform: &Transform) -> Result<(), String> {
+    let vertical_axis = transform.rotation * Vec3::Y;
+    if !transform.scale.abs_diff_eq(Vec3::ONE, 1e-4)
+        || vertical_axis.x.abs() > 1e-4
+        || vertical_axis.z.abs() > 1e-4
+    {
+        return Err(
+            "PhysicsBody requires unit scale and a world-vertical capsule orientation".to_owned(),
+        );
     }
     Ok(())
 }
@@ -669,6 +830,17 @@ impl World {
         if !self.can_set_model_group_parent(child, parent) {
             return Err("Model group parent is missing or would create a cycle".to_owned());
         }
+        if parent.is_some()
+            && self
+                .model_group_components(child)
+                .is_some_and(|components| {
+                    components
+                        .iter()
+                        .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
+                })
+        {
+            return Err("PhysicsBody must remain attached to a root scene node".to_owned());
+        }
         let index = *self
             .model_group_indices
             .get(&child)
@@ -874,6 +1046,18 @@ impl World {
     ) -> Result<(), String> {
         validate_components(&components)?;
         let object = self
+            .get_object(id)
+            .ok_or_else(|| "Scene object no longer exists".to_owned())?;
+        let has_physics_body = components
+            .iter()
+            .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
+        if has_physics_body {
+            if object.model_group().is_some() || object.parent_node().is_some() {
+                return Err("PhysicsBody must be attached to a root scene object".to_owned());
+            }
+            validate_physics_body_transform(&object.transform)?;
+        }
+        let object = self
             .get_object_mut(id)
             .ok_or_else(|| "Scene object no longer exists".to_owned())?;
         object.set_components(components);
@@ -887,6 +1071,18 @@ impl World {
         components: Vec<ObjectComponent>,
     ) -> Result<(), String> {
         validate_components(&components)?;
+        let has_physics_body = components
+            .iter()
+            .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
+        if has_physics_body {
+            if self.model_group_parent(id).is_some() {
+                return Err("PhysicsBody must be attached to a root scene node".to_owned());
+            }
+            let group = self
+                .model_group(id)
+                .ok_or_else(|| "Model group no longer exists".to_owned())?;
+            validate_physics_body_transform(&group.transform)?;
+        }
         let group = self
             .model_group_mut(id)
             .ok_or_else(|| "Model group no longer exists".to_owned())?;
@@ -910,6 +1106,79 @@ impl World {
         self.objects.get_mut(index)
     }
 
+    pub fn physics_colliders(&self) -> Result<Vec<crate::physics::Collider>, String> {
+        self.collect_physics_colliders(None, None)
+    }
+
+    pub fn physics_colliders_excluding_group(
+        &self,
+        excluded_group: ModelGroupId,
+    ) -> Result<Vec<crate::physics::Collider>, String> {
+        self.collect_physics_colliders(Some(excluded_group), None)
+    }
+
+    pub fn physics_colliders_excluding_object(
+        &self,
+        excluded_object: ObjectId,
+    ) -> Result<Vec<crate::physics::Collider>, String> {
+        self.collect_physics_colliders(None, Some(excluded_object))
+    }
+
+    fn collect_physics_colliders(
+        &self,
+        excluded_group: Option<ModelGroupId>,
+        excluded_object: Option<ObjectId>,
+    ) -> Result<Vec<crate::physics::Collider>, String> {
+        let is_excluded = |group_id: ModelGroupId| {
+            let mut current = Some(group_id);
+            while let Some(current_id) = current {
+                if Some(current_id) == excluded_group {
+                    return true;
+                }
+                current = self.model_group_parent(current_id);
+            }
+            false
+        };
+        let mut colliders = Vec::new();
+        for &group_id in self.model_group_ids() {
+            if is_excluded(group_id) {
+                continue;
+            }
+            let Some(group) = self.model_group(group_id) else {
+                continue;
+            };
+            append_colliders(
+                &mut colliders,
+                self.model_group_world_matrix(group_id),
+                &group.components,
+                MATERIAL_DEFAULT,
+                &group.name,
+            )?;
+        }
+        for (index, object) in self.objects.iter().enumerate() {
+            let object_id = self.object_ids[index];
+            if Some(object_id) == excluded_object
+                || object
+                    .parent_node()
+                    .or_else(|| object.model_group())
+                    .is_some_and(is_excluded)
+            {
+                continue;
+            }
+            let matrix = self
+                .group_model_matrix_for_id(object_id)
+                .unwrap_or_else(|| object.model_matrix());
+            append_colliders(
+                &mut colliders,
+                matrix,
+                object.components(),
+                object.material_id,
+                &object.name,
+            )?;
+        }
+        Ok(colliders)
+    }
+
     pub fn set_object_parent_node(
         &mut self,
         object_id: ObjectId,
@@ -921,6 +1190,13 @@ impl World {
         let owner = object
             .model_group()
             .ok_or_else(|| "Only model-owned objects can be attached to a node".to_owned())?;
+        if object
+            .components()
+            .iter()
+            .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
+        {
+            return Err("PhysicsBody must be attached to a root scene object".to_owned());
+        }
         if let Some(parent_id) = parent {
             if self.model_group(parent_id).is_none() {
                 return Err("Object parent node does not exist".to_owned());
@@ -1191,28 +1467,99 @@ impl World {
         self.next_model_group_id = self.next_model_group_id.max(sequences.1);
     }
 
-    pub fn update(&mut self, dt: f32) {
+    pub fn update(&mut self, dt: f32) -> Result<(), String> {
         if !dt.is_finite() || dt <= 0.0 {
-            return;
+            return Ok(());
         }
         for index in 0..self.model_group_ids.len() {
             let group_id = self.model_group_ids[index];
+            let has_physics_body =
+                self.model_group_components(group_id)
+                    .is_some_and(|components| {
+                        components.iter().any(|component| {
+                            matches!(component, ObjectComponent::PhysicsBody { .. })
+                        })
+                    });
+            if has_physics_body {
+                if self.model_group_parent(group_id).is_some() {
+                    return Err("PhysicsBody must be attached to a root scene node".to_owned());
+                }
+                let group = self
+                    .model_group(group_id)
+                    .ok_or_else(|| "Physics body model group no longer exists".to_owned())?;
+                validate_physics_body_transform(&group.transform)?;
+            }
             let changed = self
                 .model_group_mut(group_id)
                 .is_some_and(|group| apply_components(&mut group.transform, &group.components, dt));
             if changed {
                 self.mark_group_dirty(group_id);
             }
+            if has_physics_body {
+                let colliders = self.physics_colliders_excluding_group(group_id)?;
+                let changed = self.update_physics_body_group(group_id, dt, &colliders)?;
+                if changed {
+                    self.mark_group_dirty(group_id);
+                }
+            }
         }
         for index in 0..self.object_ids.len() {
             let object_id = self.object_ids[index];
+            let has_physics_body = self.get_object(object_id).is_some_and(|object| {
+                object
+                    .components()
+                    .iter()
+                    .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
+            });
+            if has_physics_body {
+                let object = self
+                    .get_object(object_id)
+                    .ok_or_else(|| "Physics body object no longer exists".to_owned())?;
+                if object.model_group().is_some() || object.parent_node().is_some() {
+                    return Err("PhysicsBody must be attached to a root scene object".to_owned());
+                }
+                validate_physics_body_transform(&object.transform)?;
+            }
             let changed = self
                 .get_object_mut(object_id)
                 .is_some_and(|object| object.update_components(dt));
             if changed {
                 self.mark_object_dirty(object_id);
             }
+            if has_physics_body {
+                let colliders = self.physics_colliders_excluding_object(object_id)?;
+                let changed = self.update_physics_body_object(object_id, dt, &colliders)?;
+                if changed {
+                    self.mark_object_dirty(object_id);
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn update_physics_body_group(
+        &mut self,
+        group_id: ModelGroupId,
+        dt: f32,
+        colliders: &[crate::physics::Collider],
+    ) -> Result<bool, String> {
+        let group = self
+            .model_group_mut(group_id)
+            .ok_or_else(|| "Physics body model group no longer exists".to_owned())?;
+        step_scene_physics_body(&mut group.transform, &mut group.components, dt, colliders)
+    }
+
+    fn update_physics_body_object(
+        &mut self,
+        object_id: ObjectId,
+        dt: f32,
+        colliders: &[crate::physics::Collider],
+    ) -> Result<bool, String> {
+        let object = self
+            .get_object_mut(object_id)
+            .ok_or_else(|| "Physics body object no longer exists".to_owned())?;
+        let (transform, components) = object.physics_body_parts_mut();
+        step_scene_physics_body(transform, components, dt, colliders)
     }
 
     pub fn objects(&self) -> &[RenderObject] {
@@ -1460,6 +1807,136 @@ mod tests {
     }
 
     #[test]
+    fn excluding_a_model_group_removes_its_hierarchy_colliders_only() {
+        let mut world = World::new();
+        let character = world.add_empty_node("Character", Transform::default());
+        world
+            .set_model_group_components(
+                character,
+                vec![ObjectComponent::CapsuleCollider {
+                    center: [0.0, 0.85, 0.0],
+                    radius: 0.35,
+                    half_height: 0.5,
+                }],
+            )
+            .unwrap();
+        let character_node = world.add_empty_node("Character node", Transform::default());
+        world
+            .set_model_group_parent(character_node, Some(character))
+            .unwrap();
+        world
+            .set_model_group_components(
+                character_node,
+                vec![ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5; 3],
+                }],
+            )
+            .unwrap();
+        world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5; 3],
+                },
+            ),
+        );
+
+        assert_eq!(world.physics_colliders().unwrap().len(), 3);
+        assert_eq!(
+            world
+                .physics_colliders_excluding_group(character)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn physics_colliders_follow_object_transform_and_validate_extents() {
+        let mut world = World::new();
+        let object = RenderObject::new(
+            Transform::new(
+                Vec3::new(2.0, 0.0, 0.0),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                Vec3::new(2.0, 1.0, 1.0),
+            ),
+            MeshId(0),
+            MaterialId(0),
+        )
+        .with_component(ObjectComponent::BoxCollider {
+            center: [1.0, 0.0, 0.0],
+            half_extents: [0.5, 1.0, 2.0],
+        })
+        .with_component(ObjectComponent::SphereCollider {
+            center: [0.0; 3],
+            radius: 0.25,
+        })
+        .with_component(ObjectComponent::CapsuleCollider {
+            center: [0.0; 3],
+            radius: 0.25,
+            half_height: 0.5,
+        });
+        world.add_object(object);
+
+        let colliders = world.physics_colliders().unwrap();
+        assert_eq!(colliders.len(), 3);
+        assert!((colliders[0].center - Vec3::new(2.0, 0.0, -2.0)).length() < 1e-5);
+        assert!((colliders[0].half_extents - Vec3::new(2.0, 1.0, 1.0)).length() < 1e-5);
+        assert!(matches!(
+            colliders[1].shape,
+            crate::physics::ColliderShape::Sphere { radius } if (radius - 0.5).abs() < 1e-5
+        ));
+        assert!(matches!(
+            colliders[2].shape,
+            crate::physics::ColliderShape::Capsule {
+                radius,
+                half_height
+            } if (radius - 0.5).abs() < 1e-5 && (half_height - 0.5).abs() < 1e-5
+        ));
+        assert!(
+            ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.0, 1.0, 1.0],
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ObjectComponent::SphereCollider {
+                center: [0.0; 3],
+                radius: 0.0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ObjectComponent::CapsuleCollider {
+                center: [0.0; 3],
+                radius: 0.25,
+                half_height: -0.1,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let mut tilted_world = World::new();
+        tilted_world.add_object(
+            RenderObject::new(
+                Transform::new(Vec3::ZERO, Quat::from_rotation_x(0.1), Vec3::ONE),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::CapsuleCollider {
+                center: [0.0; 3],
+                radius: 0.25,
+                half_height: 0.5,
+            }),
+        );
+        assert!(tilted_world.physics_colliders().is_err());
+    }
+
+    #[test]
     fn test_world_update_animation() {
         let mut world = World::new();
         let obj = RenderObject::new(Transform::default(), MeshId(0), MaterialId(0));
@@ -1479,7 +1956,7 @@ mod tests {
             )
             .unwrap();
         let initial_rotation = world.get_object_mut(cube_id).unwrap().transform.rotation;
-        world.update(0.5);
+        world.update(0.5).unwrap();
         let updated_object = world.get_object(cube_id).unwrap();
         let updated_rotation = updated_object.transform.rotation;
 
@@ -1500,12 +1977,114 @@ mod tests {
             )
             .unwrap();
 
-        world.update(0.5);
+        world.update(0.5).unwrap();
 
         assert_eq!(
             world.model_group(node_id).unwrap().transform.position,
             Vec3::Z
         );
+    }
+
+    #[test]
+    fn physics_body_falls_and_comes_to_rest_on_scene_geometry() {
+        let mut world = World::new();
+        world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(0.0, -1.25, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [5.0, 0.25, 5.0],
+            }),
+        );
+        let body = world.add_object(RenderObject::new(
+            Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                body,
+                vec![
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.35,
+                        half_height: 0.15,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [1.0, 0.0, 0.0],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        for _ in 0..120 {
+            world.update(1.0 / 60.0).unwrap();
+        }
+
+        let object = world.get_object(body).unwrap();
+        assert!((object.transform.position.y + 0.5).abs() < 1e-5);
+        assert!((object.transform.position.x - 2.0).abs() < 1e-4);
+        assert!(matches!(
+            object.components().last(),
+            Some(ObjectComponent::PhysicsBody {
+                grounded: true,
+                velocity: [_, 0.0, _],
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn physics_body_component_updates_empty_hierarchy_nodes() {
+        let mut world = World::new();
+        world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(0.0, -0.25, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [2.0, 0.25, 2.0],
+            }),
+        );
+        let node_id = world.add_empty_node(
+            "Falling node",
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        );
+        world
+            .set_model_group_components(
+                node_id,
+                vec![
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [0.0; 3],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        for _ in 0..120 {
+            world.update(1.0 / 60.0).unwrap();
+        }
+
+        let node = world.model_group(node_id).unwrap();
+        assert!((node.transform.position.y - 0.75).abs() < 1e-5);
+        assert!(matches!(
+            world.model_group_components(node_id).unwrap().last(),
+            Some(ObjectComponent::PhysicsBody { grounded: true, .. })
+        ));
     }
 
     #[test]
@@ -1526,17 +2105,17 @@ mod tests {
             )
             .unwrap();
 
-        world.update(0.25);
+        world.update(0.25).unwrap();
         assert_eq!(
             world.get_object(object_id).unwrap().transform.position,
             Vec3::new(0.5, 0.0, 0.0)
         );
-        world.update(1.0);
+        world.update(1.0).unwrap();
         assert_eq!(
             world.get_object(object_id).unwrap().transform.position,
             Vec3::X
         );
-        world.update(1.0);
+        world.update(1.0).unwrap();
         assert_eq!(
             world.get_object(object_id).unwrap().transform.position,
             Vec3::X
@@ -1551,7 +2130,7 @@ mod tests {
                 }],
             )
             .unwrap();
-        world.update(1.0);
+        world.update(1.0).unwrap();
         assert_eq!(
             world.get_object(object_id).unwrap().transform.position,
             Vec3::X
@@ -1576,7 +2155,7 @@ mod tests {
             )
             .unwrap();
 
-        world.update(5.0);
+        world.update(5.0).unwrap();
 
         assert_eq!(
             world.get_object(object_id).unwrap().transform.position,
@@ -1600,6 +2179,17 @@ mod tests {
             }],
         );
         assert!(result.is_err());
+        assert!(world.get_object(id).unwrap().components().is_empty());
+
+        let body_without_capsule = world.set_object_components(
+            id,
+            vec![ObjectComponent::PhysicsBody {
+                velocity: [0.0; 3],
+                gravity: 9.81,
+                grounded: false,
+            }],
+        );
+        assert!(body_without_capsule.is_err());
         assert!(world.get_object(id).unwrap().components().is_empty());
     }
 

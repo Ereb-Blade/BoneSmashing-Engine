@@ -35,6 +35,33 @@ fn edit_components(
     default_target: [f32; 3],
 ) -> bool {
     let mut changed = false;
+    let capsule_profiles = components
+        .iter()
+        .filter_map(|component| match component {
+            ObjectComponent::CapsuleCollider {
+                center,
+                radius,
+                half_height,
+            } => Some((*center, *radius, *half_height)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let has_body = components
+        .iter()
+        .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
+    let has_kinematic_motion = components.iter().any(|component| {
+        matches!(
+            component,
+            ObjectComponent::Move { .. } | ObjectComponent::MoveTo { .. }
+        )
+    });
+    let can_add_body = !has_body
+        && !has_kinematic_motion
+        && (capsule_profiles.is_empty()
+            || (capsule_profiles.len() == 1
+                && (capsule_profiles[0].0[0]).abs() <= 1e-4
+                && (capsule_profiles[0].0[1]).abs() <= 1e-4
+                && (capsule_profiles[0].0[2]).abs() <= 1e-4));
     ui.menu_button("+ Add component", |ui| {
         if ui.button("Spin").clicked() {
             components.push(ObjectComponent::Spin {
@@ -52,6 +79,50 @@ fn edit_components(
             changed = true;
             ui.close();
         }
+        if ui.button("Box collider").clicked() {
+            components.push(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            });
+            changed = true;
+            ui.close();
+        }
+        if ui.button("Sphere collider").clicked() {
+            components.push(ObjectComponent::SphereCollider {
+                center: [0.0; 3],
+                radius: 0.5,
+            });
+            changed = true;
+            ui.close();
+        }
+        if ui.button("Capsule collider").clicked() {
+            components.push(ObjectComponent::CapsuleCollider {
+                center: [0.0; 3],
+                radius: 0.25,
+                half_height: 0.5,
+            });
+            changed = true;
+            ui.close();
+        }
+        let body_button = ui
+            .add_enabled(can_add_body, egui::Button::new("Physics body"))
+            .on_hover_text("Requires one upright capsule on a root entity with unit scale");
+        if body_button.clicked() {
+            if capsule_profiles.is_empty() {
+                components.push(ObjectComponent::CapsuleCollider {
+                    center: [0.0; 3],
+                    radius: 0.35,
+                    half_height: 0.15,
+                });
+            }
+            components.push(ObjectComponent::PhysicsBody {
+                velocity: [0.0; 3],
+                gravity: 9.81,
+                grounded: false,
+            });
+            changed = true;
+            ui.close();
+        }
     });
 
     let mut remove_index = None;
@@ -62,6 +133,10 @@ fn edit_components(
                     ObjectComponent::Spin { .. } => "Spin",
                     ObjectComponent::Move { .. } => "Move (legacy)",
                     ObjectComponent::MoveTo { .. } => "Move to",
+                    ObjectComponent::BoxCollider { .. } => "Box collider",
+                    ObjectComponent::SphereCollider { .. } => "Sphere collider",
+                    ObjectComponent::CapsuleCollider { .. } => "Capsule collider",
+                    ObjectComponent::PhysicsBody { .. } => "Physics body",
                 };
                 ui.strong(name);
                 if ui.small_button("Remove").clicked() {
@@ -128,6 +203,118 @@ fn edit_components(
                                 .suffix(" units/s"),
                         )
                         .changed();
+                }
+                ObjectComponent::BoxCollider {
+                    center,
+                    half_extents,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Local center");
+                        for value in center {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-100_000.0..=100_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Local half extents");
+                        for value in half_extents {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(0.001..=100_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                }
+                ObjectComponent::SphereCollider { center, radius } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Local center");
+                        for value in center {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-100_000.0..=100_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(radius)
+                                .speed(0.1)
+                                .range(0.001..=100_000.0)
+                                .suffix(" radius"),
+                        )
+                        .changed();
+                }
+                ObjectComponent::CapsuleCollider {
+                    center,
+                    radius,
+                    half_height,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Local center");
+                        for value in center {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-100_000.0..=100_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(radius)
+                                .speed(0.1)
+                                .range(0.001..=100_000.0)
+                                .suffix(" radius"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(half_height)
+                                .speed(0.1)
+                                .range(0.0..=100_000.0)
+                                .suffix(" half height"),
+                        )
+                        .changed();
+                }
+                ObjectComponent::PhysicsBody {
+                    velocity,
+                    gravity,
+                    grounded,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Velocity");
+                        for value in velocity {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(value)
+                                        .speed(0.1)
+                                        .range(-10_000.0..=10_000.0),
+                                )
+                                .changed();
+                        }
+                    });
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(gravity)
+                                .speed(0.1)
+                                .range(0.0..=10_000.0)
+                                .suffix(" gravity"),
+                        )
+                        .changed();
+                    ui.label(if *grounded { "Grounded" } else { "Airborne" });
                 }
             }
         });

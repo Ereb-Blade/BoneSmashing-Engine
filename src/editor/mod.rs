@@ -156,33 +156,65 @@ impl SceneEdit {
                     return Err("Local light names must be edited in the Lights panel".to_owned());
                 }
             },
-            Self::SetTransform(selection, _) => match selection {
-                SceneSelection::Model(id) => {
-                    if world.model_group(*id).is_none() {
-                        return Err("Model group no longer exists".to_owned());
+            Self::SetTransform(selection, transform) => {
+                match selection {
+                    SceneSelection::Model(id) => {
+                        if world.model_group(*id).is_none() {
+                            return Err("Model group no longer exists".to_owned());
+                        }
+                        if world.model_group_components(*id).is_some_and(|components| {
+                            components.iter().any(|component| {
+                                matches!(component, ObjectComponent::PhysicsBody { .. })
+                            })
+                        }) {
+                            crate::scene::world::validate_physics_body_transform(transform)?;
+                        }
+                    }
+                    SceneSelection::Part(id) | SceneSelection::Object(id) => {
+                        let object = world
+                            .get_object(*id)
+                            .ok_or("Scene object no longer exists")?;
+                        if object.components().iter().any(|component| {
+                            matches!(component, ObjectComponent::PhysicsBody { .. })
+                        }) {
+                            crate::scene::world::validate_physics_body_transform(transform)?;
+                        }
+                    }
+                    SceneSelection::Light(_) => {
+                        return Err(
+                            "Local light transforms must be edited in the Lights panel".to_owned()
+                        );
                     }
                 }
-                SceneSelection::Part(id) | SceneSelection::Object(id) => {
-                    if world.get_object(*id).is_none() {
-                        return Err("Scene object no longer exists".to_owned());
-                    }
-                }
-                SceneSelection::Light(_) => {
-                    return Err(
-                        "Local light transforms must be edited in the Lights panel".to_owned()
-                    );
-                }
-            },
+            }
             Self::SetMultipleTransforms(transforms) => {
-                for (object_id, _) in transforms {
-                    if world.get_object(*object_id).is_none() {
-                        return Err("Scene object no longer exists".to_owned());
+                for (object_id, transform) in transforms {
+                    let object = world
+                        .get_object(*object_id)
+                        .ok_or("Scene object no longer exists")?;
+                    if object
+                        .components()
+                        .iter()
+                        .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
+                    {
+                        crate::scene::world::validate_physics_body_transform(transform)?;
                     }
                 }
             }
             Self::ReparentModelGroup(group_id, parent) => {
                 if world.model_group(*group_id).is_none() {
                     return Err("Model group no longer exists".to_owned());
+                }
+                if parent.is_some()
+                    && world
+                        .model_group_components(*group_id)
+                        .is_some_and(|components| {
+                            components.iter().any(|component| {
+                                matches!(component, ObjectComponent::PhysicsBody { .. })
+                            })
+                        })
+                {
+                    return Err("PhysicsBody must remain attached to a root scene node".to_owned());
                 }
                 if world.model_group_parent(*group_id) != *parent {
                     world.validate_reparent_model_group_preserving_world(*group_id, *parent)?;

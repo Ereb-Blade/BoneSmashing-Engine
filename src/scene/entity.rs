@@ -16,6 +16,25 @@ pub enum ObjectComponent {
         target_position: [f32; 3],
         speed: f32,
     },
+    BoxCollider {
+        center: [f32; 3],
+        half_extents: [f32; 3],
+    },
+    SphereCollider {
+        center: [f32; 3],
+        radius: f32,
+    },
+    CapsuleCollider {
+        center: [f32; 3],
+        radius: f32,
+        half_height: f32,
+    },
+    PhysicsBody {
+        velocity: [f32; 3],
+        gravity: f32,
+        #[serde(default)]
+        grounded: bool,
+    },
 }
 
 impl ObjectComponent {
@@ -53,9 +72,107 @@ impl ObjectComponent {
                     return Err("Move component has invalid settings".to_owned());
                 }
             }
+            Self::BoxCollider {
+                center,
+                half_extents,
+            } => {
+                let center = Vec3::from_array(center);
+                let half_extents = Vec3::from_array(half_extents);
+                if !center.is_finite()
+                    || center.abs().max_element() > 100_000.0
+                    || !half_extents.is_finite()
+                    || half_extents.min_element() <= 0.0
+                    || half_extents.max_element() > 100_000.0
+                {
+                    return Err("BoxCollider component has invalid settings".to_owned());
+                }
+            }
+            Self::SphereCollider { center, radius } => {
+                let center = Vec3::from_array(center);
+                if !center.is_finite()
+                    || center.abs().max_element() > 100_000.0
+                    || !radius.is_finite()
+                    || !(0.0..=100_000.0).contains(&radius)
+                    || radius == 0.0
+                {
+                    return Err("SphereCollider component has invalid settings".to_owned());
+                }
+            }
+            Self::CapsuleCollider {
+                center,
+                radius,
+                half_height,
+            } => {
+                let center = Vec3::from_array(center);
+                if !center.is_finite()
+                    || center.abs().max_element() > 100_000.0
+                    || !radius.is_finite()
+                    || !(0.0..=100_000.0).contains(&radius)
+                    || radius == 0.0
+                    || !half_height.is_finite()
+                    || !(0.0..=100_000.0).contains(&half_height)
+                {
+                    return Err("CapsuleCollider component has invalid settings".to_owned());
+                }
+            }
+            Self::PhysicsBody {
+                velocity, gravity, ..
+            } => {
+                let velocity = Vec3::from_array(velocity);
+                if !velocity.is_finite()
+                    || velocity.abs().max_element() > 10_000.0
+                    || !gravity.is_finite()
+                    || !(0.0..=10_000.0).contains(&gravity)
+                {
+                    return Err("PhysicsBody component has invalid settings".to_owned());
+                }
+            }
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_component_set(components: &[ObjectComponent]) -> Result<(), String> {
+    let physics_bodies = components
+        .iter()
+        .filter(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
+        .count();
+    if physics_bodies > 1 {
+        return Err("An entity can have only one PhysicsBody".to_owned());
+    }
+    if physics_bodies == 0 {
+        return Ok(());
+    }
+    if components.iter().any(|component| {
+        matches!(
+            component,
+            ObjectComponent::Spin { .. }
+                | ObjectComponent::Move { .. }
+                | ObjectComponent::MoveTo { .. }
+        )
+    }) {
+        return Err("PhysicsBody cannot be combined with Spin, Move, or MoveTo".to_owned());
+    }
+    let capsules = components
+        .iter()
+        .filter_map(|component| match component {
+            ObjectComponent::CapsuleCollider {
+                center,
+                radius,
+                half_height,
+            } => Some((*center, *radius, *half_height)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if capsules.len() != 1 {
+        return Err("PhysicsBody requires exactly one CapsuleCollider".to_owned());
+    }
+    let (center, _, _) = capsules[0];
+    let center = Vec3::from_array(center);
+    if center.abs().max_element() > 1e-4 {
+        return Err("PhysicsBody capsule must be centered on the entity origin".to_owned());
+    }
+    Ok(())
 }
 
 pub(crate) fn apply_components(
@@ -114,6 +231,10 @@ pub(crate) fn apply_components(
                 }
                 changed = true;
             }
+            ObjectComponent::BoxCollider { .. }
+            | ObjectComponent::SphereCollider { .. }
+            | ObjectComponent::CapsuleCollider { .. }
+            | ObjectComponent::PhysicsBody { .. } => {}
         }
     }
     changed
@@ -166,6 +287,11 @@ impl RenderObject {
         self
     }
 
+    pub(crate) fn with_component(mut self, component: ObjectComponent) -> Self {
+        self.components.push(component);
+        self
+    }
+
     pub fn with_asset_source(mut self, path: PathBuf, instance_index: usize) -> Self {
         self.asset_source = Some(AssetSource {
             path,
@@ -196,6 +322,10 @@ impl RenderObject {
 
     pub fn components(&self) -> &[ObjectComponent] {
         &self.components
+    }
+
+    pub(crate) fn physics_body_parts_mut(&mut self) -> (&mut Transform, &mut [ObjectComponent]) {
+        (&mut self.transform, &mut self.components)
     }
 
     pub(crate) fn set_components(&mut self, components: Vec<ObjectComponent>) {

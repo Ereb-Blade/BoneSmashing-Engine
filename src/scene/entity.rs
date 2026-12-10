@@ -2,7 +2,7 @@ use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ObjectComponent {
     Spin {
@@ -35,26 +35,78 @@ pub enum ObjectComponent {
         #[serde(default)]
         grounded: bool,
     },
+    Trigger,
+    TriggerLightAction {
+        target_light_index: usize,
+        target_light_name: String,
+        #[serde(default)]
+        enabled_on_start: bool,
+        enabled_on_enter: bool,
+        enabled_on_exit: bool,
+    },
+    TriggerObjectAction {
+        target_index: usize,
+        target_name: String,
+        #[serde(default)]
+        target_is_model_group: bool,
+        #[serde(default = "default_object_active")]
+        active_on_start: bool,
+        active_on_enter: bool,
+        active_on_exit: bool,
+    },
+}
+
+fn default_object_active() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComponentKind {
+    Spin,
+    Move,
+    MoveTo,
+    BoxCollider,
+    SphereCollider,
+    CapsuleCollider,
+    PhysicsBody,
+    Trigger,
+    TriggerLightAction,
+    TriggerObjectAction,
 }
 
 impl ObjectComponent {
-    pub fn validate(self) -> Result<(), String> {
+    pub fn kind(&self) -> ComponentKind {
+        match self {
+            Self::Spin { .. } => ComponentKind::Spin,
+            Self::Move { .. } => ComponentKind::Move,
+            Self::MoveTo { .. } => ComponentKind::MoveTo,
+            Self::BoxCollider { .. } => ComponentKind::BoxCollider,
+            Self::SphereCollider { .. } => ComponentKind::SphereCollider,
+            Self::CapsuleCollider { .. } => ComponentKind::CapsuleCollider,
+            Self::PhysicsBody { .. } => ComponentKind::PhysicsBody,
+            Self::Trigger => ComponentKind::Trigger,
+            Self::TriggerLightAction { .. } => ComponentKind::TriggerLightAction,
+            Self::TriggerObjectAction { .. } => ComponentKind::TriggerObjectAction,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Spin {
                 axis,
                 degrees_per_second,
             } => {
-                let axis = glam::Vec3::from_array(axis);
+                let axis = glam::Vec3::from_array(*axis);
                 if !axis.is_finite()
                     || axis.length_squared() <= f32::EPSILON
                     || !degrees_per_second.is_finite()
-                    || !(-3600.0..=3600.0).contains(&degrees_per_second)
+                    || !(-3600.0..=3600.0).contains(degrees_per_second)
                 {
                     return Err("Spin component has invalid settings".to_owned());
                 }
             }
             Self::Move { velocity } => {
-                let velocity = glam::Vec3::from_array(velocity);
+                let velocity = glam::Vec3::from_array(*velocity);
                 if !velocity.is_finite() || velocity.abs().max_element() > 10_000.0 {
                     return Err("Move component has invalid settings".to_owned());
                 }
@@ -63,11 +115,11 @@ impl ObjectComponent {
                 target_position,
                 speed,
             } => {
-                let target_position = Vec3::from_array(target_position);
+                let target_position = Vec3::from_array(*target_position);
                 if !target_position.is_finite()
                     || target_position.abs().max_element() > 100_000.0
                     || !speed.is_finite()
-                    || !(0.0..=10_000.0).contains(&speed)
+                    || !(0.0..=10_000.0).contains(speed)
                 {
                     return Err("Move component has invalid settings".to_owned());
                 }
@@ -76,8 +128,8 @@ impl ObjectComponent {
                 center,
                 half_extents,
             } => {
-                let center = Vec3::from_array(center);
-                let half_extents = Vec3::from_array(half_extents);
+                let center = Vec3::from_array(*center);
+                let half_extents = Vec3::from_array(*half_extents);
                 if !center.is_finite()
                     || center.abs().max_element() > 100_000.0
                     || !half_extents.is_finite()
@@ -88,12 +140,12 @@ impl ObjectComponent {
                 }
             }
             Self::SphereCollider { center, radius } => {
-                let center = Vec3::from_array(center);
+                let center = Vec3::from_array(*center);
                 if !center.is_finite()
                     || center.abs().max_element() > 100_000.0
                     || !radius.is_finite()
-                    || !(0.0..=100_000.0).contains(&radius)
-                    || radius == 0.0
+                    || !(0.0..=100_000.0).contains(radius)
+                    || *radius == 0.0
                 {
                     return Err("SphereCollider component has invalid settings".to_owned());
                 }
@@ -103,14 +155,14 @@ impl ObjectComponent {
                 radius,
                 half_height,
             } => {
-                let center = Vec3::from_array(center);
+                let center = Vec3::from_array(*center);
                 if !center.is_finite()
                     || center.abs().max_element() > 100_000.0
                     || !radius.is_finite()
-                    || !(0.0..=100_000.0).contains(&radius)
-                    || radius == 0.0
+                    || !(0.0..=100_000.0).contains(radius)
+                    || *radius == 0.0
                     || !half_height.is_finite()
-                    || !(0.0..=100_000.0).contains(&half_height)
+                    || !(0.0..=100_000.0).contains(half_height)
                 {
                     return Err("CapsuleCollider component has invalid settings".to_owned());
                 }
@@ -118,13 +170,37 @@ impl ObjectComponent {
             Self::PhysicsBody {
                 velocity, gravity, ..
             } => {
-                let velocity = Vec3::from_array(velocity);
+                let velocity = Vec3::from_array(*velocity);
                 if !velocity.is_finite()
                     || velocity.abs().max_element() > 10_000.0
                     || !gravity.is_finite()
-                    || !(0.0..=10_000.0).contains(&gravity)
+                    || !(0.0..=10_000.0).contains(gravity)
                 {
                     return Err("PhysicsBody component has invalid settings".to_owned());
+                }
+            }
+            Self::Trigger => {}
+            Self::TriggerLightAction {
+                target_light_index: _,
+                target_light_name,
+                enabled_on_start: _,
+                enabled_on_enter: _,
+                enabled_on_exit: _,
+            } => {
+                if target_light_name.trim().is_empty() || target_light_name.len() > 128 {
+                    return Err("TriggerLightAction requires a valid target light name".to_owned());
+                }
+            }
+            Self::TriggerObjectAction {
+                target_index: _,
+                target_name,
+                target_is_model_group: _,
+                active_on_start: _,
+                active_on_enter: _,
+                active_on_exit: _,
+            } => {
+                if target_name.len() > 128 {
+                    return Err("TriggerObjectAction target name is too long".to_owned());
                 }
             }
         }
@@ -182,26 +258,26 @@ pub(crate) fn apply_components(
 ) -> bool {
     let mut changed = false;
     for component in components {
-        match *component {
+        match component {
             ObjectComponent::Spin {
                 axis,
                 degrees_per_second,
             } => {
-                let axis = Vec3::from_array(axis);
+                let axis = Vec3::from_array(*axis);
                 if axis.is_finite()
                     && axis.length_squared() > f32::EPSILON
                     && degrees_per_second.is_finite()
                 {
                     let delta = Quat::from_axis_angle(
                         axis.normalize(),
-                        degrees_per_second.to_radians() * dt,
+                        (*degrees_per_second).to_radians() * dt,
                     );
                     transform.rotation = delta * transform.rotation;
                     changed = true;
                 }
             }
             ObjectComponent::Move { velocity } => {
-                let velocity = Vec3::from_array(velocity);
+                let velocity = Vec3::from_array(*velocity);
                 if velocity.is_finite() {
                     transform.position += velocity * dt;
                     changed = true;
@@ -211,8 +287,8 @@ pub(crate) fn apply_components(
                 target_position,
                 speed,
             } => {
-                let target = Vec3::from_array(target_position);
-                if !target.is_finite() || !speed.is_finite() || speed <= 0.0 {
+                let target = Vec3::from_array(*target_position);
+                if !target.is_finite() || !speed.is_finite() || *speed <= 0.0 {
                     continue;
                 }
                 let offset = target - transform.position;
@@ -220,7 +296,7 @@ pub(crate) fn apply_components(
                 if distance <= f32::EPSILON {
                     continue;
                 }
-                let step = speed * dt;
+                let step = *speed * dt;
                 if !step.is_finite() || step <= 0.0 {
                     continue;
                 }
@@ -234,7 +310,10 @@ pub(crate) fn apply_components(
             ObjectComponent::BoxCollider { .. }
             | ObjectComponent::SphereCollider { .. }
             | ObjectComponent::CapsuleCollider { .. }
-            | ObjectComponent::PhysicsBody { .. } => {}
+            | ObjectComponent::PhysicsBody { .. }
+            | ObjectComponent::Trigger
+            | ObjectComponent::TriggerLightAction { .. }
+            | ObjectComponent::TriggerObjectAction { .. } => {}
         }
     }
     changed

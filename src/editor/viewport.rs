@@ -215,7 +215,7 @@ fn paint_selected_colliders(
     let view_projection = camera.build_view_projection_matrix();
     let painter = ui.painter().with_clip_rect(viewport_rect);
     let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(40, 225, 255));
-    for component in components.iter().copied() {
+    for component in components.iter().cloned() {
         for [start, end] in collider_wireframe_segments(world_matrix, component) {
             if let (Some(start), Some(end)) = (
                 project_to_screen(start, view_projection, screen_rect),

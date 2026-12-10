@@ -16,6 +16,11 @@ pub(super) struct FrameRequests {
     pub(super) redo_requested: bool,
     pub(super) save_requested: bool,
     pub(super) save_current: bool,
+    pub(super) enter_play_mode: bool,
+    pub(super) pause_play_mode: bool,
+    pub(super) resume_play_mode: bool,
+    pub(super) step_play_mode: bool,
+    pub(super) stop_play_mode: bool,
     pub(super) add_local_light: Option<LocalLightKind>,
 }
 
@@ -103,6 +108,42 @@ pub(super) fn camera_forward(camera: &Camera) -> Vec3 {
 
 impl DebugUi {
     pub(super) fn apply_pending_scene_changes(&mut self, frame: &mut FrameUiContext<'_, '_>) {
+        if frame.requests.enter_play_mode {
+            frame.editor_commands.push(EditorCommand::EnterPlayMode);
+        }
+        if frame.requests.pause_play_mode {
+            frame.editor_commands.push(EditorCommand::PausePlayMode);
+        }
+        if frame.requests.resume_play_mode {
+            frame.editor_commands.push(EditorCommand::ResumePlayMode);
+        }
+        if frame.requests.step_play_mode {
+            frame.editor_commands.push(EditorCommand::StepPlayMode);
+        }
+        if frame.requests.stop_play_mode {
+            frame.editor_commands.push(EditorCommand::StopPlayMode);
+        }
+        if frame.engine.simulation_mode() != SimulationMode::Editing {
+            frame.pending = PendingSceneChanges::default();
+            frame.scene_commands.clear();
+            frame.local_lights_after = frame.local_lights_before.clone();
+            frame.selected_scene_item = frame
+                .selected_scene_item
+                .filter(|selection| selection_is_valid(frame.world, *selection));
+            frame.requests.undo_requested = false;
+            frame.requests.redo_requested = false;
+            frame.requests.save_requested = false;
+            frame.requests.save_current = false;
+            frame.requests.pick_scene_to_save = false;
+            frame.requests.pick_scene_to_load = false;
+            frame.requests.pick_asset = false;
+            frame.requests.add_cube = false;
+            frame.requests.add_empty_node = false;
+            frame.requests.duplicate_selection = false;
+            frame.requests.delete_selection = false;
+            frame.requests.add_local_light = None;
+            return;
+        }
         let local_light_collection_change_requested = self.apply_local_light_requests(
             &frame.camera,
             frame.world,
@@ -752,7 +793,8 @@ impl DebugUi {
                 && self.scene_save_request.is_none()
                 && self.scene_load_request.is_none()
                 && self.asset_dialog.is_none()
-                && self.asset_request.is_none();
+                && self.asset_request.is_none()
+                && frame.engine.simulation_mode() == SimulationMode::Editing;
             if frame.requests.save_requested && scene_io_enabled {
                 if self.scene_path.is_empty() {
                     frame.requests.pick_scene_to_save = true;
@@ -905,11 +947,39 @@ impl DebugUi {
                     {
                         requests.delete_selection = true;
                     }
+                    ui.separator();
+                    match engine.simulation_mode() {
+                        SimulationMode::Editing => {
+                            if ui.button("Play").clicked() {
+                                requests.enter_play_mode = true;
+                            }
+                        }
+                        SimulationMode::Playing => {
+                            if ui.button("Pause").clicked() {
+                                requests.pause_play_mode = true;
+                            }
+                            if ui.button("Stop").clicked() {
+                                requests.stop_play_mode = true;
+                            }
+                        }
+                        SimulationMode::Paused => {
+                            if ui.button("Resume").clicked() {
+                                requests.resume_play_mode = true;
+                            }
+                            if ui.button("Step").clicked() {
+                                requests.step_play_mode = true;
+                            }
+                            if ui.button("Stop").clicked() {
+                                requests.stop_play_mode = true;
+                            }
+                        }
+                    }
                     if ui
                         .add_enabled(
                             !renderer_view.environment_is_loading
                                 && !environment_load_queued
-                                && self.environment_dialog.is_none(),
+                                && self.environment_dialog.is_none()
+                                && engine.simulation_mode() == SimulationMode::Editing,
                             egui::Button::new("Load HDR"),
                         )
                         .clicked()
@@ -917,13 +987,34 @@ impl DebugUi {
                         requests.pick_environment = true;
                     }
                     ui.separator();
+                    match engine.simulation_mode() {
+                        SimulationMode::Editing => {}
+                        SimulationMode::Playing => {
+                            ui.label(
+                                egui::RichText::new("PLAY MODE")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(100, 220, 140)),
+                            );
+                        }
+                        SimulationMode::Paused => {
+                            ui.label(
+                                egui::RichText::new("PAUSED")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(255, 200, 90)),
+                            );
+                            ui.label(format!("STEP {} · 1/60s", engine.fixed_step_count()));
+                        }
+                    }
                     for (mode, label) in [
                         (GizmoMode::Move, "Move"),
                         (GizmoMode::Rotate, "Rotate"),
                         (GizmoMode::Scale, "Scale"),
                     ] {
                         if ui
-                            .selectable_label(self.gizmo_mode == mode, label)
+                            .add_enabled(
+                                engine.simulation_mode() == SimulationMode::Editing,
+                                egui::Button::selectable(self.gizmo_mode == mode, label),
+                            )
                             .clicked()
                         {
                             self.gizmo_mode = mode;
@@ -995,10 +1086,15 @@ impl DebugUi {
                     .id_salt("editor-sidebar-content")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if engine.simulation_mode() != SimulationMode::Editing {
+                            ui.weak("Stop Play mode to edit colliders and components.");
+                            ui.disable();
+                        }
                         if self.active_tab == EditorTab::Scene {
                             draw_scene_panel(ScenePanelContext {
                                 ui,
                                 world,
+                                meshes: renderer_view.meshes,
                                 scene_path: &self.scene_path,
                                 scene_dirty: self.scene_dirty,
                                 scene_loading: engine.io_job_status(IoJobKind::SceneLoad)
@@ -1006,6 +1102,7 @@ impl DebugUi {
                                 scene_load_dialog: self.scene_load_dialog.is_some(),
                                 scene_save_dialog: self.scene_save_dialog.is_some(),
                                 scene_status: &self.scene_status,
+                                trigger_event_log: &self.trigger_event_log,
                                 asset_path: &self.asset_path,
                                 asset_dialog: self.asset_dialog.is_some(),
                                 asset_import: engine.io_job_status(IoJobKind::AssetImport)
@@ -1096,20 +1193,26 @@ impl DebugUi {
                 self.viewport_rect = Some(viewport_rect);
                 let had_gizmo_drag = self.gizmo_drag.is_some();
                 let had_multi_drag = self.multi_drag.is_some();
-                pending.gizmo_scene_edit = paint_scene_gizmo(
-                    ui,
-                    viewport_rect,
-                    context.screen_rect(),
-                    camera,
-                    world,
-                    &mut local_lights_after,
-                    &mut selected_scene_item,
-                    &mut self.multi_selection,
-                    &mut self.marquee_selection,
-                    &mut self.multi_drag,
-                    self.gizmo_mode,
-                    &mut self.gizmo_drag,
-                );
+                if frame.engine.simulation_mode() == SimulationMode::Editing {
+                    pending.gizmo_scene_edit = paint_scene_gizmo(
+                        ui,
+                        viewport_rect,
+                        context.screen_rect(),
+                        camera,
+                        world,
+                        &mut local_lights_after,
+                        &mut selected_scene_item,
+                        &mut self.multi_selection,
+                        &mut self.marquee_selection,
+                        &mut self.multi_drag,
+                        self.gizmo_mode,
+                        &mut self.gizmo_drag,
+                    );
+                } else {
+                    self.gizmo_drag = None;
+                    self.multi_drag = None;
+                    self.marquee_selection = None;
+                }
                 if !had_gizmo_drag && self.gizmo_drag.is_some() {
                     self.history
                         .record_gizmo_start(world, selected_scene_item, render_state);

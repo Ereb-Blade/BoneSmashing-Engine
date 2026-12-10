@@ -13,7 +13,7 @@ fn migrate_components(components: &[ObjectComponent], position: [f32; 3]) -> Vec
                 target_position: position,
                 speed: 1.0,
             },
-            component => *component,
+            component => component.clone(),
         })
         .collect()
 }

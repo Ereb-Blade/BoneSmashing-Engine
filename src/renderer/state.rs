@@ -80,7 +80,7 @@ fn build_light_uniform(settings: RendererSettings, world: &World) -> LightUnifor
     let mut lights = [LocalLightUniform::default(); MAX_LOCAL_LIGHTS];
     let mut light_count = 0_u32;
     for (index, light) in world.local_lights().iter().enumerate() {
-        if !light.enabled {
+        if !world.is_local_light_active(index) {
             continue;
         }
         debug_assert!((light_count as usize) < MAX_LOCAL_LIGHTS);
@@ -161,7 +161,13 @@ fn estimated_screen_coverage_percent(camera: &Camera, meshes: &[Mesh], world: &W
     .normalize_or_zero();
     let view_projection = camera.build_view_projection_matrix();
     let mut rectangles = Vec::new();
-    for object in world.objects() {
+    for (index, object) in world.objects().iter().enumerate() {
+        if world
+            .object_id_at(index)
+            .is_some_and(|id| !world.is_object_active(id))
+        {
+            continue;
+        }
         if object.asset_source().is_none() {
             continue;
         }
@@ -983,6 +989,7 @@ impl Renderer {
     pub(crate) fn editor_snapshot(&self) -> RendererEditorSnapshot<'_> {
         RendererEditorSnapshot {
             supported_msaa_samples: self.supported_msaa_samples(),
+            meshes: &self.meshes,
             environment_name: self.environment_name(),
             environment_mip_count: self.environment_mip_count(),
             environment_is_loading: self.environment_is_loading(),

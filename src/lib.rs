@@ -13,13 +13,13 @@ pub mod render_settings;
 pub mod renderer;
 pub mod scene;
 
-pub use engine::EngineIoJobStatus;
+pub use engine::{EngineIoJobStatus, SimulationMode};
 pub use io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobResult};
 
 pub use asset::ParsedAsset;
 pub use camera::Camera;
 pub use engine::Engine;
 pub use scene::{
-    LoadedScene, ModelAnimationPlayback, ObjectComponent, ObjectId, RenderObject, SceneFile,
-    Transform, World,
+    ComponentKind, LoadedScene, ModelAnimationPlayback, ObjectComponent, ObjectId, RaycastEntity,
+    RenderObject, SceneFile, Transform, World, WorldEvent, WorldRaycastHit,
 };

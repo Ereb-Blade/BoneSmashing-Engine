@@ -42,6 +42,13 @@ pub enum EngineIoJobStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimulationMode {
+    Editing,
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AnimationSampleState {
     clip_index: usize,
     time_bits: u32,
@@ -66,6 +73,7 @@ fn animation_sample_state(playback: ModelAnimationPlayback) -> AnimationSampleSt
 pub struct Engine {
     world: World,
     camera: Camera,
+    simulation_mode: SimulationMode,
     frame_simulation: Option<Box<dyn FrameSimulation>>,
     frame_simulation_target: Option<Vec3>,
     io_jobs: IoJobQueue,
@@ -74,6 +82,7 @@ pub struct Engine {
     animated_instances: Vec<GltfPrimitiveInstance>,
     animated_node_transforms: Vec<(usize, Transform)>,
     update_accumulator: f64,
+    fixed_step_count: u64,
 }
 
 impl Engine {
@@ -81,6 +90,7 @@ impl Engine {
         Self {
             world,
             camera,
+            simulation_mode: SimulationMode::Editing,
             frame_simulation: None,
             frame_simulation_target: None,
             io_jobs: IoJobQueue::default(),
@@ -89,6 +99,7 @@ impl Engine {
             animated_instances: Vec::new(),
             animated_node_transforms: Vec::new(),
             update_accumulator: 0.0,
+            fixed_step_count: 0,
         }
     }
 
@@ -100,15 +111,72 @@ impl Engine {
         &mut self.world
     }
 
+    pub fn drain_world_events(&mut self) -> Vec<crate::scene::WorldEvent> {
+        self.world.drain_events()
+    }
+
     pub fn replace_world(&mut self, world: World) {
         let id_sequences = self.world.id_sequences();
         self.world = world;
+        self.world.drain_events();
         self.world.preserve_id_sequences(id_sequences);
         self.update_accumulator = 0.0;
         self.frame_simulation_target = None;
         self.sampled_animations.clear();
         self.animated_instances.clear();
         self.animated_node_transforms.clear();
+    }
+
+    pub fn simulation_mode(&self) -> SimulationMode {
+        self.simulation_mode
+    }
+
+    pub fn enter_play_mode(&mut self) {
+        self.simulation_mode = SimulationMode::Playing;
+        self.update_accumulator = 0.0;
+        self.fixed_step_count = 0;
+    }
+
+    pub fn pause(&mut self) {
+        if self.simulation_mode == SimulationMode::Playing {
+            self.simulation_mode = SimulationMode::Paused;
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.simulation_mode == SimulationMode::Paused {
+            self.simulation_mode = SimulationMode::Playing;
+        }
+    }
+
+    pub fn stop_play_mode(&mut self) {
+        self.simulation_mode = SimulationMode::Editing;
+        self.update_accumulator = 0.0;
+        self.frame_simulation_target = None;
+    }
+
+    pub fn step_simulation(&mut self, input: &Input) {
+        if self.simulation_mode != SimulationMode::Paused {
+            return;
+        }
+        self.step_fixed_update(FIXED_UPDATE_STEP as f32, input);
+        self.fixed_step_count = self.fixed_step_count.saturating_add(1);
+    }
+
+    pub fn fixed_step_count(&self) -> u64 {
+        self.fixed_step_count
+    }
+
+    fn step_fixed_update(&mut self, dt: f32, input: &Input) {
+        if let Err(error) = self.world.update(dt) {
+            eprintln!("Не удалось обновить физическое тело сцены: {error}");
+        }
+        self.frame_simulation_target = self
+            .frame_simulation
+            .as_mut()
+            .and_then(|simulation| simulation.update(&mut self.world, input, dt));
+        self.advance_animations(dt);
+        self.update_gltf_animations();
     }
 
     pub fn set_frame_simulation(&mut self, simulation: Box<dyn FrameSimulation>) {
@@ -119,6 +187,10 @@ impl Engine {
     pub fn clear_frame_simulation(&mut self) {
         self.frame_simulation = None;
         self.frame_simulation_target = None;
+    }
+
+    pub fn has_frame_simulation(&self) -> bool {
+        self.frame_simulation.is_some()
     }
 
     pub fn handle_frame_action(&mut self, action: GameplayAction) {
@@ -491,6 +563,9 @@ impl Engine {
         }
         let group_ids = self.world.model_group_ids().to_vec();
         for group_id in group_ids {
+            if !self.world.is_model_group_active(group_id) {
+                continue;
+            }
             let Some(group) = self.world.model_group_mut(group_id) else {
                 continue;
             };
@@ -508,6 +583,9 @@ impl Engine {
     }
 
     pub fn tick_with_input(&mut self, dt: f32, input: &Input) {
+        if self.simulation_mode != SimulationMode::Playing {
+            return;
+        }
         let mut fixed_updates = 0;
         if dt.is_finite() && dt > 0.0 {
             self.update_accumulator += f64::from(dt).min(MAX_FRAME_DELTA);
@@ -535,6 +613,9 @@ impl Engine {
             .retain(|group_id, _| self.world.model_group(*group_id).is_some());
         let group_ids = self.world.model_group_ids().to_vec();
         for group_id in group_ids {
+            if !self.world.is_model_group_active(group_id) {
+                continue;
+            }
             let Some((path, clip_index, time, transition, animation_state, should_sample)) = ({
                 let Some(group) = self.world.model_group_mut(group_id) else {
                     continue;
@@ -805,6 +886,7 @@ mod tests {
     use super::*;
     use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
     use crate::renderer::assets::{LoadedObjInstance, LoadedObjModel};
+    use glam::Quat;
 
     #[derive(Default)]
     struct TestFrameSimulation {
@@ -843,13 +925,109 @@ mod tests {
     fn engine_owns_frame_simulation_lifecycle() {
         let mut engine = test_engine();
         engine.set_frame_simulation(Box::new(TestFrameSimulation::default()));
+        assert!(engine.has_frame_simulation());
         engine.handle_frame_action(GameplayAction::Jump);
+        engine.enter_play_mode();
         engine.tick_with_input(1.0 / 60.0, &Input::new());
         engine.update_frame_simulation_camera(&Input::new());
 
         assert_eq!(engine.camera().eye, Vec3::new(1.0, 2.0, 3.0));
         engine.clear_frame_simulation();
+    }
+
+    #[test]
+    fn simulation_modes_pause_and_step_fixed_updates() {
+        let mut engine = test_engine();
+        engine.set_frame_simulation(Box::new(TestFrameSimulation::default()));
+
+        assert_eq!(engine.simulation_mode(), SimulationMode::Editing);
+        engine.enter_play_mode();
+        assert_eq!(engine.simulation_mode(), SimulationMode::Playing);
+        engine.pause();
+        assert_eq!(engine.simulation_mode(), SimulationMode::Paused);
+
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        assert_eq!(engine.camera().eye, Vec3::new(0.0, 2.0, 6.0));
+
+        engine.step_simulation(&Input::new());
+        engine.update_frame_simulation_camera(&Input::new());
+        assert_eq!(engine.camera().eye, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(engine.fixed_step_count(), 1);
+
+        engine.resume();
+        assert_eq!(engine.simulation_mode(), SimulationMode::Playing);
+        engine.stop_play_mode();
+        assert_eq!(engine.simulation_mode(), SimulationMode::Editing);
         assert_eq!(engine.frame_simulation_target, None);
+    }
+
+    #[test]
+    fn ecs_components_only_update_in_play_mode() {
+        let mut engine = test_engine();
+        let object = engine.world_mut().add_object(
+            RenderObject::new(
+                crate::math::Transform::default(),
+                MESH_CUBE,
+                crate::core::MATERIAL_DEFAULT,
+            )
+            .with_component(crate::scene::ObjectComponent::Spin {
+                axis: [0.0, 1.0, 0.0],
+                degrees_per_second: 60.0,
+            }),
+        );
+
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        assert_eq!(
+            engine
+                .world()
+                .get_object(object)
+                .unwrap()
+                .transform
+                .rotation,
+            Quat::IDENTITY
+        );
+
+        engine.enter_play_mode();
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        assert_ne!(
+            engine
+                .world()
+                .get_object(object)
+                .unwrap()
+                .transform
+                .rotation,
+            Quat::IDENTITY
+        );
+
+        let played_rotation = engine
+            .world()
+            .get_object(object)
+            .unwrap()
+            .transform
+            .rotation;
+        engine.pause();
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        assert_eq!(
+            engine
+                .world()
+                .get_object(object)
+                .unwrap()
+                .transform
+                .rotation,
+            played_rotation
+        );
+
+        engine.stop_play_mode();
+        engine.tick_with_input(1.0 / 60.0, &Input::new());
+        assert_eq!(
+            engine
+                .world()
+                .get_object(object)
+                .unwrap()
+                .transform
+                .rotation,
+            played_rotation
+        );
     }
 
     #[test]
@@ -1025,6 +1203,7 @@ mod tests {
         });
         let mut engine = Engine::new(world, test_engine().camera);
 
+        engine.enter_play_mode();
         engine.tick(0.1);
 
         let animation_time = engine
@@ -1064,7 +1243,9 @@ mod tests {
                     }],
                 )
                 .unwrap();
-            (Engine::new(world, test_engine().camera), object_id)
+            let mut engine = Engine::new(world, test_engine().camera);
+            engine.enter_play_mode();
+            (engine, object_id)
         }
 
         let (mut sixty_fps, sixty_fps_object) = engine_with_moving_object();
@@ -1111,6 +1292,7 @@ mod tests {
             .unwrap();
         let mut engine = Engine::new(world, test_engine().camera);
 
+        engine.enter_play_mode();
         engine.tick(1.0);
 
         let position = engine

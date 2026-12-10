@@ -1,5 +1,7 @@
 use crate::math::Transform;
+use crate::renderer::mesh::Mesh;
 use crate::scene::{ModelGroupId, ObjectComponent, ObjectId, World};
+use glam::{Mat4, Vec3};
 use std::{collections::HashMap, path::Path};
 
 use super::super::{
@@ -9,12 +11,14 @@ use super::super::{
 pub(in crate::editor) struct ScenePanelContext<'a> {
     pub(in crate::editor) ui: &'a mut egui::Ui,
     pub(in crate::editor) world: &'a World,
+    pub(in crate::editor) meshes: &'a [Mesh],
     pub(in crate::editor) scene_path: &'a str,
     pub(in crate::editor) scene_dirty: bool,
     pub(in crate::editor) scene_loading: bool,
     pub(in crate::editor) scene_load_dialog: bool,
     pub(in crate::editor) scene_save_dialog: bool,
     pub(in crate::editor) scene_status: &'a Option<Result<String, String>>,
+    pub(in crate::editor) trigger_event_log: &'a [String],
     pub(in crate::editor) asset_path: &'a str,
     pub(in crate::editor) asset_dialog: bool,
     pub(in crate::editor) asset_import: bool,
@@ -29,12 +33,122 @@ pub(in crate::editor) struct ScenePanelContext<'a> {
     pub(in crate::editor) component_change: &'a mut Option<(ComponentTarget, Vec<ObjectComponent>)>,
 }
 
+fn fit_box_to_bounds(parts: impl IntoIterator<Item = (Vec3, Vec3, Mat4)>) -> Option<(Vec3, Vec3)> {
+    let mut bounds_min = Vec3::splat(f32::MAX);
+    let mut bounds_max = Vec3::splat(f32::MIN);
+    let mut found_part = false;
+
+    for (local_min, local_max, transform) in parts {
+        if !local_min.is_finite()
+            || !local_max.is_finite()
+            || !transform
+                .to_cols_array()
+                .iter()
+                .all(|value| value.is_finite())
+        {
+            return None;
+        }
+        for x in [local_min.x, local_max.x] {
+            for y in [local_min.y, local_max.y] {
+                for z in [local_min.z, local_max.z] {
+                    let point = transform.transform_point3(Vec3::new(x, y, z));
+                    if !point.is_finite() {
+                        return None;
+                    }
+                    bounds_min = bounds_min.min(point);
+                    bounds_max = bounds_max.max(point);
+                }
+            }
+        }
+        found_part = true;
+    }
+
+    if !found_part {
+        return None;
+    }
+    let half_extents = ((bounds_max - bounds_min) * 0.5).max(Vec3::splat(0.001));
+    Some(((bounds_min + bounds_max) * 0.5, half_extents))
+}
+
+fn fitted_box_collider(
+    world: &World,
+    meshes: &[Mesh],
+    current_object: Option<ObjectId>,
+    current_model_group: Option<ModelGroupId>,
+) -> Option<(Vec3, Vec3)> {
+    if let Some(object_id) = current_object {
+        let object = world.get_object(object_id)?;
+        let mesh = meshes.get(object.mesh_id.0)?;
+        if mesh.num_indices == 0 {
+            return None;
+        }
+        return fit_box_to_bounds([(mesh.bounds_min, mesh.bounds_max, Mat4::IDENTITY)]);
+    }
+
+    let group_id = current_model_group?;
+    let group = world.model_group(group_id)?;
+    let group_matrix = world.model_group_world_matrix(group_id);
+    let determinant = group_matrix.determinant();
+    if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {
+        return None;
+    }
+    let group_inverse = group_matrix.inverse();
+    let mut parts = Vec::new();
+    for object_id in &group.objects {
+        let object = world.get_object(*object_id)?;
+        let mesh = meshes.get(object.mesh_id.0)?;
+        if mesh.num_indices == 0 {
+            continue;
+        }
+        let object_matrix = world.group_model_matrix_for_id(*object_id)?;
+        parts.push((
+            mesh.bounds_min,
+            mesh.bounds_max,
+            group_inverse * object_matrix,
+        ));
+    }
+    fit_box_to_bounds(parts)
+}
+
 fn edit_components(
     ui: &mut egui::Ui,
+    world: &World,
+    meshes: &[Mesh],
+    current_object: Option<ObjectId>,
+    current_model_group: Option<ModelGroupId>,
     components: &mut Vec<ObjectComponent>,
     default_target: [f32; 3],
 ) -> bool {
     let mut changed = false;
+    let target_objects = world
+        .standalone_objects()
+        .iter()
+        .filter(|id| Some(**id) != current_object)
+        .filter_map(|id| {
+            let object_index = world.object_index(*id)?;
+            let object = world.get_object(*id)?;
+            let display_name = if object.name.trim().is_empty() {
+                format!("Object {}", object_index + 1)
+            } else {
+                object.name.clone()
+            };
+            Some((object_index, object.name.clone(), display_name))
+        })
+        .collect::<Vec<_>>();
+    let target_model_groups = world
+        .model_group_ids()
+        .iter()
+        .filter(|id| world.model_group_parent(**id).is_none())
+        .filter(|id| {
+            !current_model_group
+                .is_some_and(|owner| world.is_model_group_descendant_of(owner, **id))
+        })
+        .filter_map(|id| {
+            let group = world.model_group(*id)?;
+            group.source_path.as_ref()?;
+            Some((world.model_group_index(*id)?, group.name.clone()))
+        })
+        .collect::<Vec<_>>();
     let capsule_profiles = components
         .iter()
         .filter_map(|component| match component {
@@ -80,9 +194,12 @@ fn edit_components(
             ui.close();
         }
         if ui.button("Box collider").clicked() {
+            let (center, half_extents) =
+                fitted_box_collider(world, meshes, current_object, current_model_group)
+                    .unwrap_or((Vec3::ZERO, Vec3::splat(0.5)));
             components.push(ObjectComponent::BoxCollider {
-                center: [0.0; 3],
-                half_extents: [0.5; 3],
+                center: center.to_array(),
+                half_extents: half_extents.to_array(),
             });
             changed = true;
             ui.close();
@@ -100,6 +217,62 @@ fn edit_components(
                 center: [0.0; 3],
                 radius: 0.25,
                 half_height: 0.5,
+            });
+            changed = true;
+            ui.close();
+        }
+        if ui.button("Trigger").clicked() {
+            components.push(ObjectComponent::Trigger);
+            changed = true;
+            ui.close();
+        }
+        let action_enabled = !world.local_lights().is_empty();
+        if ui
+            .add_enabled(action_enabled, egui::Button::new("Trigger light action"))
+            .on_disabled_hover_text("Add a local light to the scene first")
+            .clicked()
+        {
+            let (target_light_index, target_light_name) = world
+                .local_lights()
+                .first()
+                .map(|light| (0, light.name.clone()))
+                .unwrap_or_default();
+            components.push(ObjectComponent::TriggerLightAction {
+                target_light_index,
+                target_light_name,
+                enabled_on_start: false,
+                enabled_on_enter: true,
+                enabled_on_exit: false,
+            });
+            changed = true;
+            ui.close();
+        }
+        let object_action_enabled = !target_objects.is_empty() || !target_model_groups.is_empty();
+        if ui
+            .add_enabled(
+                object_action_enabled,
+                egui::Button::new("Trigger object action"),
+            )
+            .on_disabled_hover_text("Add another object or import a model first")
+            .clicked()
+        {
+            let default_target = target_objects
+                .first()
+                .map(|(index, name, _)| (*index, name.clone(), false))
+                .or_else(|| {
+                    target_model_groups
+                        .first()
+                        .map(|(index, name)| (*index, name.clone(), true))
+                })
+                .unwrap_or_default();
+            let (target_index, target_name, target_is_model_group) = default_target;
+            components.push(ObjectComponent::TriggerObjectAction {
+                target_index,
+                target_name,
+                target_is_model_group,
+                active_on_start: true,
+                active_on_enter: false,
+                active_on_exit: true,
             });
             changed = true;
             ui.close();
@@ -137,6 +310,9 @@ fn edit_components(
                     ObjectComponent::SphereCollider { .. } => "Sphere collider",
                     ObjectComponent::CapsuleCollider { .. } => "Capsule collider",
                     ObjectComponent::PhysicsBody { .. } => "Physics body",
+                    ObjectComponent::Trigger => "Trigger",
+                    ObjectComponent::TriggerLightAction { .. } => "Trigger light action",
+                    ObjectComponent::TriggerObjectAction { .. } => "Trigger object action",
                 };
                 ui.strong(name);
                 if ui.small_button("Remove").clicked() {
@@ -208,6 +384,20 @@ fn edit_components(
                     center,
                     half_extents,
                 } => {
+                    if ui.small_button("Fit to model").clicked() {
+                        if let Some((fitted_center, fitted_half_extents)) =
+                            fitted_box_collider(world, meshes, current_object, current_model_group)
+                        {
+                            *center = fitted_center.to_array();
+                            *half_extents = fitted_half_extents.to_array();
+                            changed = true;
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                "No mesh bounds available to fit this collider",
+                            );
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Local center");
                         for value in center {
@@ -316,6 +506,156 @@ fn edit_components(
                         .changed();
                     ui.label(if *grounded { "Grounded" } else { "Airborne" });
                 }
+                ObjectComponent::Trigger => {
+                    ui.label("Needs a collider on this entity and another collider to overlap");
+                }
+                ObjectComponent::TriggerLightAction {
+                    target_light_index,
+                    target_light_name,
+                    enabled_on_start,
+                    enabled_on_enter,
+                    enabled_on_exit,
+                } => {
+                    ui.label("Needs Trigger + collider on this entity");
+                    let selected_light = world
+                        .local_lights()
+                        .get(*target_light_index)
+                        .filter(|light| light.name == *target_light_name)
+                        .map(|light| format!("{} · {}", *target_light_index + 1, light.name))
+                        .or_else(|| {
+                            let mut matches = world
+                                .local_lights()
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, light)| light.name == *target_light_name);
+                            let (light_index, light) = matches.next()?;
+                            matches
+                                .next()
+                                .is_none()
+                                .then(|| format!("{} · {}", light_index + 1, light.name))
+                        })
+                        .unwrap_or_else(|| "Missing light".to_owned());
+                    egui::ComboBox::from_id_salt(("trigger-light", index))
+                        .selected_text(selected_light.as_str())
+                        .show_ui(ui, |ui| {
+                            for (light_index, light) in world.local_lights().iter().enumerate() {
+                                let label = format!("{} · {}", light_index + 1, light.name);
+                                if ui
+                                    .selectable_value(target_light_index, light_index, label)
+                                    .clicked()
+                                {
+                                    *target_light_name = light.name.clone();
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if selected_light == "Missing light" {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            "Light missing or renamed — select a replacement",
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(enabled_on_start, "Light enabled at Play start")
+                        .changed();
+                    changed |= ui
+                        .checkbox(enabled_on_enter, "Light enabled on enter")
+                        .changed();
+                    changed |= ui
+                        .checkbox(enabled_on_exit, "Light enabled on exit")
+                        .changed();
+                }
+                ObjectComponent::TriggerObjectAction {
+                    target_index,
+                    target_name,
+                    target_is_model_group,
+                    active_on_start,
+                    active_on_enter,
+                    active_on_exit,
+                } => {
+                    ui.label("Needs Trigger + collider on this entity");
+                    let selected_target = if *target_is_model_group {
+                        target_model_groups
+                            .iter()
+                            .find(|(group_index, name)| {
+                                group_index == target_index && name == target_name
+                            })
+                            .map(|(group_index, name)| {
+                                format!("Model {} · {}", group_index + 1, name)
+                            })
+                            .or_else(|| {
+                                let mut matching = target_model_groups
+                                    .iter()
+                                    .filter(|(_, name)| name == target_name);
+                                let (group_index, name) = matching.next()?;
+                                matching
+                                    .next()
+                                    .is_none()
+                                    .then(|| format!("Model {} · {}", group_index + 1, name))
+                            })
+                    } else {
+                        target_objects
+                            .iter()
+                            .find(|(object_index, name, _)| {
+                                object_index == target_index && name == target_name
+                            })
+                            .map(|(object_index, _, display_name)| {
+                                format!("Object {} · {}", object_index + 1, display_name)
+                            })
+                            .or_else(|| {
+                                let mut matching = target_objects
+                                    .iter()
+                                    .filter(|(_, name, _)| name == target_name);
+                                let (object_index, _, display_name) = matching.next()?;
+                                matching.next().is_none().then(|| {
+                                    format!("Object {} · {}", object_index + 1, display_name)
+                                })
+                            })
+                    }
+                    .unwrap_or_else(|| "Missing target".to_owned());
+                    egui::ComboBox::from_id_salt(("trigger-object", index))
+                        .selected_text(selected_target.as_str())
+                        .show_ui(ui, |ui| {
+                            for (object_index, object_name, display_name) in &target_objects {
+                                let label =
+                                    format!("Object {} · {}", object_index + 1, display_name);
+                                if ui
+                                    .selectable_value(target_index, *object_index, label)
+                                    .clicked()
+                                {
+                                    *target_name = object_name.clone();
+                                    *target_is_model_group = false;
+                                    changed = true;
+                                }
+                            }
+                            for (group_index, group_name) in &target_model_groups {
+                                let label = format!("Model {} · {}", group_index + 1, group_name);
+                                if ui
+                                    .selectable_value(target_index, *group_index, label)
+                                    .clicked()
+                                {
+                                    *target_name = group_name.clone();
+                                    *target_is_model_group = true;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if selected_target == "Missing target" {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            "Target missing or renamed — select a replacement",
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(active_on_start, "Object active at Play start")
+                        .changed();
+                    changed |= ui
+                        .checkbox(active_on_enter, "Object active on enter")
+                        .changed();
+                    changed |= ui
+                        .checkbox(active_on_exit, "Object active on exit")
+                        .changed();
+                }
             }
         });
     }
@@ -330,12 +670,14 @@ fn edit_components(
 pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
     let ui = panel.ui;
     let world = panel.world;
+    let meshes = panel.meshes;
     let scene_path = panel.scene_path;
     let scene_dirty = panel.scene_dirty;
     let scene_loading = panel.scene_loading;
     let scene_load_dialog = panel.scene_load_dialog;
     let scene_save_dialog = panel.scene_save_dialog;
     let scene_status = panel.scene_status;
+    let trigger_event_log = panel.trigger_event_log;
     let asset_path = panel.asset_path;
     let asset_dialog = panel.asset_dialog;
     let asset_import = panel.asset_import;
@@ -382,6 +724,20 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
                     Err(message) => {
                         ui.colored_label(egui::Color32::LIGHT_RED, message);
                     }
+                }
+            }
+            if !trigger_event_log.is_empty() {
+                ui.separator();
+                ui.small("Trigger events");
+                for message in trigger_event_log {
+                    let color = if message.contains("ENTER") {
+                        egui::Color32::LIGHT_GREEN
+                    } else if message.contains("EXIT") {
+                        egui::Color32::from_rgb(255, 180, 100)
+                    } else {
+                        egui::Color32::LIGHT_BLUE
+                    };
+                    ui.colored_label(color, message);
                 }
             }
             if !asset_path.is_empty() {
@@ -587,6 +943,10 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
                                     .to_vec();
                                 if edit_components(
                                     ui,
+                                    world,
+                                    meshes,
+                                    None,
+                                    Some(group_id),
                                     &mut components,
                                     group.transform.position.to_array(),
                                 ) {
@@ -615,6 +975,12 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
                                 let mut components = object.components().to_vec();
                                 if edit_components(
                                     ui,
+                                    world,
+                                    meshes,
+                                    Some(object_id),
+                                    world.get_object(object_id).and_then(|object| {
+                                        object.model_group().or(object.parent_node())
+                                    }),
                                     &mut components,
                                     object.transform.position.to_array(),
                                 ) {
@@ -643,4 +1009,46 @@ pub(in crate::editor) fn draw_scene_panel(panel: ScenePanelContext<'_>) {
     *panel.name_change = name_change;
     *panel.transform_change = transform_change;
     *panel.component_change = component_change;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_box_to_bounds;
+    use glam::{Mat4, Quat, Vec3};
+
+    #[test]
+    fn fit_box_to_bounds_combines_transformed_model_parts() {
+        let fitted = fit_box_to_bounds([
+            (
+                Vec3::new(-1.0, 0.0, -0.5),
+                Vec3::new(1.0, 2.0, 0.5),
+                Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            ),
+            (
+                Vec3::ZERO,
+                Vec3::new(1.0, 2.0, 1.0),
+                Mat4::from_rotation_translation(
+                    Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                    Vec3::ZERO,
+                ),
+            ),
+        ])
+        .unwrap();
+
+        assert!(fitted.0.abs_diff_eq(Vec3::new(0.5, 1.0, 0.25), 1e-5));
+        assert!(fitted.1.abs_diff_eq(Vec3::new(2.5, 1.0, 0.75), 1e-5));
+    }
+
+    #[test]
+    fn fit_box_to_bounds_rejects_empty_or_non_finite_parts() {
+        assert!(fit_box_to_bounds([]).is_none());
+        assert!(
+            fit_box_to_bounds([(
+                Vec3::ZERO,
+                Vec3::ONE,
+                Mat4::from_translation(Vec3::splat(f32::NAN)),
+            )])
+            .is_none()
+        );
+    }
 }

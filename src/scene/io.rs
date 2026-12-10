@@ -1603,6 +1603,14 @@ mod tests {
         let object_id = world.add_object(
             RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_name("Spinner"),
         );
+        world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_name("Door"),
+        );
         world
             .set_object_components(
                 object_id,
@@ -1627,6 +1635,14 @@ mod tests {
                         center: [1.0, 0.0, 0.0],
                         radius: 0.25,
                         half_height: 0.5,
+                    },
+                    ObjectComponent::TriggerObjectAction {
+                        target_index: 1,
+                        target_name: "Door".to_owned(),
+                        target_is_model_group: false,
+                        active_on_start: true,
+                        active_on_enter: false,
+                        active_on_exit: true,
                     },
                 ],
             )
@@ -1657,6 +1673,14 @@ mod tests {
                     center: [1.0, 0.0, 0.0],
                     radius: 0.25,
                     half_height: 0.5,
+                },
+                ObjectComponent::TriggerObjectAction {
+                    target_index: 1,
+                    target_name: "Door".to_owned(),
+                    target_is_model_group: false,
+                    active_on_start: true,
+                    active_on_enter: false,
+                    active_on_exit: true,
                 },
             ]
         );

@@ -37,7 +37,10 @@ pub(crate) fn shadow_casting_spotlight_indices(
 ) -> [Option<usize>; MAX_LOCAL_SHADOW_SPOTLIGHTS] {
     let mut indices = [None; MAX_LOCAL_SHADOW_SPOTLIGHTS];
     for (index, light) in world.local_lights().iter().enumerate() {
-        if light.enabled && light.kind == LocalLightKind::Spot && light.casts_shadows {
+        if world.is_local_light_active(index)
+            && light.kind == LocalLightKind::Spot
+            && light.casts_shadows
+        {
             let Some(slot) = indices.iter_mut().find(|slot| slot.is_none()) else {
                 break;
             };

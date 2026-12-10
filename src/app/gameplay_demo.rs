@@ -1626,6 +1626,7 @@ mod tests {
         let mut engine = crate::engine::Engine::new(world, test_camera());
         engine.set_frame_simulation(Box::new(demo));
         engine.handle_frame_action(GameplayAction::Jump);
+        engine.enter_play_mode();
         engine.tick_with_input(0.1, &Input::new());
 
         let playback = engine

@@ -22,6 +22,7 @@ pub(crate) struct RendererProfileSnapshot {
 
 pub(crate) struct RendererEditorSnapshot<'a> {
     pub(crate) supported_msaa_samples: &'a [u32],
+    pub(crate) meshes: &'a [crate::renderer::mesh::Mesh],
     pub(crate) environment_name: &'a str,
     pub(crate) environment_mip_count: u32,
     pub(crate) environment_is_loading: bool,

@@ -36,7 +36,7 @@ use crate::scene::{
 mod gameplay_demo;
 mod runtime;
 
-use gameplay_demo::GameplayDemo;
+use gameplay_demo::{GAMEPLAY_PLAYER_GROUP_NAME, GameplayDemo};
 use runtime::{animation_controller_target_clip, create_gltf_node_groups, restore_scene};
 
 #[derive(Clone, Debug)]
@@ -246,6 +246,7 @@ pub struct App {
     renderer: Option<Renderer>,
     benchmark: Option<BenchmarkConfig>,
     gameplay_demo_mode: bool,
+    play_mode_snapshot: Option<(World, Camera)>,
     gameplay_environment_load_started: bool,
     benchmark_capture_started: bool,
     benchmark_run_index: u32,
@@ -526,6 +527,7 @@ impl App {
             renderer: None,
             benchmark: None,
             gameplay_demo_mode: false,
+            play_mode_snapshot: None,
             gameplay_environment_load_started: false,
             benchmark_capture_started: false,
             benchmark_run_index: 0,
@@ -695,7 +697,9 @@ impl ApplicationHandler for App {
                 }
             }
 
-            if self.gameplay_demo_mode {
+            if self.engine.has_frame_simulation()
+                && self.engine.simulation_mode() != crate::engine::SimulationMode::Editing
+            {
                 let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("assets")
                     .join("scenes")
@@ -714,6 +718,8 @@ impl ApplicationHandler for App {
                         match GameplayDemo::from_loaded_scene(self.engine.world_mut()) {
                             Ok(gameplay_demo) => {
                                 self.engine.set_frame_simulation(Box::new(gameplay_demo));
+                                self.engine.world_mut().initialize_trigger_actions();
+                                self.engine.enter_play_mode();
                             }
                             Err(error) => {
                                 eprintln!("Could not initialize gameplay character: {error}");
@@ -1092,7 +1098,10 @@ impl ApplicationHandler for App {
                     {
                         self.input.process_key(keycode, is_pressed);
                     }
-                    if self.gameplay_demo_mode && is_pressed {
+                    if self.engine.has_frame_simulation()
+                        && self.engine.simulation_mode() == crate::engine::SimulationMode::Playing
+                        && is_pressed
+                    {
                         for action in self.input.take_action_edges() {
                             self.engine.handle_frame_action(action);
                         }
@@ -1186,6 +1195,10 @@ impl ApplicationHandler for App {
                 let world_update_started = Instant::now();
                 if !profile_capture_active {
                     self.engine.tick_with_input(dt, &self.input);
+                }
+                let world_events = self.engine.drain_world_events();
+                if let Some(debug_ui) = self.debug_ui.as_mut() {
+                    debug_ui.record_world_events(self.engine.world(), world_events);
                 }
                 let world_update_cpu_ms = world_update_started.elapsed().as_secs_f32() * 1000.0;
                 if self.gameplay_demo_mode {
@@ -1335,6 +1348,58 @@ impl ApplicationHandler for App {
                                     timings,
                                 );
                             }
+                            EditorCommand::EnterPlayMode => {
+                                self.play_mode_snapshot =
+                                    Some((self.engine.world().clone(), *self.engine.camera()));
+                                debug_ui.clear_editor_selection();
+                                debug_ui.clear_trigger_event_log();
+                                let has_gameplay_group = self
+                                    .engine
+                                    .world()
+                                    .model_group_ids()
+                                    .iter()
+                                    .any(|group_id| {
+                                        self.engine.world().model_group(*group_id).is_some_and(
+                                            |group| group.name == GAMEPLAY_PLAYER_GROUP_NAME,
+                                        )
+                                    });
+
+                                if has_gameplay_group {
+                                    match GameplayDemo::from_loaded_scene(self.engine.world_mut()) {
+                                        Ok(gameplay_demo) => {
+                                            self.engine
+                                                .set_frame_simulation(Box::new(gameplay_demo));
+                                        }
+                                        Err(error) => {
+                                            self.play_mode_snapshot = None;
+                                            debug_ui.set_scene_status(Err(error));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                self.engine.world_mut().initialize_trigger_actions();
+                                self.engine.enter_play_mode();
+                                debug_ui.set_scene_status(Ok("Play mode started".to_owned()));
+                            }
+                            EditorCommand::PausePlayMode => {
+                                self.engine.pause();
+                            }
+                            EditorCommand::ResumePlayMode => {
+                                self.engine.resume();
+                            }
+                            EditorCommand::StepPlayMode => {
+                                self.engine.step_simulation(&self.input);
+                            }
+                            EditorCommand::StopPlayMode => {
+                                if let Some((world, camera)) = self.play_mode_snapshot.take() {
+                                    self.engine.replace_world(world);
+                                    self.engine.set_camera(camera);
+                                }
+                                debug_ui.clear_editor_selection();
+                                debug_ui.clear_trigger_event_log();
+                                self.engine.clear_frame_simulation();
+                                self.engine.stop_play_mode();
+                            }
                             EditorCommand::Scene(command) => {
                                 let previous_world = if matches!(
                                     &command,
@@ -1382,7 +1447,13 @@ impl ApplicationHandler for App {
                     }
                     let ui_cpu_ms = ui_started.elapsed().as_secs_f32() * 1000.0;
                     let camera = *self.engine.camera();
-                    let selected_objects = debug_ui.selected_object_ids(self.engine.world());
+                    let selected_objects = if self.engine.simulation_mode()
+                        == crate::engine::SimulationMode::Editing
+                    {
+                        debug_ui.selected_object_ids(self.engine.world())
+                    } else {
+                        Vec::new()
+                    };
                     renderer.render(
                         &camera,
                         self.engine.world_mut(),

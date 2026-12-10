@@ -43,13 +43,13 @@ fn append_colliders(
     let axis_y = matrix.y_axis.truncate();
     let axis_z = matrix.z_axis.truncate();
     for component in components {
-        let collider = match *component {
+        let collider = match component {
             ObjectComponent::BoxCollider {
                 center,
                 half_extents,
             } => {
-                let center = matrix.transform_point3(Vec3::from_array(center));
-                let local_half_extents = Vec3::from_array(half_extents);
+                let center = matrix.transform_point3(Vec3::from_array(*center));
+                let local_half_extents = Vec3::from_array(*half_extents);
                 let half_extents = Vec3::new(
                     axis_x.x.abs() * local_half_extents.x
                         + axis_y.x.abs() * local_half_extents.y
@@ -64,9 +64,9 @@ fn append_colliders(
                 crate::physics::Collider::aabb(center, half_extents, material)
             }
             ObjectComponent::SphereCollider { center, radius } => {
-                let center = matrix.transform_point3(Vec3::from_array(center));
+                let center = matrix.transform_point3(Vec3::from_array(*center));
                 let world_radius =
-                    radius * axis_x.length().max(axis_y.length()).max(axis_z.length());
+                    *radius * axis_x.length().max(axis_y.length()).max(axis_z.length());
                 crate::physics::Collider::sphere(center, world_radius, material)
             }
             ObjectComponent::CapsuleCollider {
@@ -74,7 +74,7 @@ fn append_colliders(
                 radius,
                 half_height,
             } => {
-                let center = matrix.transform_point3(Vec3::from_array(center));
+                let center = matrix.transform_point3(Vec3::from_array(*center));
                 let vertical_axis = axis_y.normalize_or_zero();
                 if vertical_axis.length_squared() <= f32::EPSILON
                     || vertical_axis.x.abs() > 1e-4
@@ -84,8 +84,8 @@ fn append_colliders(
                         "Capsule collider on '{entity_name}' must stay aligned to world vertical"
                     ));
                 }
-                let world_radius = radius * axis_x.length().max(axis_z.length());
-                let world_half_height = half_height * axis_y.length();
+                let world_radius = *radius * axis_x.length().max(axis_z.length());
+                let world_half_height = *half_height * axis_y.length();
                 crate::physics::Collider::capsule(center, world_radius, world_half_height, material)
             }
             _ => continue,
@@ -411,6 +411,46 @@ pub struct World {
     cached_world_object_matrices: RefCell<HashMap<ObjectId, glam::Mat4>>,
     dirty_groups: RefCell<HashSet<ModelGroupId>>,
     dirty_objects: RefCell<HashSet<ObjectId>>,
+    events: Vec<WorldEvent>,
+    active_triggers: HashSet<(RaycastEntity, RaycastEntity)>,
+    inactive_objects: HashSet<ObjectId>,
+    inactive_model_groups: HashSet<ModelGroupId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldEvent {
+    ObjectSpawned(ObjectId),
+    ObjectRemoved(ObjectId),
+    ObjectComponentsChanged(ObjectId),
+    ModelGroupSpawned(ModelGroupId),
+    ModelGroupRemoved(ModelGroupId),
+    ModelGroupComponentsChanged(ModelGroupId),
+    TriggerEntered {
+        trigger: RaycastEntity,
+        other: RaycastEntity,
+    },
+    TriggerStayed {
+        trigger: RaycastEntity,
+        other: RaycastEntity,
+    },
+    TriggerExited {
+        trigger: RaycastEntity,
+        other: RaycastEntity,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RaycastEntity {
+    Object(ObjectId),
+    ModelGroup(ModelGroupId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldRaycastHit {
+    pub entity: RaycastEntity,
+    pub distance: f32,
+    pub point: glam::Vec3,
+    pub normal: glam::Vec3,
 }
 
 impl Default for World {
@@ -420,6 +460,483 @@ impl Default for World {
 }
 
 impl World {
+    fn update_trigger_events(&mut self) -> Result<(), String> {
+        // Keep inactive targets in tracked overlaps so disabling one does not fake an exit.
+        let tracked_others: HashSet<_> = self
+            .active_triggers
+            .iter()
+            .map(|(_, other)| *other)
+            .collect();
+        let mut candidates: Vec<(RaycastEntity, Vec<crate::physics::Collider>, bool, bool)> =
+            Vec::new();
+        let mut generated_events = Vec::new();
+
+        for &group_id in self.model_group_ids() {
+            let entity = RaycastEntity::ModelGroup(group_id);
+            let is_active = self.is_model_group_active(group_id);
+            if !is_active && !tracked_others.contains(&entity) {
+                continue;
+            }
+            let Some(group) = self.model_group(group_id) else {
+                continue;
+            };
+            let is_trigger = is_active
+                && group
+                    .components
+                    .iter()
+                    .any(|component| matches!(component, ObjectComponent::Trigger));
+            let mut colliders = Vec::new();
+            append_colliders(
+                &mut colliders,
+                self.model_group_world_matrix(group_id),
+                &group.components,
+                MATERIAL_DEFAULT,
+                &group.name,
+            )?;
+            if is_trigger || !colliders.is_empty() {
+                candidates.push((entity, colliders, is_trigger, is_active));
+            }
+        }
+
+        for (index, object) in self.objects.iter().enumerate() {
+            let object_id = self.object_ids[index];
+            let entity = RaycastEntity::Object(object_id);
+            let is_active = self.is_object_active(object_id);
+            if !is_active && !tracked_others.contains(&entity) {
+                continue;
+            }
+            let is_trigger = is_active
+                && object
+                    .components()
+                    .iter()
+                    .any(|component| matches!(component, ObjectComponent::Trigger));
+            let mut colliders = Vec::new();
+            let matrix = self
+                .group_model_matrix_for_id(object_id)
+                .unwrap_or_else(|| object.model_matrix());
+            append_colliders(
+                &mut colliders,
+                matrix,
+                object.components(),
+                object.material_id,
+                &object.name,
+            )?;
+            if is_trigger || !colliders.is_empty() {
+                candidates.push((entity, colliders, is_trigger, is_active));
+            }
+        }
+
+        let mut next = HashSet::new();
+        for (trigger, trigger_colliders, is_trigger, _) in &candidates {
+            if !is_trigger {
+                continue;
+            }
+            for (other, other_colliders, _, other_is_active) in &candidates {
+                if trigger == other {
+                    continue;
+                }
+                let pair = (*trigger, *other);
+                if !other_is_active && !self.active_triggers.contains(&pair) {
+                    continue;
+                }
+                let overlaps = trigger_colliders
+                    .iter()
+                    .any(|left| other_colliders.iter().any(|right| left.overlaps(right)));
+                if !overlaps {
+                    continue;
+                }
+                if self.active_triggers.contains(&pair) {
+                    generated_events.push(WorldEvent::TriggerStayed {
+                        trigger: *trigger,
+                        other: *other,
+                    });
+                } else {
+                    generated_events.push(WorldEvent::TriggerEntered {
+                        trigger: *trigger,
+                        other: *other,
+                    });
+                }
+                next.insert(pair);
+            }
+        }
+
+        for pair in self.active_triggers.difference(&next) {
+            generated_events.push(WorldEvent::TriggerExited {
+                trigger: pair.0,
+                other: pair.1,
+            });
+        }
+        self.active_triggers = next;
+        self.apply_trigger_light_actions(&generated_events);
+        self.apply_trigger_object_actions(&generated_events);
+        self.events.extend(generated_events);
+        Ok(())
+    }
+
+    fn apply_trigger_light_actions(&mut self, events: &[WorldEvent]) {
+        let mut changes = Vec::new();
+        for event in events {
+            let (trigger, entered) = match event {
+                WorldEvent::TriggerEntered { trigger, .. } => (*trigger, true),
+                WorldEvent::TriggerExited { trigger, .. } => (*trigger, false),
+                _ => continue,
+            };
+            let Some(components) = (match trigger {
+                RaycastEntity::Object(id) => self.get_object(id).map(RenderObject::components),
+                RaycastEntity::ModelGroup(id) => self.model_group_components(id),
+            }) else {
+                continue;
+            };
+            for component in components {
+                if let ObjectComponent::TriggerLightAction {
+                    target_light_index,
+                    target_light_name,
+                    enabled_on_start: _,
+                    enabled_on_enter,
+                    enabled_on_exit,
+                } = component
+                {
+                    let desired = if entered {
+                        *enabled_on_enter
+                    } else {
+                        *enabled_on_exit
+                    };
+                    changes.push((*target_light_index, target_light_name.clone(), desired));
+                }
+            }
+        }
+
+        for (target_index, target_name, enabled) in changes {
+            self.set_local_light_enabled(target_index, &target_name, enabled);
+        }
+    }
+
+    pub(crate) fn initialize_trigger_actions(&mut self) {
+        let mut initial_states = Vec::new();
+        for id in self.object_ids.iter().copied() {
+            if let Some(object) = self.get_object(id) {
+                for component in object.components() {
+                    if let ObjectComponent::TriggerLightAction {
+                        target_light_index,
+                        target_light_name,
+                        enabled_on_start,
+                        ..
+                    } = component
+                    {
+                        initial_states.push((
+                            *target_light_index,
+                            target_light_name.clone(),
+                            *enabled_on_start,
+                        ));
+                    }
+                }
+            }
+        }
+        for id in self.model_group_ids.iter().copied() {
+            if let Some(components) = self.model_group_components(id) {
+                for component in components {
+                    if let ObjectComponent::TriggerLightAction {
+                        target_light_index,
+                        target_light_name,
+                        enabled_on_start,
+                        ..
+                    } = component
+                    {
+                        initial_states.push((
+                            *target_light_index,
+                            target_light_name.clone(),
+                            *enabled_on_start,
+                        ));
+                    }
+                }
+            }
+        }
+        for (target_index, target_name, enabled) in initial_states {
+            self.set_local_light_enabled(target_index, &target_name, enabled);
+        }
+
+        let mut initial_object_states = Vec::new();
+        for id in self.object_ids.iter().copied() {
+            if let Some(object) = self.get_object(id) {
+                for component in object.components() {
+                    if let ObjectComponent::TriggerObjectAction {
+                        target_index,
+                        target_name,
+                        target_is_model_group,
+                        active_on_start,
+                        ..
+                    } = component
+                    {
+                        initial_object_states.push((
+                            *target_index,
+                            target_name.clone(),
+                            *target_is_model_group,
+                            *active_on_start,
+                            Some(RaycastEntity::Object(id)),
+                        ));
+                    }
+                }
+            }
+        }
+        for id in self.model_group_ids.iter().copied() {
+            if let Some(components) = self.model_group_components(id) {
+                for component in components {
+                    if let ObjectComponent::TriggerObjectAction {
+                        target_index,
+                        target_name,
+                        target_is_model_group,
+                        active_on_start,
+                        ..
+                    } = component
+                    {
+                        initial_object_states.push((
+                            *target_index,
+                            target_name.clone(),
+                            *target_is_model_group,
+                            *active_on_start,
+                            Some(RaycastEntity::ModelGroup(id)),
+                        ));
+                    }
+                }
+            }
+        }
+        for (target_index, target_name, is_model_group, active, owner) in initial_object_states {
+            if is_model_group {
+                if let Some(target) = self.resolve_named_model_group(target_index, &target_name)
+                    && owner != Some(RaycastEntity::ModelGroup(target))
+                    && !owner.is_some_and(|owner| self.trigger_is_within_model_group(owner, target))
+                {
+                    if active {
+                        self.inactive_model_groups.remove(&target);
+                    } else {
+                        self.inactive_model_groups.insert(target);
+                    }
+                }
+            } else if let Some(target) = self.resolve_named_object(target_index, &target_name)
+                && owner != Some(RaycastEntity::Object(target))
+            {
+                if active {
+                    self.inactive_objects.remove(&target);
+                } else {
+                    self.inactive_objects.insert(target);
+                }
+            }
+        }
+    }
+
+    fn apply_trigger_object_actions(&mut self, events: &[WorldEvent]) {
+        let mut changes = Vec::new();
+        for event in events {
+            let (trigger, entered) = match event {
+                WorldEvent::TriggerEntered { trigger, .. } => (*trigger, true),
+                WorldEvent::TriggerExited { trigger, .. } => (*trigger, false),
+                _ => continue,
+            };
+            let Some(components) = (match trigger {
+                RaycastEntity::Object(id) => self.get_object(id).map(RenderObject::components),
+                RaycastEntity::ModelGroup(id) => self.model_group_components(id),
+            }) else {
+                continue;
+            };
+            for component in components {
+                if let ObjectComponent::TriggerObjectAction {
+                    target_index,
+                    target_name,
+                    target_is_model_group,
+                    active_on_enter,
+                    active_on_exit,
+                    ..
+                } = component
+                {
+                    let active = if entered {
+                        *active_on_enter
+                    } else {
+                        *active_on_exit
+                    };
+                    changes.push((
+                        *target_index,
+                        target_name.clone(),
+                        *target_is_model_group,
+                        active,
+                        trigger,
+                    ));
+                }
+            }
+        }
+        for (target_index, target_name, is_model_group, active, trigger) in changes {
+            if is_model_group {
+                let target = self.resolve_named_model_group(target_index, &target_name);
+                if let Some(target) = target
+                    && trigger != RaycastEntity::ModelGroup(target)
+                    && !self.trigger_is_within_model_group(trigger, target)
+                {
+                    if active {
+                        self.inactive_model_groups.remove(&target);
+                    } else {
+                        self.inactive_model_groups.insert(target);
+                    }
+                }
+            } else {
+                let target = self.resolve_named_object(target_index, &target_name);
+                if let Some(target) = target
+                    && trigger != RaycastEntity::Object(target)
+                {
+                    if active {
+                        self.inactive_objects.remove(&target);
+                    } else {
+                        self.inactive_objects.insert(target);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_local_light_enabled(&mut self, target_index: usize, target_name: &str, enabled: bool) {
+        let resolved_index = self
+            .local_lights
+            .get(target_index)
+            .filter(|light| light.name == target_name)
+            .map(|_| target_index)
+            .or_else(|| {
+                let mut matching = self
+                    .local_lights
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, light)| light.name == target_name);
+                let (index, _) = matching.next()?;
+                matching.next().is_none().then_some(index)
+            });
+        if let Some(light) = resolved_index.and_then(|index| self.local_lights.get_mut(index)) {
+            light.enabled = enabled;
+        }
+    }
+
+    fn resolve_named_object(&self, target_index: usize, target_name: &str) -> Option<ObjectId> {
+        self.object_id_at(target_index)
+            .filter(|id| {
+                self.get_object(*id)
+                    .is_some_and(|object| object.name == target_name)
+            })
+            .or_else(|| {
+                let mut matching = self
+                    .objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, object)| object.name == target_name);
+                let (index, _) = matching.next()?;
+                matching.next().is_none().then(|| self.object_ids[index])
+            })
+    }
+
+    fn resolve_named_model_group(
+        &self,
+        target_index: usize,
+        target_name: &str,
+    ) -> Option<ModelGroupId> {
+        self.model_group_ids
+            .get(target_index)
+            .copied()
+            .filter(|id| {
+                self.model_group(*id)
+                    .is_some_and(|group| group.source_path.is_some() && group.name == target_name)
+            })
+            .or_else(|| {
+                let mut matching =
+                    self.model_groups.iter().enumerate().filter(|(_, group)| {
+                        group.source_path.is_some() && group.name == target_name
+                    });
+                let (index, _) = matching.next()?;
+                matching
+                    .next()
+                    .is_none()
+                    .then(|| self.model_group_ids[index])
+            })
+    }
+
+    fn trigger_is_within_model_group(
+        &self,
+        trigger: RaycastEntity,
+        model_group: ModelGroupId,
+    ) -> bool {
+        let trigger_group = match trigger {
+            RaycastEntity::Object(id) => self
+                .get_object(id)
+                .and_then(|object| object.parent_node().or_else(|| object.model_group())),
+            RaycastEntity::ModelGroup(id) => Some(id),
+        };
+        trigger_group
+            .is_some_and(|trigger_group| self.group_is_descendant_of(trigger_group, model_group))
+    }
+
+    pub fn drain_events(&mut self) -> Vec<WorldEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn query_objects(&self, required: &[crate::scene::ComponentKind]) -> Vec<ObjectId> {
+        self.object_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.get_object(*id).is_some_and(|object| {
+                    required.iter().all(|kind| {
+                        object
+                            .components()
+                            .iter()
+                            .any(|component| component.kind() == *kind)
+                    })
+                })
+            })
+            .collect()
+    }
+
+    pub fn query_model_groups(
+        &self,
+        required: &[crate::scene::ComponentKind],
+    ) -> Vec<ModelGroupId> {
+        self.model_group_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.model_group_components(*id).is_some_and(|components| {
+                    required
+                        .iter()
+                        .all(|kind| components.iter().any(|component| component.kind() == *kind))
+                })
+            })
+            .collect()
+    }
+
+    pub fn query_objects_mut(
+        &mut self,
+        required: &[crate::scene::ComponentKind],
+        mut visit: impl FnMut(ObjectId, &mut RenderObject),
+    ) {
+        let ids = self.query_objects(required);
+        for id in ids {
+            let should_dirty = self.get_object(id).is_some();
+            if should_dirty {
+                if let Some(object) = self.get_object_mut(id) {
+                    visit(id, object);
+                }
+                self.mark_object_dirty(id);
+            }
+        }
+    }
+
+    pub fn query_model_groups_mut(
+        &mut self,
+        required: &[crate::scene::ComponentKind],
+        mut visit: impl FnMut(ModelGroupId, &mut ModelGroup),
+    ) {
+        let ids = self.query_model_groups(required);
+        for id in ids {
+            if let Some(group) = self.model_group_mut(id) {
+                visit(id, group);
+                self.mark_group_dirty(id);
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             local_lights: Vec::new(),
@@ -438,6 +955,10 @@ impl World {
             cached_world_object_matrices: RefCell::new(HashMap::new()),
             dirty_groups: RefCell::new(HashSet::new()),
             dirty_objects: RefCell::new(HashSet::new()),
+            events: Vec::new(),
+            active_triggers: HashSet::new(),
+            inactive_objects: HashSet::new(),
+            inactive_model_groups: HashSet::new(),
         }
     }
 
@@ -699,6 +1220,7 @@ impl World {
         self.object_ids.push(id);
         self.objects.push(object);
         self.mark_object_dirty(id);
+        self.events.push(WorldEvent::ObjectSpawned(id));
         id
     }
 
@@ -744,6 +1266,7 @@ impl World {
             objects: Vec::new(),
         });
         self.mark_group_dirty(id);
+        self.events.push(WorldEvent::ModelGroupSpawned(id));
         id
     }
 
@@ -769,8 +1292,20 @@ impl World {
         &self.model_group_ids
     }
 
+    pub fn model_group_index(&self, id: ModelGroupId) -> Option<usize> {
+        self.model_group_indices.get(&id).copied()
+    }
+
     pub fn model_group_parent(&self, id: ModelGroupId) -> Option<ModelGroupId> {
         self.model_group(id)?.parent
+    }
+
+    pub fn is_model_group_descendant_of(
+        &self,
+        group_id: ModelGroupId,
+        ancestor_id: ModelGroupId,
+    ) -> bool {
+        self.group_is_descendant_of(group_id, ancestor_id)
     }
 
     pub fn gltf_node_index(&self, id: ModelGroupId) -> Option<usize> {
@@ -936,6 +1471,10 @@ impl World {
         self.object_ids.get(index).copied()
     }
 
+    pub fn object_index(&self, id: ObjectId) -> Option<usize> {
+        self.object_indices.get(&id).copied()
+    }
+
     pub fn standalone_objects(&self) -> &[ObjectId] {
         &self.standalone_objects
     }
@@ -1062,6 +1601,7 @@ impl World {
             .ok_or_else(|| "Scene object no longer exists".to_owned())?;
         object.set_components(components);
         self.mark_object_dirty(id);
+        self.events.push(WorldEvent::ObjectComponentsChanged(id));
         Ok(())
     }
 
@@ -1088,6 +1628,8 @@ impl World {
             .ok_or_else(|| "Model group no longer exists".to_owned())?;
         group.components = components;
         self.mark_group_dirty(id);
+        self.events
+            .push(WorldEvent::ModelGroupComponentsChanged(id));
         Ok(())
     }
 
@@ -1106,8 +1648,147 @@ impl World {
         self.objects.get_mut(index)
     }
 
+    pub fn is_object_active(&self, id: ObjectId) -> bool {
+        let Some(object) = self.get_object(id) else {
+            return false;
+        };
+        if self.inactive_objects.contains(&id) {
+            return false;
+        }
+        object
+            .parent_node()
+            .or_else(|| object.model_group())
+            .is_none_or(|group_id| self.is_model_group_active(group_id))
+    }
+
+    pub fn set_object_active(&mut self, id: ObjectId, active: bool) -> Result<(), String> {
+        if self.get_object(id).is_none() {
+            return Err("Render object no longer exists".to_owned());
+        }
+        if active {
+            self.inactive_objects.remove(&id);
+        } else {
+            self.inactive_objects.insert(id);
+        }
+        Ok(())
+    }
+
+    pub fn is_model_group_active(&self, id: ModelGroupId) -> bool {
+        let mut current = Some(id);
+        while let Some(group_id) = current {
+            if self.model_group(group_id).is_none()
+                || self.inactive_model_groups.contains(&group_id)
+            {
+                return false;
+            }
+            current = self.model_group_parent(group_id);
+        }
+        true
+    }
+
+    pub fn set_model_group_active(&mut self, id: ModelGroupId, active: bool) -> Result<(), String> {
+        if self.model_group(id).is_none() {
+            return Err("Model group no longer exists".to_owned());
+        }
+        if active {
+            self.inactive_model_groups.remove(&id);
+        } else {
+            self.inactive_model_groups.insert(id);
+        }
+        Ok(())
+    }
+
+    pub fn is_local_light_active(&self, index: usize) -> bool {
+        let Some(light) = self.local_lights.get(index) else {
+            return false;
+        };
+        light.enabled
+            && light
+                .parent()
+                .is_none_or(|group_id| self.is_model_group_active(group_id))
+    }
+
     pub fn physics_colliders(&self) -> Result<Vec<crate::physics::Collider>, String> {
         self.collect_physics_colliders(None, None)
+    }
+
+    pub fn raycast(
+        &self,
+        origin: glam::Vec3,
+        direction: glam::Vec3,
+        max_distance: f32,
+    ) -> Result<Option<WorldRaycastHit>, String> {
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || direction.length_squared() <= f32::EPSILON
+            || !max_distance.is_finite()
+            || max_distance < 0.0
+        {
+            return Ok(None);
+        }
+
+        let mut candidates: Vec<(crate::physics::Collider, RaycastEntity)> = Vec::new();
+
+        for &group_id in self.model_group_ids() {
+            if !self.is_model_group_active(group_id) {
+                continue;
+            }
+            let Some(group) = self.model_group(group_id) else {
+                continue;
+            };
+            let mut colliders = Vec::new();
+            append_colliders(
+                &mut colliders,
+                self.model_group_world_matrix(group_id),
+                &group.components,
+                MATERIAL_DEFAULT,
+                &group.name,
+            )?;
+            candidates.extend(
+                colliders
+                    .into_iter()
+                    .map(|collider| (collider, RaycastEntity::ModelGroup(group_id))),
+            );
+        }
+
+        for (index, object) in self.objects.iter().enumerate() {
+            let object_id = self.object_ids[index];
+            if !self.is_object_active(object_id) {
+                continue;
+            }
+            let mut colliders = Vec::new();
+            let matrix = self
+                .group_model_matrix_for_id(object_id)
+                .unwrap_or_else(|| object.model_matrix());
+            append_colliders(
+                &mut colliders,
+                matrix,
+                object.components(),
+                object.material_id,
+                &object.name,
+            )?;
+            candidates.extend(
+                colliders
+                    .into_iter()
+                    .map(|collider| (collider, RaycastEntity::Object(object_id))),
+            );
+        }
+
+        let mut nearest: Option<WorldRaycastHit> = None;
+        for (collider, entity) in candidates {
+            let Some(hit) = collider.raycast(origin, direction, max_distance) else {
+                continue;
+            };
+            if nearest.is_none_or(|current| hit.distance < current.distance) {
+                nearest = Some(WorldRaycastHit {
+                    entity,
+                    distance: hit.distance,
+                    point: hit.point,
+                    normal: hit.normal,
+                });
+            }
+        }
+        Ok(nearest)
     }
 
     pub fn physics_colliders_excluding_group(
@@ -1141,7 +1822,7 @@ impl World {
         };
         let mut colliders = Vec::new();
         for &group_id in self.model_group_ids() {
-            if is_excluded(group_id) {
+            if is_excluded(group_id) || !self.is_model_group_active(group_id) {
                 continue;
             }
             let Some(group) = self.model_group(group_id) else {
@@ -1158,6 +1839,7 @@ impl World {
         for (index, object) in self.objects.iter().enumerate() {
             let object_id = self.object_ids[index];
             if Some(object_id) == excluded_object
+                || !self.is_object_active(object_id)
                 || object
                     .parent_node()
                     .or_else(|| object.model_group())
@@ -1229,6 +1911,7 @@ impl World {
     pub fn remove_object(&mut self, id: ObjectId) -> Option<RenderObject> {
         let object = self.remove_object_storage(id)?;
         self.standalone_objects.retain(|&object_id| object_id != id);
+        self.inactive_objects.remove(&id);
 
         if let Some(group_id) = object.model_group()
             && self.model_group(group_id).is_some_and(|group| {
@@ -1262,6 +1945,7 @@ impl World {
         self.dirty_objects.borrow_mut().remove(&id);
         self.cached_world_object_matrices.borrow_mut().remove(&id);
         self.cached_local_object_matrices.borrow_mut().remove(&id);
+        self.events.push(WorldEvent::ObjectRemoved(id));
         Some(removed)
     }
 
@@ -1324,6 +2008,7 @@ impl World {
         let index = self.model_group_indices.remove(&id)?;
         let group = self.model_groups.swap_remove(index);
         self.model_group_ids.swap_remove(index);
+        self.inactive_model_groups.remove(&id);
         if let Some(&moved_id) = self.model_group_ids.get(index) {
             self.model_group_indices.insert(moved_id, index);
             self.mark_group_dirty(moved_id);
@@ -1331,6 +2016,7 @@ impl World {
         self.dirty_groups.borrow_mut().remove(&id);
         self.cached_local_group_matrices.borrow_mut().remove(&id);
         self.cached_world_group_matrices.borrow_mut().remove(&id);
+        self.events.push(WorldEvent::ModelGroupRemoved(id));
         Some(group)
     }
 
@@ -1473,6 +2159,9 @@ impl World {
         }
         for index in 0..self.model_group_ids.len() {
             let group_id = self.model_group_ids[index];
+            if !self.is_model_group_active(group_id) {
+                continue;
+            }
             let has_physics_body =
                 self.model_group_components(group_id)
                     .is_some_and(|components| {
@@ -1505,6 +2194,9 @@ impl World {
         }
         for index in 0..self.object_ids.len() {
             let object_id = self.object_ids[index];
+            if !self.is_object_active(object_id) {
+                continue;
+            }
             let has_physics_body = self.get_object(object_id).is_some_and(|object| {
                 object
                     .components()
@@ -1534,6 +2226,7 @@ impl World {
                 }
             }
         }
+        self.update_trigger_events()?;
         Ok(())
     }
 
@@ -1577,6 +2270,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ComponentKind;
     use crate::core::{MaterialId, MeshId};
     use glam::{Quat, Vec3};
 
@@ -1786,6 +2480,530 @@ mod tests {
         };
         assert!(instant.switch_to_clip(1));
         assert!(instant.transition.is_none());
+    }
+
+    #[test]
+    fn ecs_queries_find_entities_by_component_kind() {
+        let mut world = World::new();
+        let spinning = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 60.0,
+                },
+            ),
+        );
+        let moving = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::MoveTo {
+                    target_position: [1.0, 0.0, 0.0],
+                    speed: 2.0,
+                },
+            ),
+        );
+
+        assert_eq!(world.query_objects(&[ComponentKind::Spin]), vec![spinning]);
+        assert_eq!(world.query_objects(&[ComponentKind::MoveTo]), vec![moving]);
+        assert!(
+            world
+                .query_objects(&[ComponentKind::Spin, ComponentKind::MoveTo])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trigger_events_emit_enter_stay_and_exit() {
+        let mut world = World::new();
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0, 1.0, 1.0],
+                }),
+        );
+        let other = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5, 0.5, 0.5],
+            }),
+        );
+        world.drain_events();
+
+        world.get_object_mut(other).unwrap().transform.position = Vec3::ZERO;
+        world.mark_object_dirty(other);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerEntered {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(other),
+        }));
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerStayed {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(other),
+        }));
+
+        world.get_object_mut(other).unwrap().transform.position = Vec3::new(5.0, 0.0, 0.0);
+        world.mark_object_dirty(other);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerExited {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(other),
+        }));
+    }
+
+    #[test]
+    fn trigger_light_action_changes_light_on_enter_and_exit() {
+        let mut world = World::new();
+        let light = LocalLight::point("Trigger light", [0.0; 3]);
+        world.add_local_light(light).unwrap();
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0; 3],
+                })
+                .with_component(ObjectComponent::TriggerLightAction {
+                    target_light_index: 0,
+                    target_light_name: "Trigger light".to_owned(),
+                    enabled_on_start: false,
+                    enabled_on_enter: true,
+                    enabled_on_exit: false,
+                }),
+        );
+        let other = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5; 3],
+                },
+            ),
+        );
+        world.drain_events();
+
+        world.initialize_trigger_actions();
+        assert!(!world.local_lights()[0].enabled);
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.local_lights()[0].enabled);
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.local_lights()[0].enabled);
+
+        world.get_object_mut(other).unwrap().transform.position = Vec3::new(5.0, 0.0, 0.0);
+        world.mark_object_dirty(other);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(!world.local_lights()[0].enabled);
+        assert!(world.drain_events().contains(&WorldEvent::TriggerExited {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(other),
+        }));
+    }
+
+    #[test]
+    fn trigger_light_action_ignores_ambiguous_stale_light_reference() {
+        let mut world = World::new();
+        let mut first = LocalLight::point("Duplicate", [0.0; 3]);
+        first.enabled = false;
+        let mut second = first.clone();
+        second.position[0] = 1.0;
+        world.add_local_light(first).unwrap();
+        world.add_local_light(second).unwrap();
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::TriggerLightAction {
+                    target_light_index: 42,
+                    target_light_name: "Duplicate".to_owned(),
+                    enabled_on_start: false,
+                    enabled_on_enter: true,
+                    enabled_on_exit: false,
+                },
+            ),
+        );
+
+        world.apply_trigger_light_actions(&[WorldEvent::TriggerEntered {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(ObjectId(999)),
+        }]);
+
+        assert!(world.local_lights().iter().all(|light| !light.enabled));
+    }
+
+    #[test]
+    fn trigger_object_action_disables_and_reenables_target() {
+        let mut world = World::new();
+        let target = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(8.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_name("Door")
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            })
+            .with_component(ObjectComponent::MoveTo {
+                target_position: [10.0, 0.0, 0.0],
+                speed: 1.0,
+            }),
+        );
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_name("Door trigger")
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0; 3],
+                })
+                .with_component(ObjectComponent::TriggerObjectAction {
+                    target_index: 99,
+                    target_name: "Door".to_owned(),
+                    target_is_model_group: false,
+                    active_on_start: true,
+                    active_on_enter: false,
+                    active_on_exit: true,
+                }),
+        );
+        let mover = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            }),
+        );
+        world.drain_events();
+        world.initialize_trigger_actions();
+
+        assert!(world.is_object_active(target));
+        assert_eq!(world.physics_colliders().unwrap().len(), 3);
+
+        world.get_object_mut(mover).unwrap().transform.position = Vec3::ZERO;
+        world.mark_object_dirty(mover);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(!world.is_object_active(target));
+        let inactive_target_position = world.get_object(target).unwrap().transform.position;
+        world.update(1.0 / 60.0).unwrap();
+        assert_eq!(
+            world.get_object(target).unwrap().transform.position,
+            inactive_target_position
+        );
+        assert_eq!(world.physics_colliders().unwrap().len(), 2);
+        assert!(
+            world
+                .raycast(Vec3::new(6.0, 0.0, 0.0), Vec3::X, 4.0)
+                .unwrap()
+                .is_none()
+        );
+
+        world.get_object_mut(mover).unwrap().transform.position = Vec3::new(5.0, 0.0, 0.0);
+        world.mark_object_dirty(mover);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.is_object_active(target));
+        assert_eq!(world.physics_colliders().unwrap().len(), 3);
+        assert!(world.drain_events().contains(&WorldEvent::TriggerExited {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(mover),
+        }));
+    }
+
+    #[test]
+    fn trigger_object_action_waits_for_real_exit_after_disabling_overlapping_target() {
+        let mut world = World::new();
+        let door = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_name("Door")
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5; 3],
+                }),
+        );
+        let door_index = world.object_index(door).unwrap();
+        let cube = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_name("Cube")
+            .with_component(ObjectComponent::Trigger)
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            })
+            .with_component(ObjectComponent::TriggerObjectAction {
+                target_index: door_index,
+                target_name: "Door".to_owned(),
+                target_is_model_group: false,
+                active_on_start: true,
+                active_on_enter: false,
+                active_on_exit: true,
+            }),
+        );
+        world.drain_events();
+        world.initialize_trigger_actions();
+
+        world.get_object_mut(cube).unwrap().transform.position = Vec3::ZERO;
+        world.mark_object_dirty(cube);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(!world.is_object_active(door));
+        assert!(world.drain_events().contains(&WorldEvent::TriggerEntered {
+            trigger: RaycastEntity::Object(cube),
+            other: RaycastEntity::Object(door),
+        }));
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(!world.is_object_active(door));
+        assert!(world.drain_events().contains(&WorldEvent::TriggerStayed {
+            trigger: RaycastEntity::Object(cube),
+            other: RaycastEntity::Object(door),
+        }));
+
+        world.get_object_mut(cube).unwrap().transform.position = Vec3::new(3.0, 0.0, 0.0);
+        world.mark_object_dirty(cube);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.is_object_active(door));
+        assert!(world.drain_events().contains(&WorldEvent::TriggerExited {
+            trigger: RaycastEntity::Object(cube),
+            other: RaycastEntity::Object(door),
+        }));
+    }
+
+    #[test]
+    fn trigger_object_action_disables_and_reenables_imported_model_group() {
+        let mut world = World::new();
+        let door = world.add_model_group(
+            "double_door",
+            PathBuf::from("double_door.glb"),
+            Transform::from_translation(Vec3::new(8.0, 0.0, 0.0)),
+        );
+        let door_node = world.add_empty_node("Door frame", Transform::default());
+        world.set_model_group_parent(door_node, Some(door)).unwrap();
+        let door_object = world
+            .add_group_object(
+                door,
+                RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                    .with_name("Door mesh")
+                    .with_component(ObjectComponent::BoxCollider {
+                        center: [0.0; 3],
+                        half_extents: [0.5; 3],
+                    }),
+            )
+            .unwrap();
+        world
+            .set_object_parent_node(door_object, Some(door_node))
+            .unwrap();
+        let door_light = world
+            .add_local_light_with_parent(LocalLight::point("Door light", [0.0; 3]), Some(door))
+            .unwrap();
+        let door_group_index = world.model_group_index(door).unwrap();
+        world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0; 3],
+                })
+                .with_component(ObjectComponent::TriggerObjectAction {
+                    target_index: door_group_index,
+                    target_name: "double_door".to_owned(),
+                    target_is_model_group: true,
+                    active_on_start: true,
+                    active_on_enter: false,
+                    active_on_exit: true,
+                }),
+        );
+        let mover = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5; 3],
+            }),
+        );
+        world.drain_events();
+        world.initialize_trigger_actions();
+
+        assert!(world.is_model_group_active(door));
+        assert!(world.is_object_active(door_object));
+        assert!(world.is_local_light_active(door_light));
+        assert_eq!(world.physics_colliders().unwrap().len(), 3);
+
+        world.get_object_mut(mover).unwrap().transform.position = Vec3::ZERO;
+        world.mark_object_dirty(mover);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(!world.is_model_group_active(door));
+        assert!(!world.is_object_active(door_object));
+        assert!(!world.is_local_light_active(door_light));
+        assert_eq!(world.physics_colliders().unwrap().len(), 2);
+
+        world.get_object_mut(mover).unwrap().transform.position = Vec3::new(5.0, 0.0, 0.0);
+        world.mark_object_dirty(mover);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.is_model_group_active(door));
+        assert!(world.is_object_active(door_object));
+        assert!(world.is_local_light_active(door_light));
+        assert_eq!(world.physics_colliders().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn ecs_lifecycle_events_are_emitted_and_drained() {
+        let mut world = World::new();
+        let object = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+
+        assert_eq!(
+            world.drain_events(),
+            vec![WorldEvent::ObjectSpawned(object)]
+        );
+
+        world
+            .set_object_components(
+                object,
+                vec![ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 30.0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            world.drain_events(),
+            vec![WorldEvent::ObjectComponentsChanged(object)]
+        );
+
+        world.remove_object(object).unwrap();
+        assert_eq!(
+            world.drain_events(),
+            vec![WorldEvent::ObjectRemoved(object)]
+        );
+    }
+
+    #[test]
+    fn model_group_ecs_queries_find_component_entities() {
+        let mut world = World::new();
+        let group = world.add_empty_node("Driven", Transform::default());
+        world
+            .set_model_group_components(
+                group,
+                vec![ObjectComponent::MoveTo {
+                    target_position: [2.0, 0.0, 0.0],
+                    speed: 1.0,
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(
+            world.query_model_groups(&[ComponentKind::MoveTo]),
+            vec![group]
+        );
+        assert!(world.query_model_groups(&[ComponentKind::Spin]).is_empty());
+    }
+
+    #[test]
+    fn ecs_mutable_query_updates_matching_objects_and_marks_them_dirty() {
+        let mut world = World::new();
+        let spinning = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::Spin {
+                    axis: [0.0, 1.0, 0.0],
+                    degrees_per_second: 60.0,
+                },
+            ),
+        );
+        let idle = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+
+        world.query_objects_mut(&[ComponentKind::Spin], |id, object| {
+            assert_eq!(id, spinning);
+            object.transform.position.x += 2.0;
+        });
+
+        assert_eq!(
+            world.get_object(spinning).unwrap().transform.position.x,
+            2.0
+        );
+        assert_eq!(world.get_object(idle).unwrap().transform.position.x, 0.0);
+    }
+
+    #[test]
+    fn ecs_mutable_model_group_query_updates_matching_groups() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Driven", Transform::default());
+        world
+            .set_model_group_components(
+                group_id,
+                vec![ObjectComponent::MoveTo {
+                    target_position: [2.0, 0.0, 0.0],
+                    speed: 1.0,
+                }],
+            )
+            .unwrap();
+
+        world.query_model_groups_mut(&[ComponentKind::MoveTo], |id, group| {
+            assert_eq!(id, group_id);
+            group.transform.position.y = 3.0;
+        });
+
+        assert_eq!(
+            world.model_group(group_id).unwrap().transform.position.y,
+            3.0
+        );
+    }
+
+    #[test]
+    fn world_raycast_returns_the_nearest_object_entity() {
+        let mut world = World::new();
+        let near = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5, 0.5, 0.5],
+            }),
+        );
+        world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5, 0.5, 0.5],
+            }),
+        );
+
+        let hit = world
+            .raycast(Vec3::new(0.0, 0.0, -3.0), Vec3::Z, 10.0)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(hit.entity, RaycastEntity::Object(near));
+        assert!((hit.distance - 2.5).abs() < 1e-5);
+        assert_eq!(hit.normal, Vec3::NEG_Z);
     }
 
     #[test]

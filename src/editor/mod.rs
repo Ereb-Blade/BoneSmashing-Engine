@@ -2,7 +2,7 @@ use crate::asset::MaterialParams;
 use crate::asset::ParsedAsset;
 use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
-use crate::engine::{Engine, EngineIoJobStatus};
+use crate::engine::{Engine, EngineIoJobStatus, SimulationMode};
 use crate::io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobResult};
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
@@ -11,7 +11,7 @@ use crate::renderer::state::{
 };
 use crate::scene::{
     LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectComponent,
-    ObjectId, RenderObject, SceneEnvironment, World,
+    ObjectId, RaycastEntity, RenderObject, SceneEnvironment, World, WorldEvent,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Serialize;
@@ -56,6 +56,17 @@ struct PreparedFrame {
     paint_jobs: Vec<egui::ClippedPrimitive>,
     textures_delta: egui::TexturesDelta,
     screen: egui_wgpu::ScreenDescriptor,
+}
+
+fn insert_trigger_event_log(log: &mut Vec<String>, message: String) {
+    if message.starts_with("TRIGGER STAY:") {
+        if let Some(existing) = log.iter().position(|entry| entry == &message) {
+            log.swap(existing, 0);
+            return;
+        }
+    }
+    log.insert(0, message);
+    log.truncate(12);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +122,11 @@ pub(crate) enum EditorCommand {
     ApplyState(RendererStateSnapshot),
     LoadEnvironment(Option<PathBuf>),
     StartProfileCapture,
+    EnterPlayMode,
+    PausePlayMode,
+    ResumePlayMode,
+    StepPlayMode,
+    StopPlayMode,
     Scene(SceneCommand),
 }
 
@@ -827,6 +843,8 @@ pub struct DebugUi {
     scene_path: String,
     scene_dirty: bool,
     scene_status: Option<Result<String, String>>,
+    trigger_event_log: Vec<String>,
+    trigger_stay_log_last: Option<Instant>,
     profile_capture: Option<ProfileCapture>,
     profile_status: Option<Result<String, String>>,
     scene_save_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -1077,6 +1095,8 @@ impl DebugUi {
             scene_path: String::new(),
             scene_dirty: false,
             scene_status: None,
+            trigger_event_log: Vec::new(),
+            trigger_stay_log_last: None,
             profile_capture: None,
             profile_status: None,
             scene_save_dialog: None,
@@ -1320,6 +1340,73 @@ impl DebugUi {
         self.scene_dirty = true;
     }
 
+    pub fn clear_editor_selection(&mut self) {
+        self.selected_scene_item = None;
+        self.multi_selection.clear();
+        self.marquee_selection = None;
+        self.multi_drag = None;
+        self.gizmo_drag = None;
+        self.history.active_transform_selection = None;
+        self.history.active_local_light = None;
+    }
+
+    fn raycast_entity_name(world: &World, entity: RaycastEntity) -> String {
+        match entity {
+            RaycastEntity::Object(id) => world
+                .get_object(id)
+                .map(|object| object.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("Object {}", id.0)),
+            RaycastEntity::ModelGroup(id) => world
+                .model_group(id)
+                .map(|group| group.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("Node {}", id.0)),
+        }
+    }
+
+    pub fn record_world_events(&mut self, world: &World, events: Vec<WorldEvent>) {
+        let now = Instant::now();
+        for event in events {
+            let message = match event {
+                WorldEvent::TriggerEntered { trigger, other } => Some(format!(
+                    "TRIGGER ENTER: {} <- {}",
+                    Self::raycast_entity_name(world, trigger),
+                    Self::raycast_entity_name(world, other),
+                )),
+                WorldEvent::TriggerExited { trigger, other } => Some(format!(
+                    "TRIGGER EXIT: {} <- {}",
+                    Self::raycast_entity_name(world, trigger),
+                    Self::raycast_entity_name(world, other),
+                )),
+                WorldEvent::TriggerStayed { trigger, other } => {
+                    let should_log = self
+                        .trigger_stay_log_last
+                        .is_none_or(|last| now.duration_since(last).as_millis() >= 500);
+                    if should_log {
+                        self.trigger_stay_log_last = Some(now);
+                        Some(format!(
+                            "TRIGGER STAY: {} <- {}",
+                            Self::raycast_entity_name(world, trigger),
+                            Self::raycast_entity_name(world, other),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                insert_trigger_event_log(&mut self.trigger_event_log, message);
+            }
+        }
+    }
+
+    pub fn clear_trigger_event_log(&mut self) {
+        self.trigger_event_log.clear();
+        self.trigger_stay_log_last = None;
+    }
+
     pub fn scene_loaded(&mut self, path: PathBuf, environment: Option<SceneEnvironment>) {
         self.scene_path = path.display().to_string();
         self.scene_dirty = false;
@@ -1559,6 +1646,18 @@ mod tests {
     use super::*;
     use crate::core::{MaterialId, MeshId};
     use crate::scene::{ModelAnimationClip, ModelAnimationPlayback, RenderObject};
+
+    #[test]
+    fn trigger_stay_events_do_not_duplicate_or_push_out_enter_events() {
+        let mut log = Vec::new();
+        insert_trigger_event_log(&mut log, "TRIGGER ENTER: Cube 1 <- Cube 2".to_owned());
+        insert_trigger_event_log(&mut log, "TRIGGER STAY: Cube 1 <- Cube 2".to_owned());
+        insert_trigger_event_log(&mut log, "TRIGGER STAY: Cube 1 <- Cube 2".to_owned());
+
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().any(|entry| entry.contains("ENTER")));
+        assert_eq!(log.iter().filter(|entry| entry.contains("STAY")).count(), 1);
+    }
 
     fn test_render_state() -> RenderSnapshot {
         RenderSnapshot {

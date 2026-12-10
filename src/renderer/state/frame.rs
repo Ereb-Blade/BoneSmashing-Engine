@@ -63,6 +63,12 @@ impl Renderer {
         }
         let traversal_started = Instant::now();
         for (object_index, obj) in objects.iter().enumerate() {
+            if world
+                .object_id_at(object_index)
+                .is_some_and(|id| !world.is_object_active(id))
+            {
+                continue;
+            }
             let model_matrix = self.object_model_matrices[object_index];
             let mesh = self.meshes.get(obj.mesh_id.0);
             let bounds = mesh.map(|mesh| (mesh.bounds_center, mesh.bounds_radius));

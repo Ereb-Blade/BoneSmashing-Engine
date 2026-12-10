@@ -84,6 +84,8 @@ pub struct Mesh {
     pub uv_sets_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
     pub bounds_center: Vec3,
     pub bounds_radius: f32,
     vertex_count: u32,
@@ -179,18 +181,8 @@ impl Mesh {
         indices: &[u32],
         label: Option<&str>,
     ) -> Self {
-        let bounds_center = if vertices.is_empty() {
-            Vec3::ZERO
-        } else {
-            let mut min = Vec3::splat(f32::MAX);
-            let mut max = Vec3::splat(f32::MIN);
-            for vertex in vertices {
-                let position = Vec3::from(vertex.position);
-                min = min.min(position);
-                max = max.max(position);
-            }
-            (min + max) * 0.5
-        };
+        let (bounds_min, bounds_max) = Self::mesh_bounds(vertices);
+        let bounds_center = (bounds_min + bounds_max) * 0.5;
         let bounds_radius = vertices
             .iter()
             .map(|vertex| Vec3::from(vertex.position).distance(bounds_center))
@@ -241,12 +233,28 @@ impl Mesh {
             uv_sets_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            bounds_min,
+            bounds_max,
             bounds_center,
             bounds_radius,
             vertex_count: vertices.len() as u32,
             morph_target_offset: 0,
             morph_targets: Vec::new(),
         }
+    }
+
+    fn mesh_bounds(vertices: &[Vertex]) -> (Vec3, Vec3) {
+        let Some(first) = vertices.first() else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let first = Vec3::from(first.position);
+        vertices
+            .iter()
+            .skip(1)
+            .fold((first, first), |(min, max), vertex| {
+                let position = Vec3::from(vertex.position);
+                (min.min(position), max.max(position))
+            })
     }
 
     pub(crate) fn set_morph_target_offset(&mut self, offset: u32) {
@@ -527,6 +535,28 @@ pub const CUBE_INDICES: &[u32] = &[
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn mesh_bounds_cover_all_vertices() {
+        let vertices = [
+            Vertex {
+                position: [-2.0, 1.0, 4.0],
+                normal: [0.0; 3],
+                color: [0.0; 3],
+                tex_coords: [0.0; 2],
+            },
+            Vertex {
+                position: [3.0, -1.0, 0.5],
+                normal: [0.0; 3],
+                color: [0.0; 3],
+                tex_coords: [0.0; 2],
+            },
+        ];
+
+        let (min, max) = Mesh::mesh_bounds(&vertices);
+        assert_eq!(min, Vec3::new(-2.0, -1.0, 0.5));
+        assert_eq!(max, Vec3::new(3.0, 1.0, 4.0));
+    }
 
     #[test]
     fn packs_all_morph_targets_in_source_vertex_order() {

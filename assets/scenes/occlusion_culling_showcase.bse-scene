@@ -1,0 +1,409 @@
+{
+  "version": 13,
+  "groups": [
+    {
+      "name": "Hero helmet",
+      "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+      "position": [0.0, 1.19, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.85, 0.85, 0.85]
+    },
+    {
+      "name": "Hidden helmet grid",
+      "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+      "position": [0.0, 1.19, -30.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.85, 0.85, 0.85]
+    },
+    {
+      "name": "BoomBox prop",
+      "path": "../models/BoomBox/BoomBox.glb",
+      "position": [8.0, 0.0, -5.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "name": "M4 weapon",
+      "path": "../models/Sketchfab/M4Weapon.glb",
+      "position": [-8.0, 0.0, -5.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.25, 1.25, 1.25]
+    }
+  ],
+  "objects": [
+    {
+      "source": { "type": "built_in", "mesh_id": 1, "material_id": 0 },
+      "name": "Showcase floor",
+      "position": [0.0, -0.08, -18.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 3.0]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 1 },
+      "name": "Hero plinth",
+      "position": [0.0, 0.12, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [2.6, 0.24, 2.6]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 2 },
+      "name": "BoomBox plinth",
+      "position": [8.0, 0.12, -5.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [3.0, 0.24, 3.0]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 4 },
+      "name": "M4 plinth",
+      "position": [-8.0, 0.12, -5.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [3.0, 0.24, 3.0]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 0 },
+      "name": "Occlusion wall",
+      "occluder": true,
+      "position": [0.0, 4.0, -10.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [18.0, 8.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 0,
+      "name": "Hero helmet",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/BoomBox/BoomBox.glb",
+        "instance_index": 0
+      },
+      "model_group": 2,
+      "name": "BoomBox",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 0
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 0",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 1
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 1",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 2
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 2",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 3
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 3",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 4
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 4",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 5
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 5",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 6
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 6",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 7
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 7",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/Sketchfab/M4Weapon.glb",
+        "instance_index": 8
+      },
+      "model_group": 3,
+      "name": "M4 weapon part 8",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 1",
+      "position": [-6.0, 0.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 2",
+      "position": [-3.0, 0.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 3",
+      "position": [0.0, 0.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 4",
+      "position": [3.0, 0.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 5",
+      "position": [6.0, 0.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 6",
+      "position": [-6.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 7",
+      "position": [-3.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 8",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 9",
+      "position": [3.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 10",
+      "position": [6.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 11",
+      "position": [-6.0, 0.0, 4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 12",
+      "position": [-3.0, 0.0, 4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 13",
+      "position": [0.0, 0.0, 4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 14",
+      "position": [3.0, 0.0, 4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Hidden helmet 15",
+      "position": [6.0, 0.0, 4.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    }
+  ],
+  "camera": {
+    "position": [0.0, 5.0, 16.0],
+    "yaw": -1.5707964,
+    "pitch": -0.24,
+    "up": [0.0, 1.0, 0.0]
+  },
+  "renderer_settings": {
+    "key_light_yaw_degrees": -142.0,
+    "key_light_elevation_degrees": -53.0,
+    "key_light_intensity": 2.2,
+    "fill_light_intensity": 0.35,
+    "environment_intensity": 0.9,
+    "exposure_ev": -0.35,
+    "shadows_enabled": true,
+    "shadow_pcf_samples": 8,
+    "debug_view": 0,
+    "unlocked_fps": true,
+    "render_scale": 0.75,
+    "adaptive_render_scale": true,
+    "occlusion_culling": true,
+    "temporal_upscaling": true,
+    "msaa_samples": 1
+  },
+  "environment": {
+    "path": null
+  }
+}

@@ -132,6 +132,12 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             timings.active_meshes,
             timings.active_materials
         ));
+        for (level, stats) in timings.lod_levels.iter().enumerate() {
+            ui.small(format!(
+                "LOD {level}: {} instances | {} triangles",
+                stats.instances, stats.triangles
+            ));
+        }
         ui.small(format!(
             "Batches: {} | Instances: {}",
             timings.render_batches,
@@ -193,7 +199,14 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
                 ui.selectable_value(&mut settings.shadow_pcf_samples, 16, "16 taps (smoothest)");
             });
         ui.checkbox(&mut settings.unlocked_fps, "Unlock FPS (disable VSync)");
-        ui.add(
+        ui.checkbox(
+            &mut settings.adaptive_render_scale,
+            "Adaptive render resolution",
+        );
+        ui.checkbox(&mut settings.occlusion_culling, "Occlusion culling");
+        ui.checkbox(&mut settings.temporal_upscaling, "Temporal upscaling");
+        ui.add_enabled(
+            !settings.adaptive_render_scale,
             egui::Slider::new(&mut settings.render_scale, 0.5..=1.0)
                 .step_by(0.05)
                 .text("Render resolution scale"),
@@ -226,6 +239,9 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             settings.shadow_pcf_samples = defaults.shadow_pcf_samples;
             settings.debug_view = defaults.debug_view;
             settings.render_scale = defaults.render_scale;
+            settings.adaptive_render_scale = defaults.adaptive_render_scale;
+            settings.occlusion_culling = defaults.occlusion_culling;
+            settings.temporal_upscaling = defaults.temporal_upscaling;
             if supported_msaa_samples.contains(&defaults.msaa_samples) {
                 settings.msaa_samples = defaults.msaa_samples;
             }

@@ -324,6 +324,15 @@ cargo run --release -- --benchmark-objects 10000 --benchmark-runs 3 --benchmark-
 загрузки окружения (включая HDR из сцены), затем прогревает 2 секунды, записывает
 10 секунд профиля и сохраняет тот же JSON, что и UI capture. GPU timings
 разделяют shadow map, opaque, transparent, glass и postprocess passes.
+Редакторский оверлей скрыт, а его подготовка и отрисовка исключены из
+измеряемых кадров.
+В обычном режиме включена адаптивная детализация: при FPS ниже 55
+внутренний render scale снижается на 0.05 каждые секунду до 0.5, а при FPS
+выше 65 — возвращается к 1.0. В benchmark адаптация выключена, поэтому
+фиксированный `--benchmark-render-scale` остаётся воспроизводимым.
+Temporal upscaling смешивает текущий кадр с предыдущим при неизменной
+матрице камеры и ограничивает history соседним диапазоном цвета, чтобы
+уменьшить ghosting. При движении камеры history сбрасывается.
 Для нагрузочного CPU-сравнения `--benchmark-objects` создаёт воспроизводимую
 сетку из 1 000, 10 000 или 100 000 одинаковых кубов. `--benchmark-runs` повторяет
 прогрев и захват от 1 до 10 раз; каждый прогон сохраняется отдельным JSON с
@@ -345,6 +354,50 @@ foreach ($count in @(1000, 10000, 100000)) {
 ```powershell
 cargo run --release -- --benchmark-scene assets\scenes\mesa_relay_stress.bse-scene --benchmark-fullscreen --benchmark-msaa-samples 1 --benchmark-shadow-pcf-samples 8
 ```
+
+Для чистого и воспроизводимого теста LOD/frustum culling используйте сетку
+без перекрывающихся объектов:
+
+```powershell
+cargo run --release -- --benchmark-scene assets\scenes\lod_grid.bse-scene --benchmark-size 1280x720 --benchmark-msaa-samples 1 --benchmark-shadow-pcf-samples 8
+```
+
+Чтобы визуально сравнить три LOD-уровня на детализированной модели, откройте
+`assets/scenes/lod_helmet_showcase.bse-scene` через **File → Open scene...**
+или запустите:
+
+```powershell
+cargo run -- --benchmark-scene assets\scenes\lod_helmet_showcase.bse-scene --benchmark-size 1280x720 --benchmark-msaa-samples 1 --benchmark-shadow-pcf-samples 16
+```
+
+Сцена размещает три неперекрывающихся копии SciFi Helmet от Khronos на
+разных дистанциях. LOD выбирается автоматически по глубине относительно
+камеры: до 30 единиц используется полная сетка, от 30 до 60 — LOD1, от 60 —
+LOD2. Для защиты от скачков около границ переключение использует гистерезис:
+LOD1 включается после 32 и отключается ниже 28, LOD2 включается после 62 и
+отключается ниже 58. Названия групп обозначают ожидаемые уровни на стартовой
+позиции камеры, но не фиксируют их: при перемещении камеры все копии
+переключаются по тем же порогам. В **Render → Performance** отображаются
+экземпляры и число треугольников для каждого активного уровня.
+Геометрия модели CC0-1.0, сведения об источнике находятся в
+`assets/models/SciFiHelmet/ATTRIBUTION.txt`.
+
+Для проверки формы теней откройте
+`assets/scenes/shadow_shape_gallery.bse-scene`: шар, куб и импортированный
+шлем стоят на одной плоскости и освещены одним направленным источником.
+Сцена использует настройки рендера по умолчанию. Встроенная плоскость уже
+имеет размер 20×20, поэтому её не нужно дополнительно масштабировать: крупный
+пол раздувает область под directional shadow map и снижает детализацию теней.
+Отключите/включите **Render → Directional shadows** для A/B-сравнения;
+в настройке Shadow filtering можно сравнить 2/4/8/16 PCF taps.
+
+Для проверки occlusion culling откройте
+`assets/scenes/occlusion_culling_showcase.bse-scene`. Камера смотрит на
+крупную стену-occluder перед сеткой из 15 SciFi Helmet; за стеной стоят
+BoomBox и M4 Weapon. 211 тыс. треугольников моделей дают достаточную
+нагрузку для сравнения до/после occlusion culling.
+В JSON сцены объект-occluder помечается `"occluder": true`; его можно
+отключить/включить в настройке **Render → Occlusion culling**.
 
 Чтобы измерить 100 000 объектов с тенями:
 

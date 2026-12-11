@@ -20,6 +20,8 @@ struct PostProcessOut {
 
 @group(3) @binding(0) var t_postprocess: texture_2d<f32>;
 @group(3) @binding(1) var s_postprocess: sampler;
+@group(3) @binding(2) var t_temporal_history: texture_2d<f32>;
+@group(3) @binding(3) var s_temporal_history: sampler;
 
 @vertex
 fn vs_postprocess(@builtin(vertex_index) vertex_index: u32) -> PostProcessOut {
@@ -37,11 +39,43 @@ fn vs_postprocess(@builtin(vertex_index) vertex_index: u32) -> PostProcessOut {
 
 @fragment
 fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
-    let hdr = sanitize_hdr_color(textureSample(t_postprocess, s_postprocess, input.uv).rgb);
+    let current = sanitize_hdr_color(textureSample(t_postprocess, s_postprocess, input.uv).rgb);
     let debug_view = u32(light.fill_color.a + 0.5);
     if debug_view >= 1u && debug_view <= 3u {
-        return vec4<f32>(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        return vec4<f32>(clamp(current, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
+
+    let history_valid = camera.view_pos.w > 0.5
+        && all(abs(camera.view_proj[0] - camera.previous_view_proj[0]) <= vec4<f32>(1e-5))
+        && all(abs(camera.view_proj[1] - camera.previous_view_proj[1]) <= vec4<f32>(1e-5))
+        && all(abs(camera.view_proj[2] - camera.previous_view_proj[2]) <= vec4<f32>(1e-5))
+        && all(abs(camera.view_proj[3] - camera.previous_view_proj[3]) <= vec4<f32>(1e-5));
+    if !history_valid {
+        return vec4<f32>(
+            tonemap_aces(sanitize_hdr_color(current * exp2(light.render_options.a))),
+            1.0,
+        );
+    }
+    let history = sanitize_hdr_color(
+        textureSample(t_temporal_history, s_temporal_history, input.uv).rgb,
+    );
+    let texel = 1.0 / vec2<f32>(textureDimensions(t_postprocess));
+    let left = sanitize_hdr_color(
+        textureSample(t_postprocess, s_postprocess, input.uv - vec2<f32>(texel.x, 0.0)).rgb,
+    );
+    let right = sanitize_hdr_color(
+        textureSample(t_postprocess, s_postprocess, input.uv + vec2<f32>(texel.x, 0.0)).rgb,
+    );
+    let top = sanitize_hdr_color(
+        textureSample(t_postprocess, s_postprocess, input.uv - vec2<f32>(0.0, texel.y)).rgb,
+    );
+    let bottom = sanitize_hdr_color(
+        textureSample(t_postprocess, s_postprocess, input.uv + vec2<f32>(0.0, texel.y)).rgb,
+    );
+    let neighborhood_min = min(min(min(current, left), min(right, top)), bottom);
+    let neighborhood_max = max(max(max(current, left), max(right, top)), bottom);
+    let clamped_history = clamp(history, neighborhood_min, neighborhood_max);
+    let hdr = mix(current, clamped_history, 0.35);
     return vec4<f32>(tonemap_aces(sanitize_hdr_color(hdr * exp2(light.render_options.a))), 1.0);
 }
 

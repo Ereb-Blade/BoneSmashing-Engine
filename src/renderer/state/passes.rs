@@ -127,7 +127,7 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            for (mesh_id, material_id, range, transparent) in &self.draw_batches {
+            for (mesh_id, material_id, range, transparent, lod) in &self.draw_batches {
                 if *transparent {
                     continue;
                 }
@@ -142,10 +142,10 @@ impl Renderer {
                         pass.set_vertex_buffer(3, mesh.tangent_buffer.slice(..));
                         pass.set_vertex_buffer(4, mesh.uv_sets_buffer.slice(..));
                         pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
+                            mesh.lod_index_buffer(*lod).slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        pass.draw_indexed(0..mesh.num_indices, 0, range.clone());
+                        pass.draw_indexed(0..mesh.lod_index_count(*lod), 0, range.clone());
                     }
                     (None, _) => {
                         if self.missing_mesh_warnings.insert(*mesh_id) {
@@ -233,7 +233,7 @@ impl Renderer {
             pass.set_bind_group(2, &self.environment_bind_group, &[]);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            for (mesh_id, material_id, range, transparent) in &self.draw_batches {
+            for (mesh_id, material_id, range, transparent, lod) in &self.draw_batches {
                 if !transparent {
                     continue;
                 }
@@ -252,10 +252,10 @@ impl Renderer {
                         pass.set_vertex_buffer(3, mesh.tangent_buffer.slice(..));
                         pass.set_vertex_buffer(4, mesh.uv_sets_buffer.slice(..));
                         pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
+                            mesh.lod_index_buffer(*lod).slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        pass.draw_indexed(0..mesh.num_indices, 0, range.clone());
+                        pass.draw_indexed(0..mesh.lod_index_count(*lod), 0, range.clone());
                     }
                     (None, _) => {
                         if self.missing_mesh_warnings.insert(*mesh_id) {
@@ -284,7 +284,7 @@ impl Renderer {
         let has_glass = self
             .draw_batches
             .iter()
-            .any(|(_, material_id, _, transparent)| {
+            .any(|(_, material_id, _, transparent, _)| {
                 *transparent
                     && self.materials.get(material_id.0).is_some_and(|material| {
                         uses_glass_pipeline(material.params.transmission_factor)
@@ -349,7 +349,7 @@ impl Renderer {
             pass.set_pipeline(&self.glass_pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            for (mesh_id, material_id, range, transparent) in &self.draw_batches {
+            for (mesh_id, material_id, range, transparent, lod) in &self.draw_batches {
                 if !transparent {
                     continue;
                 }
@@ -367,8 +367,11 @@ impl Renderer {
                 pass.set_vertex_buffer(2, mesh.skin_buffer.slice(..));
                 pass.set_vertex_buffer(3, mesh.tangent_buffer.slice(..));
                 pass.set_vertex_buffer(4, mesh.uv_sets_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.num_indices, 0, range.clone());
+                pass.set_index_buffer(
+                    mesh.lod_index_buffer(*lod).slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..mesh.lod_index_count(*lod), 0, range.clone());
             }
         }
         if !self.outline_batches.is_empty() {
@@ -470,6 +473,27 @@ impl Renderer {
             pass.set_bind_group(2, &self.environment_bind_group, &[]);
             pass.set_bind_group(3, &self.postprocess_bind_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if self.settings.temporal_upscaling {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._hdr_output_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._temporal_history_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: scaled_render_dimension(self.config.width, self.settings.render_scale),
+                    height: scaled_render_dimension(self.config.height, self.settings.render_scale),
+                    depth_or_array_layers: 1,
+                },
+            );
         }
         if capture_gpu_frame && let Some(profiler) = self.gpu_timestamp_profiler.as_ref() {
             profiler.write_timestamp(encoder, GPU_TIMESTAMP_POSTPROCESS_END);

@@ -161,6 +161,8 @@ pub struct SceneObject {
     pub parent_node: Option<usize>,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub occluder: bool,
     pub position: [f32; 3],
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
@@ -192,11 +194,29 @@ pub struct SceneRendererSettings {
     pub debug_view: u32,
     pub unlocked_fps: bool,
     pub render_scale: f32,
+    #[serde(default = "default_adaptive_render_scale")]
+    pub adaptive_render_scale: bool,
+    #[serde(default = "default_occlusion_culling")]
+    pub occlusion_culling: bool,
+    #[serde(default = "default_temporal_upscaling")]
+    pub temporal_upscaling: bool,
     pub msaa_samples: u32,
 }
 
 fn default_shadow_pcf_samples() -> u32 {
     RendererSettings::default().shadow_pcf_samples
+}
+
+fn default_adaptive_render_scale() -> bool {
+    RendererSettings::default().adaptive_render_scale
+}
+
+fn default_occlusion_culling() -> bool {
+    RendererSettings::default().occlusion_culling
+}
+
+fn default_temporal_upscaling() -> bool {
+    RendererSettings::default().temporal_upscaling
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,6 +246,9 @@ impl From<RendererSettings> for SceneRendererSettings {
             debug_view: settings.debug_view,
             unlocked_fps: settings.unlocked_fps,
             render_scale: settings.render_scale,
+            adaptive_render_scale: settings.adaptive_render_scale,
+            occlusion_culling: settings.occlusion_culling,
+            temporal_upscaling: settings.temporal_upscaling,
             msaa_samples: settings.msaa_samples,
         }
     }
@@ -245,6 +268,9 @@ impl From<SceneRendererSettings> for RendererSettings {
             debug_view: settings.debug_view,
             unlocked_fps: settings.unlocked_fps,
             render_scale: settings.render_scale,
+            adaptive_render_scale: settings.adaptive_render_scale,
+            occlusion_culling: settings.occlusion_culling,
+            temporal_upscaling: settings.temporal_upscaling,
             msaa_samples: settings.msaa_samples,
         }
     }
@@ -372,6 +398,7 @@ impl SceneFile {
                 model_group,
                 parent_node,
                 name: object.name.clone(),
+                occluder: object.is_occluder(),
                 position: object.transform.position.to_array(),
                 rotation: object.transform.rotation.to_array(),
                 scale: object.transform.scale.to_array(),
@@ -976,7 +1003,7 @@ impl SceneGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{MaterialId, MeshId};
+    use crate::core::{MATERIAL_DEFAULT, MESH_CUBE, MaterialId, MeshId};
     use crate::math::Transform;
     use crate::scene::build_world;
     use crate::scene::{
@@ -1001,6 +1028,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(settings.shadow_pcf_samples, 8);
+        assert!(settings.adaptive_render_scale);
+        assert!(settings.temporal_upscaling);
+        assert!(settings.occlusion_culling);
         assert!(settings.is_valid());
         for sample_count in [2, 4, 8, 16] {
             assert!(
@@ -1519,6 +1549,8 @@ mod tests {
         let settings = RendererSettings {
             exposure_ev: 1.25,
             render_scale: 0.75,
+            adaptive_render_scale: false,
+            occlusion_culling: false,
             shadow_pcf_samples: 8,
             ..RendererSettings::default()
         };
@@ -1528,11 +1560,9 @@ mod tests {
             ..MaterialParams::default()
         };
         let mut world = World::new();
-        world.add_object(RenderObject::new(
-            Transform::default(),
-            MeshId(0),
-            MaterialId(0),
-        ));
+        world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_occluder(true),
+        );
 
         let mut file = SceneFile::from_world(&world, &scene_path).unwrap();
         file.capture_editor_state(
@@ -1567,6 +1597,7 @@ mod tests {
             loaded.file.objects[0].material_override.unwrap().metallic,
             0.62
         );
+        assert!(loaded.file.objects[0].occluder);
         assert_eq!(
             loaded.file.environment.unwrap().path.as_deref(),
             Some(
@@ -1781,6 +1812,7 @@ mod tests {
                 model_group: None,
                 parent_node: None,
                 name: String::new(),
+                occluder: true,
                 position: [1.0, 2.0, 3.0],
                 rotation: Quat::IDENTITY.to_array(),
                 scale: [2.0, 2.0, 2.0],
@@ -1797,6 +1829,7 @@ mod tests {
         assert_eq!(world.objects().len(), 1);
         assert_eq!(world.objects()[0].mesh_id, MeshId(2));
         assert_eq!(world.objects()[0].material_id, MaterialId(5));
+        assert!(world.objects()[0].is_occluder());
         assert_eq!(
             world.objects()[0].transform.position,
             Vec3::new(1.0, 2.0, 3.0)
@@ -2162,6 +2195,52 @@ mod tests {
     }
 
     #[test]
+    fn occlusion_culling_showcase_loads_its_wall_and_hidden_model_grid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("occlusion_culling_showcase.bse-scene");
+        let loaded = load_scene(&path).unwrap();
+
+        assert_eq!(loaded.file.groups.len(), 4);
+        assert_eq!(loaded.file.objects.len(), 31);
+        assert_eq!(
+            loaded
+                .file
+                .objects
+                .iter()
+                .filter(|object| object.model_group == Some(1))
+                .count(),
+            15
+        );
+        assert_eq!(
+            loaded
+                .file
+                .objects
+                .iter()
+                .filter(|object| object.occluder)
+                .count(),
+            1
+        );
+        assert!(
+            loaded
+                .file
+                .objects
+                .iter()
+                .filter(|object| matches!(
+                    &object.source,
+                    SceneObjectSource::BuiltIn {
+                        mesh_id,
+                        material_id,
+                    }
+                    if *mesh_id == MESH_CUBE.0 && *material_id == MATERIAL_DEFAULT.0
+                ))
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
     fn renderer_smoke_scene_is_self_contained_and_loads_hdr_environment() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
@@ -2331,6 +2410,7 @@ mod tests {
             model_group: None,
             parent_node: None,
             name: String::new(),
+            occluder: false,
             position: [f32::NAN, 0.0, 0.0],
             rotation: Quat::IDENTITY.to_array(),
             scale: Vec3::ONE.to_array(),
@@ -2355,6 +2435,7 @@ mod tests {
                 model_group: None,
                 parent_node: None,
                 name: String::new(),
+                occluder: false,
                 position: Vec3::ZERO.to_array(),
                 rotation: Quat::IDENTITY.to_array(),
                 scale: Vec3::ONE.to_array(),
@@ -2390,6 +2471,7 @@ mod tests {
                 model_group: Some(0),
                 parent_node: None,
                 name: String::new(),
+                occluder: false,
                 position: Vec3::ZERO.to_array(),
                 rotation: Quat::IDENTITY.to_array(),
                 scale: Vec3::ONE.to_array(),
@@ -2581,6 +2663,7 @@ mod tests {
                 model_group: None,
                 parent_node: None,
                 name: "Morph".to_owned(),
+                occluder: false,
                 position: Vec3::ZERO.to_array(),
                 rotation: Quat::IDENTITY.to_array(),
                 scale: Vec3::ONE.to_array(),

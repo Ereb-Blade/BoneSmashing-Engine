@@ -18,7 +18,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
-use crate::asset::material::MaterialParams;
+use crate::asset::material::{MATERIAL_TEXTURE_BASE_COLOR, MaterialParams};
 use crate::asset::mesh::{MeshData, ObjModelData};
 pub use crate::asset::{ParsedAsset, parse_asset};
 use crate::camera::{Camera, CameraUniform};
@@ -32,9 +32,11 @@ use crate::renderer::batching::{
 };
 use crate::renderer::culling::{
     directional_shadow_matrix, directional_shadow_matrix_for_bounds, is_transparent_material,
-    material_casts_shadow, object_model_matrix, object_visible_in_frustum, object_world_sphere,
-    shadow_casting_spotlight_indices, should_prepare_instance, sort_transparent_objects,
-    spotlight_shadow_matrix_for_world, transparent_depth, uses_glass_pipeline, view_frustum_planes,
+    material_casts_shadow, object_model_matrix, object_visible_at_detail_level,
+    object_world_sphere, project_world_sphere_to_screen, screen_bounds_occlude, select_lod_level,
+    shadow_casting_spotlight_indices, should_prepare_instance, skinned_world_sphere,
+    sort_transparent_objects, spotlight_shadow_matrix_for_world, transparent_depth,
+    uses_glass_pipeline, view_frustum_planes,
 };
 #[cfg(test)]
 use crate::renderer::culling::{object_in_view, sphere_in_view, spotlight_shadow_matrix};
@@ -46,8 +48,10 @@ use crate::renderer::mesh::{Mesh, MorphDelta};
 use crate::renderer::pipeline::{HDR_FORMAT, RenderPipelineBundle};
 use crate::renderer::resources::*;
 use crate::renderer::timing::*;
+pub(crate) use crate::renderer::types::{
+    LodLevelStats, RendererEditorSnapshot, RendererProfileSnapshot,
+};
 pub use crate::renderer::types::{RenderTimings, RendererSettings, RendererStateSnapshot};
-pub(crate) use crate::renderer::types::{RendererEditorSnapshot, RendererProfileSnapshot};
 use crate::scene::{
     LocalLightKind, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS, ObjectId, RenderObject, World,
 };
@@ -316,6 +320,10 @@ pub struct Renderer {
     postprocess_bind_group: wgpu::BindGroup,
     environment_bind_group_layout: wgpu::BindGroupLayout,
     scene_color_bind_group_layout: wgpu::BindGroupLayout,
+    _temporal_history_texture: wgpu::Texture,
+    _temporal_history_view: wgpu::TextureView,
+    previous_camera_view_projection: Mat4,
+    temporal_history_valid: bool,
     settings: RendererSettings,
     supported_msaa_samples: Vec<u32>,
     depth_view: wgpu::TextureView,
@@ -323,7 +331,8 @@ pub struct Renderer {
     missing_mesh_warnings: HashSet<MeshId>,
     missing_material_warnings: HashSet<MaterialId>,
     shadow_bounds: Vec<(Vec3, f32)>,
-    batches: HashMap<(MeshId, MaterialId), Vec<InstanceRaw>>,
+    lod_levels_by_object_id: Vec<Option<(MeshId, usize)>>,
+    batches: HashMap<(MeshId, MaterialId, usize), Vec<InstanceRaw>>,
     shadow_batches: HashMap<(MeshId, MaterialId), Vec<InstanceRaw>>,
     outline_instances_by_mesh: HashMap<MeshId, Vec<InstanceRaw>>,
     outline_mesh_order: Vec<MeshId>,
@@ -462,6 +471,8 @@ impl Renderer {
             hdr_output_view,
             postprocess_sampler,
             postprocess_bind_group,
+            temporal_history_texture,
+            temporal_history_view,
         } = SceneColorTargets::new(
             &device,
             &pipeline_bundle.scene_color_bind_group_layout,
@@ -592,6 +603,7 @@ impl Renderer {
                 roughness: 0.92,
                 metallic: 0.0,
                 specular_factor: 0.0,
+                texture_flags: MATERIAL_TEXTURE_BASE_COLOR,
                 ..Default::default()
             },
             Some("dark grey floor"),
@@ -743,6 +755,10 @@ impl Renderer {
             environment_bind_group,
             environment_bind_group_layout: pipeline_bundle.environment_bind_group_layout,
             scene_color_bind_group_layout: pipeline_bundle.scene_color_bind_group_layout,
+            _temporal_history_texture: temporal_history_texture,
+            _temporal_history_view: temporal_history_view,
+            previous_camera_view_projection: Mat4::IDENTITY,
+            temporal_history_valid: false,
             settings,
             supported_msaa_samples,
             depth_view,
@@ -758,6 +774,7 @@ impl Renderer {
             missing_mesh_warnings: HashSet::new(),
             missing_material_warnings: HashSet::new(),
             shadow_bounds: Vec::new(),
+            lod_levels_by_object_id: Vec::new(),
             batches: HashMap::new(),
             shadow_batches: HashMap::new(),
             outline_instances_by_mesh: HashMap::new(),
@@ -928,6 +945,7 @@ impl Renderer {
     }
 
     fn resize_render_targets(&mut self) {
+        self.temporal_history_valid = false;
         let w = scaled_render_dimension(self.config.width, self.settings.render_scale);
         let h = scaled_render_dimension(self.config.height, self.settings.render_scale);
         self.resize_msaa_targets(w, h);
@@ -946,6 +964,8 @@ impl Renderer {
         self.hdr_output_view = targets.hdr_output_view;
         self._postprocess_sampler = targets.postprocess_sampler;
         self.postprocess_bind_group = targets.postprocess_bind_group;
+        self._temporal_history_texture = targets.temporal_history_texture;
+        self._temporal_history_view = targets.temporal_history_view;
     }
 
     fn resize_msaa_targets(&mut self, w: u32, h: u32) {
@@ -1150,6 +1170,11 @@ impl Renderer {
         }
         let render_scale_changed = self.settings.render_scale != settings.render_scale;
         let msaa_samples_changed = self.settings.msaa_samples != settings.msaa_samples;
+        let temporal_upscaling_changed =
+            self.settings.temporal_upscaling != settings.temporal_upscaling;
+        if temporal_upscaling_changed {
+            self.temporal_history_valid = false;
+        }
         if self.settings.unlocked_fps != settings.unlocked_fps {
             self.config.present_mode = if settings.unlocked_fps {
                 wgpu::PresentMode::AutoNoVsync

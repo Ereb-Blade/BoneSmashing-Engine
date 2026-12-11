@@ -399,6 +399,7 @@ pub struct World {
     objects: Vec<RenderObject>,
     object_ids: Vec<ObjectId>,
     object_indices: HashMap<ObjectId, usize>,
+    occluder_objects: Vec<ObjectId>,
     next_object_id: usize,
     standalone_objects: Vec<ObjectId>,
     model_groups: Vec<ModelGroup>,
@@ -943,6 +944,7 @@ impl World {
             objects: Vec::new(),
             object_ids: Vec::new(),
             object_indices: HashMap::new(),
+            occluder_objects: Vec::new(),
             next_object_id: 0,
             standalone_objects: Vec::new(),
             model_groups: Vec::new(),
@@ -1211,6 +1213,7 @@ impl World {
     }
 
     fn push_object(&mut self, object: RenderObject) -> ObjectId {
+        let is_occluder = object.is_occluder();
         let id = ObjectId(self.next_object_id);
         self.next_object_id = self
             .next_object_id
@@ -1219,6 +1222,9 @@ impl World {
         self.object_indices.insert(id, self.objects.len());
         self.object_ids.push(id);
         self.objects.push(object);
+        if is_occluder {
+            self.occluder_objects.push(id);
+        }
         self.mark_object_dirty(id);
         self.events.push(WorldEvent::ObjectSpawned(id));
         id
@@ -1475,6 +1481,10 @@ impl World {
         self.object_indices.get(&id).copied()
     }
 
+    pub(crate) fn occluder_object_ids(&self) -> &[ObjectId] {
+        &self.occluder_objects
+    }
+
     pub fn standalone_objects(&self) -> &[ObjectId] {
         &self.standalone_objects
     }
@@ -1659,6 +1669,19 @@ impl World {
             .parent_node()
             .or_else(|| object.model_group())
             .is_none_or(|group_id| self.is_model_group_active(group_id))
+    }
+
+    pub(crate) fn is_object_active_at(&self, index: usize) -> bool {
+        let (Some(object), Some(&object_id)) =
+            (self.objects.get(index), self.object_ids.get(index))
+        else {
+            return false;
+        };
+        !self.inactive_objects.contains(&object_id)
+            && object
+                .parent_node()
+                .or_else(|| object.model_group())
+                .is_none_or(|group_id| self.is_model_group_active(group_id))
     }
 
     pub fn set_object_active(&mut self, id: ObjectId, active: bool) -> Result<(), String> {
@@ -1911,6 +1934,7 @@ impl World {
     pub fn remove_object(&mut self, id: ObjectId) -> Option<RenderObject> {
         let object = self.remove_object_storage(id)?;
         self.standalone_objects.retain(|&object_id| object_id != id);
+        self.occluder_objects.retain(|&object_id| object_id != id);
         self.inactive_objects.remove(&id);
 
         if let Some(group_id) = object.model_group()
@@ -2302,6 +2326,47 @@ mod tests {
             world
                 .add_local_light(LocalLight::point("Overflow", [0.0, 0.0, 0.0]))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn object_activity_by_index_matches_id_based_activity() {
+        let mut world = World::new();
+        let standalone = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        let group = world.add_model_group("Group", std::path::PathBuf::new(), Transform::default());
+        let grouped = world
+            .add_group_object(
+                group,
+                RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)),
+            )
+            .unwrap();
+
+        assert!(world.is_object_active_at(0));
+        assert!(world.is_object_active_at(1));
+        assert!(!world.is_object_active_at(2));
+        assert_eq!(
+            world.is_object_active_at(0),
+            world.is_object_active(standalone)
+        );
+        assert_eq!(
+            world.is_object_active_at(1),
+            world.is_object_active(grouped)
+        );
+        world.set_object_active(standalone, false).unwrap();
+        world.set_model_group_active(group, false).unwrap();
+        assert!(!world.is_object_active_at(0));
+        assert!(!world.is_object_active_at(1));
+        assert_eq!(
+            world.is_object_active_at(0),
+            world.is_object_active(standalone)
+        );
+        assert_eq!(
+            world.is_object_active_at(1),
+            world.is_object_active(grouped)
         );
     }
 

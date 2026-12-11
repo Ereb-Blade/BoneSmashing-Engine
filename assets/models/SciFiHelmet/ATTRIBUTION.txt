@@ -1,0 +1,10 @@
+SciFi Helmet
+
+Source:
+https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea/Models/SciFiHelmet
+
+Model: Michael Pavlovic, 2017, CC0-1.0.
+glTF conversion: Norbert Nopper, 2017, CC0-1.0.
+
+The original glTF files are included unchanged. The model license is in
+LICENSE.md; metadata documentation is CC BY 4.0 as stated there.

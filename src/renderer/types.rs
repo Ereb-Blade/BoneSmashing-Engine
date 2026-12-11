@@ -30,6 +30,12 @@ pub(crate) struct RendererEditorSnapshot<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LodLevelStats {
+    pub(crate) instances: usize,
+    pub(crate) triangles: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RenderTimings {
     pub ui_cpu_ms: f32,
     pub world_update_cpu_ms: f32,
@@ -54,4 +60,5 @@ pub struct RenderTimings {
     pub active_materials: usize,
     pub render_batches: usize,
     pub active_instances: usize,
+    pub(crate) lod_levels: [LodLevelStats; 3],
 }

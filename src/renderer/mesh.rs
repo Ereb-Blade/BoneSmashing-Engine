@@ -1,4 +1,5 @@
 use glam::Vec3;
+use meshopt_pure::{simplify, simplify_sloppy};
 use wgpu::util::DeviceExt;
 
 #[cfg(test)]
@@ -84,6 +85,8 @@ pub struct Mesh {
     pub uv_sets_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
+    lod_index_buffers: Vec<wgpu::Buffer>,
+    lod_index_counts: Vec<u32>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub bounds_center: Vec3,
@@ -117,6 +120,7 @@ pub(crate) fn pack_morph_targets(
                 "morph target {target_index} does not match the mesh vertex count"
             ));
         }
+
         for vertex_index in 0..vertex_count {
             let position = target.positions[vertex_index];
             let normal = target
@@ -137,7 +141,112 @@ pub(crate) fn pack_morph_targets(
     Ok(deltas)
 }
 
+fn generate_lod_index_data(vertices: &[Vertex], indices: &[u32]) -> Vec<Vec<u32>> {
+    let mut counts = vec![indices.len() as u32];
+    let mut lods = Vec::new();
+    let positions: Vec<f32> = vertices
+        .iter()
+        .flat_map(|vertex| [vertex.position[0], vertex.position[1], vertex.position[2]])
+        .collect();
+    for lod in 1..=2 {
+        let fraction = if lod == 1 { 0.5 } else { 0.25 };
+        let target_index_count = ((indices.len() as f32 * fraction).round() as usize / 3) * 3;
+        if target_index_count == 0 || target_index_count >= indices.len() {
+            continue;
+        }
+        let mut lod_indices = vec![0_u32; indices.len()];
+        let lod_result = simplify(
+            &mut lod_indices,
+            indices,
+            indices.len(),
+            &positions,
+            vertices.len(),
+            12,
+            target_index_count,
+            0.1 * lod as f32,
+            0,
+            None,
+        );
+        let mut lod_count = lod_result.unwrap_or_default();
+        if lod_count == 0 || lod_count > target_index_count.saturating_mul(11) / 10 {
+            lod_count = match simplify_sloppy(
+                &mut lod_indices,
+                indices,
+                indices.len(),
+                &positions,
+                vertices.len(),
+                12,
+                None,
+                target_index_count,
+                0.1 * lod as f32,
+                None,
+            ) {
+                Ok(lod_count) => lod_count,
+                Err(error) => {
+                    eprintln!("Could not simplify LOD {lod}: {error}");
+                    continue;
+                }
+            };
+        }
+        if lod_count == 0 {
+            continue;
+        }
+        let lod_count = (lod_count / 3) * 3;
+        if lod_count == 0 || lod_count >= counts.last().copied().unwrap_or(u32::MAX) as usize {
+            continue;
+        }
+        lod_indices.truncate(lod_count);
+        lods.push(lod_indices);
+        counts.push(lod_count as u32);
+    }
+    debug_assert_eq!(counts.len(), lods.len() + 1);
+    lods
+}
+
+fn generate_lod_indices(
+    device: &wgpu::Device,
+    vertices: &[Vertex],
+    indices: &[u32],
+    label: Option<&str>,
+) -> (Vec<wgpu::Buffer>, Vec<u32>) {
+    let lods = generate_lod_index_data(vertices, indices);
+    let mut counts = Vec::with_capacity(lods.len() + 1);
+    counts.push(indices.len() as u32);
+    let buffers = lods
+        .into_iter()
+        .enumerate()
+        .map(|(index, lod_indices)| {
+            counts.push(lod_indices.len() as u32);
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: label
+                    .map(|name| format!("{name} LOD {} index buffer", index + 1))
+                    .as_deref(),
+                contents: bytemuck::cast_slice(&lod_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            })
+        })
+        .collect();
+    (buffers, counts)
+}
+
 impl Mesh {
+    pub(crate) fn has_lod_levels(&self) -> bool {
+        !self.lod_index_buffers.is_empty()
+    }
+
+    pub(crate) fn lod_index_count(&self, lod: usize) -> u32 {
+        self.lod_index_counts
+            .get(lod)
+            .copied()
+            .unwrap_or(self.num_indices)
+    }
+
+    pub(crate) fn lod_index_buffer(&self, lod: usize) -> &wgpu::Buffer {
+        self.lod_index_buffers
+            .get(lod)
+            .unwrap_or(&self.index_buffer)
+    }
+
     pub fn from_slices(
         device: &wgpu::Device,
         vertices: &[Vertex],
@@ -225,6 +334,13 @@ impl Mesh {
             contents: bytemuck::cast_slice(indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let (lod_buffers, mut lod_index_counts) =
+            generate_lod_indices(device, vertices, indices, label);
+        let mut lod_index_buffers = vec![index_buffer.clone()];
+        lod_index_buffers.extend(lod_buffers);
+        if lod_index_counts.len() > lod_index_buffers.len() {
+            lod_index_counts.truncate(lod_index_buffers.len());
+        }
 
         Self {
             vertex_buffer,
@@ -233,6 +349,8 @@ impl Mesh {
             uv_sets_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            lod_index_buffers,
+            lod_index_counts,
             bounds_min,
             bounds_max,
             bounds_center,
@@ -535,6 +653,33 @@ pub const CUBE_INDICES: &[u32] = &[
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn sci_fi_helmet_generates_smaller_lod_meshes() {
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("models")
+            .join("SciFiHelmet")
+            .join("glTF")
+            .join("SciFiHelmet.gltf");
+        let crate::asset::ParsedAsset::Gltf(model) =
+            crate::asset::parse_asset(&model_path).expect("SciFi Helmet asset")
+        else {
+            panic!("SciFi Helmet must load as glTF");
+        };
+        let primitive = &model.primitives[0].mesh;
+        let lods = generate_lod_index_data(&primitive.vertices, &primitive.indices);
+
+        assert_eq!(
+            lods.len(),
+            2,
+            "generated LOD index counts: {:?}",
+            lods.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        assert!(lods[0].len() < primitive.indices.len() / 2);
+        assert!(lods[1].len() < lods[0].len());
+        assert!(lods.iter().all(|indices| indices.len() % 3 == 0));
+    }
 
     #[test]
     fn mesh_bounds_cover_all_vertices() {

@@ -1,0 +1,115 @@
+{
+  "version": 13,
+  "groups": [
+    {
+      "name": "LOD 0 - Full detail",
+      "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+      "position": [-7.5, 1.55, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.85, 0.85, 0.85]
+    },
+    {
+      "name": "LOD 1 - Half detail",
+      "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+      "position": [0.0, 1.55, -15.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.85, 0.85, 0.85]
+    },
+    {
+      "name": "LOD 2 - Quarter detail",
+      "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+      "position": [7.5, 1.55, -35.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.85, 0.85, 0.85]
+    }
+  ],
+  "objects": [
+    {
+      "source": { "type": "built_in", "mesh_id": 1, "material_id": 0 },
+      "name": "Showcase floor",
+      "position": [0.0, -0.08, -16.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [20.0, 1.0, 44.0]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 1 },
+      "name": "Near display plinth",
+      "position": [-7.5, 0.12, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [2.6, 0.24, 2.6]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 2 },
+      "name": "Middle display plinth",
+      "position": [0.0, 0.12, -15.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [2.6, 0.24, 2.6]
+    },
+    {
+      "source": { "type": "built_in", "mesh_id": 0, "material_id": 4 },
+      "name": "Far display plinth",
+      "position": [7.5, 0.12, -35.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [2.6, 0.24, 2.6]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 0,
+      "name": "Full detail helmet",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 1,
+      "name": "Half detail helmet",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    {
+      "source": {
+        "type": "asset",
+        "path": "../models/SciFiHelmet/glTF/SciFiHelmet.gltf",
+        "instance_index": 0
+      },
+      "model_group": 2,
+      "name": "Quarter detail helmet",
+      "position": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [1.0, 1.0, 1.0]
+    }
+  ],
+  "camera": {
+    "position": [0.0, 5.5, 25.0],
+    "yaw": -1.5707964,
+    "pitch": -0.13,
+    "up": [0.0, 1.0, 0.0]
+  },
+  "renderer_settings": {
+    "key_light_yaw_degrees": -142.0,
+    "key_light_elevation_degrees": -53.0,
+    "key_light_intensity": 3.5,
+    "fill_light_intensity": 0.8,
+    "environment_intensity": 1.1,
+    "exposure_ev": 0.1,
+    "shadows_enabled": true,
+    "shadow_pcf_samples": 16,
+    "debug_view": 0,
+    "unlocked_fps": true,
+    "render_scale": 1.0,
+    "msaa_samples": 1
+  },
+  "environment": {
+    "path": "../environments/industrial_sunset_02_2k.hdr"
+  }
+}

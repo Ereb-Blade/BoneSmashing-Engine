@@ -66,12 +66,12 @@ impl InstanceRaw {
     }
 }
 
-pub(crate) type DrawBatch = (MeshId, MaterialId, Range<u32>, bool);
+pub(crate) type DrawBatch = (MeshId, MaterialId, Range<u32>, bool, usize);
 pub(crate) type TransparentObject = (f32, usize, MeshId, MaterialId, InstanceRaw);
 pub(crate) type ShadowBatch = (MeshId, MaterialId, Range<u32>);
 
 pub(crate) fn rebuild_draw_batches(
-    batches: &HashMap<(MeshId, MaterialId), Vec<InstanceRaw>>,
+    batches: &HashMap<(MeshId, MaterialId, usize), Vec<InstanceRaw>>,
     shadow_batches: &HashMap<(MeshId, MaterialId), Vec<InstanceRaw>>,
     transparent_objects: &[TransparentObject],
     shadow_maps_enabled: bool,
@@ -81,13 +81,24 @@ pub(crate) fn rebuild_draw_batches(
     Vec<DrawBatch>,
     Vec<ShadowBatch>,
 ) {
-    let mut all_instances = Vec::new();
-    let mut shadow_instances = Vec::new();
-    let mut draw_batches = Vec::new();
-    let mut shadow_draw_batches = Vec::new();
+    let opaque_instance_count: usize = batches.values().map(Vec::len).sum();
+    let mut all_instances = Vec::with_capacity(opaque_instance_count + transparent_objects.len());
+    let shadow_instance_count = if shadow_maps_enabled {
+        shadow_batches.values().map(Vec::len).sum()
+    } else {
+        0
+    };
+    let mut shadow_instances = Vec::with_capacity(shadow_instance_count);
+    let mut draw_batches = Vec::with_capacity(batches.len() + transparent_objects.len());
+    let mut shadow_draw_batches = Vec::with_capacity(if shadow_maps_enabled {
+        shadow_batches.len()
+    } else {
+        0
+    });
 
     if shadow_maps_enabled {
-        let mut sorted: Vec<_> = shadow_batches.iter().collect();
+        let mut sorted = Vec::with_capacity(shadow_batches.len());
+        sorted.extend(shadow_batches.iter());
         sorted.sort_by_key(|((mesh_id, material_id), _)| (mesh_id.0, material_id.0));
         for (&(mesh_id, material_id), instances) in sorted {
             if instances.is_empty() {
@@ -100,21 +111,22 @@ pub(crate) fn rebuild_draw_batches(
         }
     }
 
-    let mut sorted: Vec<_> = batches.iter().collect();
-    sorted.sort_by_key(|((mesh_id, material_id), _)| (mesh_id.0, material_id.0));
-    for (&(mesh_id, material_id), instances) in sorted {
+    let mut sorted = Vec::with_capacity(batches.len());
+    sorted.extend(batches.iter());
+    sorted.sort_by_key(|((mesh_id, material_id, lod), _)| (mesh_id.0, material_id.0, *lod));
+    for (&(mesh_id, material_id, lod), instances) in sorted {
         if instances.is_empty() {
             continue;
         }
         let start = all_instances.len() as u32;
         let count = instances.len() as u32;
         all_instances.extend_from_slice(instances);
-        draw_batches.push((mesh_id, material_id, start..start + count, false));
+        draw_batches.push((mesh_id, material_id, start..start + count, false, lod));
     }
     for &(_, _, mesh_id, material_id, instance) in transparent_objects {
         let start = all_instances.len() as u32;
         all_instances.push(instance);
-        draw_batches.push((mesh_id, material_id, start..start + 1, true));
+        draw_batches.push((mesh_id, material_id, start..start + 1, true, 0));
     }
     (
         all_instances,
@@ -146,12 +158,12 @@ mod tests {
             InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 0, 0, [10, 2, 0, 3]),
             InstanceRaw::from_model_with_morph(Mat4::IDENTITY, 0, 0, [10, 2, 2, 3]),
         ];
-        let batches = HashMap::from([((mesh_id, material_id), instances)]);
+        let batches = HashMap::from([((mesh_id, material_id, 0), instances)]);
 
         let (all_instances, _, draw_batches, _) =
             rebuild_draw_batches(&batches, &HashMap::new(), &[], false);
 
-        assert_eq!(draw_batches, [(mesh_id, material_id, 0..2, false)]);
+        assert_eq!(draw_batches, [(mesh_id, material_id, 0..2, false, 0)]);
         assert_eq!(all_instances[0].morph_info(), [10, 2, 0, 3]);
         assert_eq!(all_instances[1].morph_info(), [10, 2, 2, 3]);
     }

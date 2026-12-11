@@ -45,6 +45,7 @@ struct Camera {
     view_proj: mat4x4<f32>,
     inverse_view_proj: mat4x4<f32>,
     view_pos: vec4<f32>,
+    previous_view_proj: mat4x4<f32>,
 };
 
 struct LocalLight {
@@ -184,6 +185,9 @@ struct SpotShadowMatrices {
 const PI: f32 = 3.14159265359;
 const MATERIAL_TEXTURE_SPECULAR = 1u;
 const MATERIAL_TEXTURE_SPECULAR_COLOR = 2u;
+const MATERIAL_TEXTURE_BASE_COLOR = 4u;
+const MATERIAL_TEXTURE_METALLIC_ROUGHNESS = 8u;
+const MATERIAL_TEXTURE_OCCLUSION = 16u;
 
 fn safe_normalize(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length_squared = dot(value, value);

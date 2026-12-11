@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
 use crate::asset::image::generate_mip_levels_with_alpha;
 use crate::asset::material::{
+    MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_OCCLUSION,
     MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, MaterialParams,
 };
 use crate::asset::mesh::{MeshData, ObjModelData};
@@ -588,7 +589,13 @@ impl AssetUploadContext<'_> {
                     texture_flags: (u32::from(material_data.specular_image.is_some())
                         * MATERIAL_TEXTURE_SPECULAR)
                         | (u32::from(material_data.specular_color_image.is_some())
-                            * MATERIAL_TEXTURE_SPECULAR_COLOR),
+                            * MATERIAL_TEXTURE_SPECULAR_COLOR)
+                        | (u32::from(material_data.base_color_image.is_some())
+                            * MATERIAL_TEXTURE_BASE_COLOR)
+                        | (u32::from(material_data.metallic_roughness_image.is_some())
+                            * MATERIAL_TEXTURE_METALLIC_ROUGHNESS)
+                        | (u32::from(material_data.occlusion_image.is_some())
+                            * MATERIAL_TEXTURE_OCCLUSION),
                     emissive_factor: material_data.emissive_factor,
                     emissive_strength: material_data.emissive_strength,
                     occlusion_strength: material_data.occlusion_strength,

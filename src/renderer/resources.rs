@@ -16,6 +16,8 @@ pub(crate) struct SceneColorTargets {
     pub(crate) hdr_output_view: wgpu::TextureView,
     pub(crate) postprocess_sampler: wgpu::Sampler,
     pub(crate) postprocess_bind_group: wgpu::BindGroup,
+    pub(crate) temporal_history_texture: wgpu::Texture,
+    pub(crate) temporal_history_view: wgpu::TextureView,
 }
 
 impl SceneColorTargets {
@@ -26,6 +28,13 @@ impl SceneColorTargets {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Self {
+        let (temporal_history_texture, temporal_history_view) = create_scene_color_texture(
+            device,
+            width,
+            height,
+            format,
+            wgpu::TextureUsages::COPY_DST,
+        );
         let (scene_color_texture, scene_color_view) = create_scene_color_texture(
             device,
             width,
@@ -33,8 +42,12 @@ impl SceneColorTargets {
             format,
             wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         );
-        let (scene_color_sampler, scene_color_bind_group) =
-            create_scene_color_bind_group(device, layout, &scene_color_view);
+        let (scene_color_sampler, scene_color_bind_group) = create_scene_color_bind_group(
+            device,
+            layout,
+            &scene_color_view,
+            &temporal_history_view,
+        );
         let (hdr_output_texture, hdr_output_view) = create_scene_color_texture(
             device,
             width,
@@ -43,7 +56,7 @@ impl SceneColorTargets {
             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         );
         let (postprocess_sampler, postprocess_bind_group) =
-            create_scene_color_bind_group(device, layout, &hdr_output_view);
+            create_scene_color_bind_group(device, layout, &hdr_output_view, &temporal_history_view);
 
         Self {
             scene_color_texture,
@@ -54,6 +67,8 @@ impl SceneColorTargets {
             hdr_output_view,
             postprocess_sampler,
             postprocess_bind_group,
+            temporal_history_texture,
+            temporal_history_view,
         }
     }
 }
@@ -174,6 +189,7 @@ pub(crate) fn create_scene_color_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     view: &wgpu::TextureView,
+    history_view: &wgpu::TextureView,
 ) -> (wgpu::Sampler, wgpu::BindGroup) {
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("scene color sampler"),
@@ -193,6 +209,14 @@ pub(crate) fn create_scene_color_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(history_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
                 resource: wgpu::BindingResource::Sampler(&sampler),
             },
         ],

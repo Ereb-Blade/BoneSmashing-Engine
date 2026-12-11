@@ -35,6 +35,7 @@ pub struct CameraUniform {
     pub mvp: [[f32; 4]; 4],
     pub inverse_mvp: [[f32; 4]; 4],
     pub view_pos: [f32; 4], // Позиция камеры в мире для расчета бликов
+    pub previous_mvp: [[f32; 4]; 4],
 }
 
 impl CameraUniform {
@@ -43,14 +44,31 @@ impl CameraUniform {
             mvp: Mat4::IDENTITY.to_cols_array_2d(),
             inverse_mvp: Mat4::IDENTITY.to_cols_array_2d(),
             view_pos: [0.0; 4],
+            previous_mvp: Mat4::IDENTITY.to_cols_array_2d(),
         }
     }
 
     pub fn update_view_proj(&mut self, camera: &Camera) {
         let view_projection = camera.build_view_projection_matrix();
+        self.update_view_proj_with_previous(camera, view_projection, false);
+    }
+
+    pub fn update_view_proj_with_previous(
+        &mut self,
+        camera: &Camera,
+        previous_view_projection: Mat4,
+        history_valid: bool,
+    ) {
+        let view_projection = camera.build_view_projection_matrix();
         self.mvp = view_projection.to_cols_array_2d();
         self.inverse_mvp = view_projection.inverse().to_cols_array_2d();
-        self.view_pos = [camera.eye.x, camera.eye.y, camera.eye.z, 1.0];
+        self.view_pos = [
+            camera.eye.x,
+            camera.eye.y,
+            camera.eye.z,
+            if history_valid { 1.0 } else { 0.0 },
+        ];
+        self.previous_mvp = previous_view_projection.to_cols_array_2d();
     }
 }
 
@@ -153,6 +171,20 @@ mod tests {
         controller.update_camera(&mut camera, &input, 1.0);
 
         assert_ne!(camera.eye, Vec3::ZERO);
+    }
+
+    #[test]
+    fn temporal_camera_uniform_tracks_previous_matrix_and_history_validity() {
+        let camera = test_camera();
+        let previous = Mat4::from_translation(Vec3::X);
+        let mut uniform = CameraUniform::new();
+
+        uniform.update_view_proj_with_previous(&camera, previous, true);
+
+        assert_eq!(uniform.previous_mvp, previous.to_cols_array_2d());
+        assert_eq!(uniform.view_pos[3], 1.0);
+        uniform.update_view_proj_with_previous(&camera, previous, false);
+        assert_eq!(uniform.view_pos[3], 0.0);
     }
 
     #[test]

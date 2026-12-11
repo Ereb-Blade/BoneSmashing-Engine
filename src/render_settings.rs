@@ -13,6 +13,9 @@ pub struct RendererSettings {
     pub debug_view: u32,
     pub unlocked_fps: bool,
     pub render_scale: f32,
+    pub adaptive_render_scale: bool,
+    pub occlusion_culling: bool,
+    pub temporal_upscaling: bool,
     pub msaa_samples: u32,
 }
 
@@ -30,6 +33,9 @@ impl Default for RendererSettings {
             debug_view: 0,
             unlocked_fps: true,
             render_scale: 0.75,
+            adaptive_render_scale: true,
+            occlusion_culling: true,
+            temporal_upscaling: true,
             msaa_samples: 1,
         }
     }

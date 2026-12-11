@@ -4,83 +4,33 @@ fn fs_main(
     v: VsOut,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    let base_uv = transform_uv(get_uv(
-        material.base_color_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.base_color_uv_transform);
-    let metallic_roughness_uv = transform_uv(get_uv(
-        material.metallic_roughness_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.metallic_roughness_uv_transform);
-    let normal_uv = transform_uv(get_uv(
-        material.normal_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.normal_uv_transform);
-    let occlusion_uv = transform_uv(get_uv(
-        material.occlusion_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.occlusion_uv_transform);
-    let emissive_uv = transform_uv(get_uv(
-        material.emissive_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.emissive_uv_transform);
-    let specular_uv = transform_uv(get_uv(
-        material.specular_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.specular_uv_transform);
-    let specular_color_uv = transform_uv(get_uv(
-        material.specular_color_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.specular_color_uv_transform);
-    let clearcoat_uv = transform_uv(get_uv(
-        material.clearcoat_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.clearcoat_uv_transform);
-    let clearcoat_roughness_uv = transform_uv(get_uv(
-        material.clearcoat_roughness_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.clearcoat_roughness_uv_transform);
-    let clearcoat_normal_uv = transform_uv(get_uv(
-        material.clearcoat_normal_tex_coord,
-        v.tex_coords,
-        v.tex_coords_1,
-        v.tex_coords_2,
-        v.tex_coords_3,
-    ), material.clearcoat_normal_uv_transform);
-    let tex_color = textureSample(t_diffuse, s_diffuse, base_uv);
+    var tex_color = vec4<f32>(1.0);
+    if (material.texture_flags & MATERIAL_TEXTURE_BASE_COLOR) != 0u {
+        let base_uv = transform_uv(get_uv(
+            material.base_color_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.base_color_uv_transform);
+        tex_color = textureSample(t_diffuse, s_diffuse, base_uv);
+    }
     let surface_color = tex_color * vec4<f32>(v.color, 1.0) * material.base_color;
-    let metallic_roughness = textureSample(
-        t_metallic_roughness,
-        s_metallic_roughness,
-        metallic_roughness_uv,
-    );
+    var metallic_roughness = vec4<f32>(1.0);
+    if (material.texture_flags & MATERIAL_TEXTURE_METALLIC_ROUGHNESS) != 0u {
+        let metallic_roughness_uv = transform_uv(get_uv(
+            material.metallic_roughness_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.metallic_roughness_uv_transform);
+        metallic_roughness = textureSample(
+            t_metallic_roughness,
+            s_metallic_roughness,
+            metallic_roughness_uv,
+        );
+    }
     if material.alpha_mode == 1u && surface_color.a < material.alpha_cutoff {
         discard;
     }
@@ -95,6 +45,13 @@ fn fs_main(
     let shadow_offset_normal = normal;
     let geometric_normal = get_face_normal(v.world_pos, normal);
     if material.normal_scale != 0.0 {
+        let normal_uv = transform_uv(get_uv(
+            material.normal_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.normal_uv_transform);
         normal = apply_normal_map(
             normal,
             v.world_tangent,
@@ -105,6 +62,13 @@ fn fs_main(
     }
     var clearcoat_factor = 0.0;
     if material.clearcoat_factor > 0.0 {
+        let clearcoat_uv = transform_uv(get_uv(
+            material.clearcoat_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.clearcoat_uv_transform);
         clearcoat_factor = clamp(
             material.clearcoat_factor * textureSample(t_clearcoat, s_diffuse, clearcoat_uv).r,
             0.0,
@@ -115,6 +79,13 @@ fn fs_main(
     var clearcoat_roughness = 1.0;
     if clearcoat_factor > 0.0 {
         if material.clearcoat_normal_scale != 0.0 {
+            let clearcoat_normal_uv = transform_uv(get_uv(
+                material.clearcoat_normal_tex_coord,
+                v.tex_coords,
+                v.tex_coords_1,
+                v.tex_coords_2,
+                v.tex_coords_3,
+            ), material.clearcoat_normal_uv_transform);
             clearcoat_normal = apply_normal_map(
                 normal,
                 v.world_tangent,
@@ -124,6 +95,13 @@ fn fs_main(
                 material.clearcoat_normal_uv_transform,
             );
         }
+        let clearcoat_roughness_uv = transform_uv(get_uv(
+            material.clearcoat_roughness_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.clearcoat_roughness_uv_transform);
         clearcoat_roughness = clamp(
             material.clearcoat_roughness_factor
                 * textureSample(t_clearcoat_roughness, s_diffuse, clearcoat_roughness_uv).g,
@@ -143,12 +121,26 @@ fn fs_main(
     var roughness = clamp(material.roughness * metallic_roughness.g, 0.045, 1.0);
     var specular_glossiness = vec4<f32>(1.0);
     if (material.texture_flags & MATERIAL_TEXTURE_SPECULAR_COLOR) != 0u {
+        let specular_color_uv = transform_uv(get_uv(
+            material.specular_color_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.specular_color_uv_transform);
         specular_glossiness = textureSample(t_specular_color, s_diffuse, specular_color_uv);
     }
     var specular_texture = vec4<f32>(1.0);
     if material.pbr_workflow == 0u
         && (material.texture_flags & MATERIAL_TEXTURE_SPECULAR) != 0u
     {
+        let specular_uv = transform_uv(get_uv(
+            material.specular_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.specular_uv_transform);
         specular_texture = textureSample(t_specular, s_diffuse, specular_uv);
     }
     if material.pbr_workflow == 1u {
@@ -285,7 +277,16 @@ fn fs_main(
     let diffuse_weight = (vec3<f32>(1.0) - fresnel_roughness) * (1.0 - metallic);
     let env_intensity = light.ambient_top.a;
     var ambient_occlusion = 1.0;
-    if material.occlusion_strength != 0.0 {
+    if material.occlusion_strength != 0.0
+        && (material.texture_flags & MATERIAL_TEXTURE_OCCLUSION) != 0u
+    {
+        let occlusion_uv = transform_uv(get_uv(
+            material.occlusion_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.occlusion_uv_transform);
         ambient_occlusion = mix(
             1.0,
             textureSample(t_occlusion, s_diffuse, occlusion_uv).r,
@@ -344,6 +345,13 @@ fn fs_main(
     if material.emissive_strength != 0.0
         && any(material.emissive_factor != vec3<f32>(0.0))
     {
+        let emissive_uv = transform_uv(get_uv(
+            material.emissive_tex_coord,
+            v.tex_coords,
+            v.tex_coords_1,
+            v.tex_coords_2,
+            v.tex_coords_3,
+        ), material.emissive_uv_transform);
         emissive = material.emissive_factor * material.emissive_strength
             * textureSample(t_emissive, s_diffuse, emissive_uv).rgb;
     }

@@ -341,6 +341,7 @@ pub struct RenderObject {
     asset_source: Option<AssetSource>,
     model_group: Option<ModelGroupId>,
     parent_node: Option<ModelGroupId>,
+    occluder: bool,
     components: Vec<ObjectComponent>,
 }
 
@@ -357,6 +358,7 @@ impl RenderObject {
             asset_source: None,
             model_group: None,
             parent_node: None,
+            occluder: false,
             components: Vec::new(),
         }
     }
@@ -379,6 +381,11 @@ impl RenderObject {
         self
     }
 
+    pub fn with_occluder(mut self, occluder: bool) -> Self {
+        self.occluder = occluder;
+        self
+    }
+
     pub fn asset_source(&self) -> Option<&AssetSource> {
         self.asset_source.as_ref()
     }
@@ -393,6 +400,10 @@ impl RenderObject {
 
     pub fn parent_node(&self) -> Option<ModelGroupId> {
         self.parent_node
+    }
+
+    pub fn is_occluder(&self) -> bool {
+        self.occluder
     }
 
     pub(crate) fn set_parent_node(&mut self, parent_node: Option<ModelGroupId>) {

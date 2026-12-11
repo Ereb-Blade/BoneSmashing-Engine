@@ -23,7 +23,14 @@ impl Renderer {
         self.queue
             .write_buffer(&self._light_buffer, 0, bytemuck::bytes_of(&light_uniform));
         let mut camera_uniform = CameraUniform::new();
-        camera_uniform.update_view_proj(camera);
+        let current_view_projection = camera.build_view_projection_matrix();
+        camera_uniform.update_view_proj_with_previous(
+            camera,
+            self.previous_camera_view_projection,
+            self.settings.temporal_upscaling && self.temporal_history_valid,
+        );
+        self.previous_camera_view_projection = current_view_projection;
+        self.temporal_history_valid = self.settings.temporal_upscaling;
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
 
@@ -48,6 +55,53 @@ impl Renderer {
         self.timings.world_transform_cpu_ms = transform_started.elapsed().as_secs_f32() * 1000.0;
         let view_projection = camera.build_view_projection_matrix();
         let view_frustum = view_frustum_planes(view_projection);
+        let mut occluder_screen_bounds = Vec::new();
+        if self.settings.occlusion_culling {
+            for &object_id in world.occluder_object_ids() {
+                let Some(object_index) = world.object_index(object_id) else {
+                    continue;
+                };
+                let Some(object) = world.get_object(object_id) else {
+                    continue;
+                };
+                if !world.is_object_active(object_id) || !object.skin_matrices().is_empty() {
+                    continue;
+                }
+                let mesh = self.meshes.get(object.mesh_id.0);
+                let has_morph_targets = mesh.is_some_and(|mesh| {
+                    mesh.morph_target_count() > 0
+                        && object
+                            .morph_weights()
+                            .iter()
+                            .take(mesh.morph_target_count())
+                            .any(|weight| *weight != 0.0)
+                });
+                if has_morph_targets {
+                    continue;
+                }
+                let material_is_opaque =
+                    self.materials
+                        .get(object.material_id.0)
+                        .is_some_and(|material| {
+                            !is_transparent_material(
+                                material.alpha_mode,
+                                material.params.transmission_factor,
+                            )
+                        });
+                if !material_is_opaque {
+                    continue;
+                }
+                let world_bounds = object_world_sphere(
+                    mesh.map(|mesh| (mesh.bounds_center, mesh.bounds_radius)),
+                    self.object_model_matrices[object_index],
+                );
+                if let Some(screen_bounds) =
+                    project_world_sphere_to_screen(world_bounds, view_projection)
+                {
+                    occluder_screen_bounds.push(screen_bounds);
+                }
+            }
+        }
         let spot_shadow_light_indices = shadow_casting_spotlight_indices(world);
         let shadow_maps_enabled =
             self.settings.shadows_enabled || spot_shadow_light_indices.iter().any(Option::is_some);
@@ -58,17 +112,19 @@ impl Renderer {
         )
         .normalize();
         let selected_objects: HashSet<_> = selected_objects.iter().copied().collect();
+        let (_, render_height) = self.render_dimensions();
+        let mut lod_levels = [LodLevelStats::default(); 3];
         for instances in self.outline_instances_by_mesh.values_mut() {
             instances.clear();
         }
         let traversal_started = Instant::now();
         for (object_index, obj) in objects.iter().enumerate() {
-            if world
-                .object_id_at(object_index)
-                .is_some_and(|id| !world.is_object_active(id))
-            {
+            if !world.is_object_active_at(object_index) {
                 continue;
             }
+            let Some(object_id) = world.object_id_at(object_index) else {
+                continue;
+            };
             let model_matrix = self.object_model_matrices[object_index];
             let mesh = self.meshes.get(obj.mesh_id.0);
             let bounds = mesh.map(|mesh| (mesh.bounds_center, mesh.bounds_radius));
@@ -83,13 +139,30 @@ impl Renderer {
                         .any(|weight| *weight != 0.0)
             });
             let has_deformation = is_skinned || has_morph_targets;
-            let world_bounds = if has_deformation {
+            let world_bounds = if is_skinned {
+                skinned_world_sphere(bounds, model_matrix, skin_matrices)
+            } else if has_morph_targets {
                 None
             } else {
                 object_world_sphere(bounds, model_matrix)
             };
-            let camera_visible =
-                object_visible_in_frustum(world_bounds, has_deformation, view_frustum.as_ref());
+            let mut camera_visible = object_visible_at_detail_level(
+                world_bounds,
+                view_frustum.as_ref(),
+                camera.eye,
+                camera_forward,
+                render_height,
+                0.5,
+            );
+            if camera_visible
+                && self.settings.occlusion_culling
+                && !occluder_screen_bounds.is_empty()
+                && !obj.is_occluder()
+                && let Some(candidate) =
+                    project_world_sphere_to_screen(world_bounds, view_projection)
+            {
+                camera_visible = !screen_bounds_occlude(candidate, &occluder_screen_bounds);
+            }
             let material = self.materials.get(obj.material_id.0);
             let is_transparent = material.is_some_and(|material| {
                 is_transparent_material(material.alpha_mode, material.params.transmission_factor)
@@ -138,12 +211,7 @@ impl Renderer {
                 skin_count,
                 morph_info,
             );
-            if camera_visible
-                && mesh.is_some()
-                && world
-                    .object_id_at(object_index)
-                    .is_some_and(|id| selected_objects.contains(&id))
-            {
+            if camera_visible && mesh.is_some() && selected_objects.contains(&object_id) {
                 self.outline_instances_by_mesh
                     .entry(obj.mesh_id)
                     .or_default()
@@ -170,14 +238,33 @@ impl Renderer {
                     instance,
                 ));
             } else {
+                let world_center = model_matrix
+                    .transform_point3(mesh.map_or(Vec3::ZERO, |mesh| mesh.bounds_center));
+                let depth = (world_center - camera.eye).dot(camera_forward).max(0.0);
+                let previous_lod = self
+                    .lod_levels_by_object_id
+                    .get(object_id.0)
+                    .and_then(|entry| *entry)
+                    .filter(|(mesh_id, _)| *mesh_id == obj.mesh_id)
+                    .map(|(_, lod)| lod);
+                let lod = select_lod_level(depth, previous_lod);
+                if self.lod_levels_by_object_id.len() <= object_id.0 {
+                    self.lod_levels_by_object_id.resize(object_id.0 + 1, None);
+                }
+                self.lod_levels_by_object_id[object_id.0] = Some((obj.mesh_id, lod));
+                if let Some(mesh) = mesh.filter(|mesh| mesh.has_lod_levels()) {
+                    lod_levels[lod].instances += 1;
+                    lod_levels[lod].triangles += mesh.lod_index_count(lod) as usize / 3;
+                }
                 self.batches
-                    .entry((obj.mesh_id, obj.material_id))
+                    .entry((obj.mesh_id, obj.material_id, lod))
                     .or_default()
                     .push(instance);
             }
         }
         sort_transparent_objects(&mut self.transparent_objects);
         self.timings.scene_traversal_cpu_ms = traversal_started.elapsed().as_secs_f32() * 1000.0;
+        self.timings.lod_levels = lod_levels;
 
         let batch_started = Instant::now();
         let (all_instances, shadow_instances, draw_batches, shadow_draw_batches) =
@@ -216,23 +303,23 @@ impl Renderer {
         let draw_prep_started = Instant::now();
         self.active_mesh_ids.clear();
         self.active_material_ids.clear();
-        for (mesh_id, material_id, _, _) in &self.draw_batches {
+        for (mesh_id, material_id, _, _, _) in &self.draw_batches {
             self.active_mesh_ids.insert(*mesh_id);
             self.active_material_ids.insert(*material_id);
         }
         let triangle_count = self
             .draw_batches
             .iter()
-            .filter_map(|(mesh_id, _, range, _)| {
+            .filter_map(|(mesh_id, _, range, _, lod)| {
                 self.meshes
                     .get(mesh_id.0)
-                    .map(|mesh| mesh.num_indices as usize / 3 * range.len())
+                    .map(|mesh| mesh.lod_index_count(*lod) as usize / 3 * range.len())
             })
             .sum();
         let opaque_draw_calls = self
             .draw_batches
             .iter()
-            .filter(|(mesh_id, material_id, _, transparent)| {
+            .filter(|(mesh_id, material_id, _, transparent, _)| {
                 !transparent
                     && self.meshes.get(mesh_id.0).is_some()
                     && self.materials.get(material_id.0).is_some()
@@ -241,7 +328,7 @@ impl Renderer {
         let transparent_draw_calls = self
             .draw_batches
             .iter()
-            .filter(|(mesh_id, material_id, _, transparent)| {
+            .filter(|(mesh_id, material_id, _, transparent, _)| {
                 *transparent
                     && self.meshes.get(mesh_id.0).is_some()
                     && self.materials.get(material_id.0).is_some_and(|material| {
@@ -252,7 +339,7 @@ impl Renderer {
         let glass_draw_calls = self
             .draw_batches
             .iter()
-            .filter(|(mesh_id, material_id, _, transparent)| {
+            .filter(|(mesh_id, material_id, _, transparent, _)| {
                 *transparent
                     && self.meshes.get(mesh_id.0).is_some()
                     && self.materials.get(material_id.0).is_some_and(|material| {

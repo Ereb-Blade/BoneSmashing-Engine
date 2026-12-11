@@ -7,7 +7,7 @@ fn shadow_visibility(
 ) -> f32 {
     let normal_light = clamp(dot(face_normal, light_dir), 0.0, 1.0);
     let offset_normal_light = clamp(dot(offset_normal, light_dir), 0.0, 1.0);
-    let normal_bias = 0.015 * (1.0 - offset_normal_light);
+    let normal_bias = 0.02 * (1.0 - offset_normal_light);
     let light_clip = shadow_matrix * vec4<f32>(world_pos + offset_normal * normal_bias, 1.0);
     let projected = light_clip.xyz / light_clip.w;
     let uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
@@ -17,7 +17,7 @@ fn shadow_visibility(
     }
 
     let texel = 1.0 / vec2<f32>(textureDimensions(t_shadow));
-    let bias = max(0.0005 * (1.0 - normal_light), 0.00015);
+    let bias = max(0.00065 * (1.0 - normal_light), 0.0002);
     let pcf_samples = u32(light.render_options.x + 0.5);
     if pcf_samples == 2u {
         var visibility = 0.0;
@@ -79,7 +79,7 @@ fn spotlight_shadow_visibility(
 ) -> f32 {
     let normal_light = clamp(dot(face_normal, light_dir), 0.0, 1.0);
     let offset_normal_light = clamp(dot(offset_normal, light_dir), 0.0, 1.0);
-    let normal_bias = 0.015 * (1.0 - offset_normal_light);
+    let normal_bias = 0.02 * (1.0 - offset_normal_light);
     let light_clip = spot_shadow_matrices.matrices[shadow_layer]
         * vec4<f32>(world_pos + offset_normal * normal_bias, 1.0);
     let projected = light_clip.xyz / light_clip.w;
@@ -90,7 +90,7 @@ fn spotlight_shadow_visibility(
     }
 
     let texel = 1.0 / vec2<f32>(textureDimensions(t_spot_shadow));
-    let bias = max(0.0005 * (1.0 - normal_light), 0.00015);
+    let bias = max(0.00065 * (1.0 - normal_light), 0.0002);
     let pcf_samples = u32(light.render_options.x + 0.5);
     if pcf_samples == 2u {
         var visibility = 0.0;

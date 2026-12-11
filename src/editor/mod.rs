@@ -59,11 +59,11 @@ struct PreparedFrame {
 }
 
 fn insert_trigger_event_log(log: &mut Vec<String>, message: String) {
-    if message.starts_with("TRIGGER STAY:") {
-        if let Some(existing) = log.iter().position(|entry| entry == &message) {
-            log.swap(existing, 0);
-            return;
-        }
+    if message.starts_with("TRIGGER STAY:")
+        && let Some(existing) = log.iter().position(|entry| entry == &message)
+    {
+        log.swap(existing, 0);
+        return;
     }
     log.insert(0, message);
     log.truncate(12);
@@ -1182,6 +1182,10 @@ impl DebugUi {
         self.visible = !self.visible;
     }
 
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
     pub fn camera_control_mode(&self) -> CameraControlMode {
         self.camera_control_mode
     }
@@ -1267,7 +1271,7 @@ impl DebugUi {
         }
     }
 
-    fn update_profile_capture(&mut self, timings: RenderTimings, cpu_frame_ms: f32, fps: f32) {
+    pub fn update_profile_capture(&mut self, timings: RenderTimings, cpu_frame_ms: f32, fps: f32) {
         let finished = self
             .profile_capture
             .as_mut()

@@ -1,5 +1,8 @@
 pub const MATERIAL_TEXTURE_SPECULAR: u32 = 1 << 0;
 pub const MATERIAL_TEXTURE_SPECULAR_COLOR: u32 = 1 << 1;
+pub const MATERIAL_TEXTURE_BASE_COLOR: u32 = 1 << 2;
+pub const MATERIAL_TEXTURE_METALLIC_ROUGHNESS: u32 = 1 << 3;
+pub const MATERIAL_TEXTURE_OCCLUSION: u32 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialParams {

@@ -53,6 +53,16 @@ pub struct BenchmarkConfig {
     pub fullscreen: bool,
 }
 
+fn adaptive_render_scale_step(current: f32, fps: f32) -> f32 {
+    if fps < 55.0 {
+        (current - 0.05).max(0.5)
+    } else if fps > 65.0 {
+        (current + 0.05).min(1.0)
+    } else {
+        current
+    }
+}
+
 impl BenchmarkConfig {
     pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut benchmark = false;
@@ -259,6 +269,7 @@ pub struct App {
     keyboard_animation_controller: Option<KeyboardAnimationControllerState>,
     fps_frames: u32,
     fps_elapsed: f32,
+    adaptive_render_scale_elapsed: f32,
     displayed_fps: f32,
     displayed_cpu_frame_time: f32,
 }
@@ -549,6 +560,7 @@ impl App {
             keyboard_animation_controller: None,
             fps_frames: 0,
             fps_elapsed: 0.0,
+            adaptive_render_scale_elapsed: 0.0,
             displayed_fps: 0.0,
             displayed_cpu_frame_time: 0.0,
         }
@@ -682,11 +694,12 @@ impl ApplicationHandler for App {
             self.last_time = Instant::now();
             match pollster::block_on(Renderer::new(window.clone())) {
                 Ok(renderer) => {
-                    self.debug_ui = Some(DebugUi::new(
-                        &window,
-                        &renderer.device,
-                        renderer.surface_format(),
-                    ));
+                    let mut debug_ui =
+                        DebugUi::new(&window, &renderer.device, renderer.surface_format());
+                    if self.benchmark.is_some() {
+                        debug_ui.set_visible(false);
+                    }
+                    self.debug_ui = Some(debug_ui);
                     self.renderer = Some(renderer);
                     self.window = Some(window.clone());
                 }
@@ -1175,6 +1188,23 @@ impl ApplicationHandler for App {
                     self.fps_frames = 0;
                     self.fps_elapsed = 0.0;
                 }
+                if self.benchmark.is_none() {
+                    self.adaptive_render_scale_elapsed += dt;
+                    if self.adaptive_render_scale_elapsed >= 1.0 {
+                        self.adaptive_render_scale_elapsed = 0.0;
+                        let mut settings = renderer.settings();
+                        if settings.adaptive_render_scale && self.displayed_fps > 0.0 {
+                            let render_scale = adaptive_render_scale_step(
+                                settings.render_scale,
+                                self.displayed_fps,
+                            );
+                            if render_scale != settings.render_scale {
+                                settings.render_scale = render_scale;
+                                renderer.set_settings(settings);
+                            }
+                        }
+                    }
+                }
 
                 let profile_capture_active = self
                     .debug_ui
@@ -1311,21 +1341,32 @@ impl ApplicationHandler for App {
                     let render_started = Instant::now();
                     let timings = renderer.poll_gpu_timings();
                     let environment_load_result = renderer.poll_environment_load();
+                    let benchmark_capture_ready = self.benchmark.is_some()
+                        && debug_ui.profile_environment_ready(renderer.environment_is_loading());
                     let ui_started = Instant::now();
-                    let renderer_state = renderer.state_snapshot();
-                    let renderer_view = renderer.editor_snapshot();
-                    let editor_commands = debug_ui.prepare_frame(
-                        &mut self.engine,
-                        window,
-                        self.input.cursor_locked,
-                        dt,
-                        self.displayed_fps,
-                        self.displayed_cpu_frame_time,
-                        timings,
-                        environment_load_result,
-                        &renderer_state,
-                        &renderer_view,
-                    );
+                    let editor_commands = if benchmark_capture_ready {
+                        debug_ui.update_profile_capture(
+                            timings,
+                            self.displayed_cpu_frame_time,
+                            self.displayed_fps,
+                        );
+                        Vec::new()
+                    } else {
+                        let renderer_state = renderer.state_snapshot();
+                        let renderer_view = renderer.editor_snapshot();
+                        debug_ui.prepare_frame(
+                            &mut self.engine,
+                            window,
+                            self.input.cursor_locked,
+                            dt,
+                            self.displayed_fps,
+                            self.displayed_cpu_frame_time,
+                            timings,
+                            environment_load_result,
+                            &renderer_state,
+                            &renderer_view,
+                        )
+                    };
                     for command in editor_commands {
                         match command {
                             EditorCommand::ApplyState(state) => {
@@ -1445,22 +1486,30 @@ impl ApplicationHandler for App {
                             }
                         }
                     }
-                    let ui_cpu_ms = ui_started.elapsed().as_secs_f32() * 1000.0;
-                    let camera = *self.engine.camera();
-                    let selected_objects = if self.engine.simulation_mode()
-                        == crate::engine::SimulationMode::Editing
+                    let ui_cpu_ms = if benchmark_capture_ready {
+                        0.0
+                    } else {
+                        ui_started.elapsed().as_secs_f32() * 1000.0
+                    };
+                    let selected_objects = if !benchmark_capture_ready
+                        && self.engine.simulation_mode() == crate::engine::SimulationMode::Editing
                     {
                         debug_ui.selected_object_ids(self.engine.world())
                     } else {
                         Vec::new()
                     };
+                    let camera = *self.engine.camera();
                     renderer.render(
                         &camera,
                         self.engine.world_mut(),
                         &selected_objects,
                         ui_cpu_ms,
                         |device, queue, encoder, target| {
-                            debug_ui.render(device, queue, encoder, target)
+                            if benchmark_capture_ready {
+                                Vec::new()
+                            } else {
+                                debug_ui.render(device, queue, encoder, target)
+                            }
                         },
                     );
                     if self.benchmark.is_some()
@@ -2290,6 +2339,16 @@ mod tests {
             config.scene_path.file_name().and_then(|name| name.to_str()),
             Some("benchmark.bse-scene")
         );
+    }
+
+    #[test]
+    fn adaptive_render_scale_uses_hysteresis_and_clamps_at_supported_limits() {
+        assert_eq!(adaptive_render_scale_step(0.75, 48.0), 0.70);
+        assert_eq!(adaptive_render_scale_step(0.75, 55.0), 0.75);
+        assert_eq!(adaptive_render_scale_step(0.75, 65.0), 0.75);
+        assert_eq!(adaptive_render_scale_step(0.75, 66.0), 0.80);
+        assert_eq!(adaptive_render_scale_step(0.5, 48.0), 0.5);
+        assert_eq!(adaptive_render_scale_step(1.0, 66.0), 1.0);
     }
 
     #[test]

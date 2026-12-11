@@ -3,6 +3,16 @@ use glam::{Mat4, Vec3};
 use crate::renderer::batching::TransparentObject;
 use crate::scene::{LocalLightKind, MAX_LOCAL_SHADOW_SPOTLIGHTS, RenderObject, World};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenBounds {
+    pub(crate) min_x: f32,
+    pub(crate) min_y: f32,
+    pub(crate) max_x: f32,
+    pub(crate) max_y: f32,
+    pub(crate) near_depth: f32,
+    pub(crate) far_depth: f32,
+}
+
 pub(crate) fn transparent_depth(world_center: Vec3, camera_eye: Vec3, camera_forward: Vec3) -> f32 {
     (world_center - camera_eye).dot(camera_forward)
 }
@@ -158,15 +168,113 @@ pub(crate) fn spotlight_shadow_matrix_for_world(world: &World, index: usize) -> 
 
 pub(crate) fn object_world_sphere(bounds: Option<(Vec3, f32)>, model: Mat4) -> Option<(Vec3, f32)> {
     let (bounds_center, bounds_radius) = bounds?;
-    if bounds_radius <= 0.0 {
+    if !model.is_finite() || !bounds_radius.is_finite() || bounds_radius <= 0.0 {
         return None;
     }
+
     let center = model.transform_point3(bounds_center);
-    let conservative_scale = (model.x_axis.truncate().length_squared()
-        + model.y_axis.truncate().length_squared()
-        + model.z_axis.truncate().length_squared())
-    .sqrt();
+    let columns = model.to_cols_array_2d();
+    let conservative_scale = [
+        Vec3::new(columns[0][0], columns[1][0], columns[2][0]).length(),
+        Vec3::new(columns[0][1], columns[1][1], columns[2][1]).length(),
+        Vec3::new(columns[0][2], columns[1][2], columns[2][2]).length(),
+    ]
+    .into_iter()
+    .fold(0.0_f32, f32::max);
+    if !center.is_finite() || !conservative_scale.is_finite() || conservative_scale <= 0.0 {
+        return None;
+    }
     Some((center, bounds_radius * conservative_scale))
+}
+
+pub(crate) fn project_world_sphere_to_screen(
+    world_bounds: Option<(Vec3, f32)>,
+    view_projection: Mat4,
+) -> Option<ScreenBounds> {
+    let (center, radius) = world_bounds?;
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let mut near_depth = f32::MAX;
+    let mut far_depth = f32::MIN;
+    for x in [-radius, radius] {
+        for y in [-radius, radius] {
+            for z in [-radius, radius] {
+                let clip = view_projection * (center + Vec3::new(x, y, z)).extend(1.0);
+                if !clip.is_finite() || clip.w <= f32::EPSILON {
+                    return None;
+                }
+                let ndc = clip.truncate() / clip.w;
+                min_x = min_x.min(ndc.x);
+                min_y = min_y.min(ndc.y);
+                max_x = max_x.max(ndc.x);
+                max_y = max_y.max(ndc.y);
+                let depth = clip.z / clip.w;
+                near_depth = near_depth.min(depth);
+                far_depth = far_depth.max(depth);
+            }
+        }
+    }
+    Some(ScreenBounds {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        near_depth,
+        far_depth,
+    })
+}
+
+pub(crate) fn screen_bounds_occlude(candidate: ScreenBounds, occluders: &[ScreenBounds]) -> bool {
+    occluders.iter().any(|occluder| {
+        candidate.min_x >= occluder.min_x
+            && candidate.max_x <= occluder.max_x
+            && candidate.min_y >= occluder.min_y
+            && candidate.max_y <= occluder.max_y
+            && candidate.near_depth > occluder.far_depth
+    })
+}
+
+pub(crate) fn skinned_world_sphere(
+    bounds: Option<(Vec3, f32)>,
+    model: Mat4,
+    skin_matrices: &[Mat4],
+) -> Option<(Vec3, f32)> {
+    let (_, bounds_radius) = bounds?;
+    if !bounds_radius.is_finite() || bounds_radius <= 0.0 || skin_matrices.is_empty() {
+        return None;
+    }
+
+    let mut spheres = Vec::with_capacity(skin_matrices.len());
+    for &skin_matrix in skin_matrices {
+        let deformed = model * skin_matrix;
+        if !deformed.is_finite() {
+            continue;
+        }
+        let Some((center, radius)) = object_world_sphere(bounds, deformed) else {
+            continue;
+        };
+        spheres.push((center, radius));
+    }
+    if spheres.is_empty() {
+        return None;
+    }
+
+    let center = spheres
+        .iter()
+        .map(|(center, _)| *center)
+        .fold(Vec3::ZERO, |sum, center| sum + center)
+        / spheres.len() as f32;
+    let radius = spheres
+        .iter()
+        .map(|(sphere_center, sphere_radius)| sphere_center.distance(center) + *sphere_radius)
+        .fold(0.0_f32, f32::max);
+    (center.is_finite() && radius.is_finite()).then_some((center, radius))
 }
 
 pub(crate) fn object_model_matrix(
@@ -215,23 +323,96 @@ pub(crate) fn view_frustum_planes(view_projection: Mat4) -> Option<[glam::Vec4; 
     Some(planes)
 }
 
+#[inline]
 pub(crate) fn sphere_in_frustum(center: Vec3, radius: f32, planes: &[glam::Vec4; 6]) -> bool {
     let center = center.extend(1.0);
     planes.iter().all(|plane| plane.dot(center) >= -radius)
 }
 
+#[cfg(test)]
 pub(crate) fn object_visible_in_frustum(
     world_bounds: Option<(Vec3, f32)>,
-    is_skinned: bool,
     frustum: Option<&[glam::Vec4; 6]>,
 ) -> bool {
-    if is_skinned {
-        return true;
-    }
-
     world_bounds.is_none_or(|(center, radius)| {
         frustum.is_none_or(|planes| sphere_in_frustum(center, radius, planes))
     })
+}
+
+#[inline]
+pub(crate) fn sphere_reaches_pixel_size(
+    center: Vec3,
+    radius: f32,
+    camera_eye: Vec3,
+    camera_forward: Vec3,
+    render_height: u32,
+    min_radius_pixels: f32,
+) -> bool {
+    if !center.is_finite()
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !camera_eye.is_finite()
+        || !camera_forward.is_finite()
+        || render_height == 0
+        || !min_radius_pixels.is_finite()
+    {
+        return true;
+    }
+    let depth = (center - camera_eye).dot(camera_forward);
+    if depth <= 0.0 {
+        return true;
+    }
+    let vertical_fov_tangent = (45.0_f32.to_radians() * 0.5).tan();
+    let pixel_radius = radius / depth * render_height as f32 / (2.0 * vertical_fov_tangent);
+    pixel_radius >= min_radius_pixels
+}
+
+#[inline]
+pub(crate) fn object_visible_at_detail_level(
+    world_bounds: Option<(Vec3, f32)>,
+    frustum: Option<&[glam::Vec4; 6]>,
+    camera_eye: Vec3,
+    camera_forward: Vec3,
+    render_height: u32,
+    min_radius_pixels: f32,
+) -> bool {
+    let Some((center, radius)) = world_bounds else {
+        return true;
+    };
+    if let Some(planes) = frustum
+        && !sphere_in_frustum(center, radius, planes)
+    {
+        return false;
+    }
+    sphere_reaches_pixel_size(
+        center,
+        radius,
+        camera_eye,
+        camera_forward,
+        render_height,
+        min_radius_pixels,
+    )
+}
+
+pub(crate) fn select_lod_level(depth: f32, previous: Option<usize>) -> usize {
+    if !depth.is_finite() {
+        return previous.unwrap_or(0);
+    }
+
+    match previous {
+        Some(0) if depth < 32.0 => 0,
+        Some(0) if depth >= 62.0 => 2,
+        Some(0) => 1,
+        Some(1) if depth < 28.0 => 0,
+        Some(1) if depth >= 62.0 => 2,
+        Some(1) => 1,
+        Some(2) if depth < 28.0 => 0,
+        Some(2) if depth < 58.0 => 1,
+        Some(2) => 2,
+        _ if depth >= 60.0 => 2,
+        _ if depth >= 30.0 => 1,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +428,7 @@ pub(crate) fn object_in_view(
     } else {
         object_world_sphere(bounds, model)
     };
-    object_visible_in_frustum(world_bounds, is_skinned, frustum.as_ref())
+    object_visible_in_frustum(world_bounds, frustum.as_ref())
 }
 
 #[cfg(test)]
@@ -262,6 +443,71 @@ mod tests {
     use super::*;
     use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
     use crate::math::Transform;
+
+    #[test]
+    fn skinned_bounds_cover_all_skin_matrix_positions() {
+        let bounds = Some((Vec3::ZERO, 1.0));
+        let skins = [
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        ];
+
+        let (center, radius) =
+            skinned_world_sphere(bounds, Mat4::IDENTITY, &skins).expect("skin bounds");
+
+        assert_eq!(center, Vec3::ZERO);
+        assert!(radius >= 11.0);
+        assert!(object_visible_in_frustum(
+            Some((Vec3::ZERO, 1.0)),
+            view_frustum_planes(Mat4::IDENTITY).as_ref(),
+        ));
+    }
+
+    #[test]
+    fn invalid_or_empty_skin_matrices_do_not_create_bounds() {
+        let bounds = Some((Vec3::ZERO, 1.0));
+
+        assert!(skinned_world_sphere(bounds, Mat4::IDENTITY, &[Mat4::ZERO]).is_none());
+        assert!(skinned_world_sphere(bounds, Mat4::IDENTITY, &[]).is_none());
+    }
+
+    #[test]
+    fn subpixel_instances_are_culled_but_close_instances_remain_visible() {
+        let forward = Vec3::NEG_Z;
+        assert!(!sphere_reaches_pixel_size(
+            Vec3::new(0.0, 0.0, -100.0),
+            0.02,
+            Vec3::ZERO,
+            forward,
+            720,
+            0.5,
+        ));
+        assert!(sphere_reaches_pixel_size(
+            Vec3::new(0.0, 0.0, -10.0),
+            0.1,
+            Vec3::ZERO,
+            forward,
+            720,
+            0.5,
+        ));
+    }
+
+    #[test]
+    fn lod_selection_uses_hysteresis_at_both_transitions() {
+        assert_eq!(select_lod_level(30.0, None), 1);
+        assert_eq!(select_lod_level(60.0, None), 2);
+
+        assert_eq!(select_lod_level(31.0, Some(0)), 0);
+        assert_eq!(select_lod_level(32.0, Some(0)), 1);
+        assert_eq!(select_lod_level(29.0, Some(1)), 1);
+        assert_eq!(select_lod_level(27.0, Some(1)), 0);
+
+        assert_eq!(select_lod_level(61.0, Some(1)), 1);
+        assert_eq!(select_lod_level(62.0, Some(1)), 2);
+        assert_eq!(select_lod_level(59.0, Some(2)), 2);
+        assert_eq!(select_lod_level(57.0, Some(2)), 1);
+        assert_eq!(select_lod_level(f32::NAN, Some(2)), 2);
+    }
 
     #[test]
     fn object_model_matrix_fast_path_preserves_standalone_and_group_transforms() {
@@ -293,6 +539,27 @@ mod tests {
             object_model_matrix(&world, 1, grouped),
             world.model_group_world_matrix(parent) * grouped.model_matrix()
         );
+    }
+
+    #[test]
+    fn projected_screen_bounds_are_conservative_and_occlude_only_covered_far_objects() {
+        let view_projection = Mat4::IDENTITY;
+        let occluder =
+            project_world_sphere_to_screen(Some((Vec3::new(0.0, 0.0, 0.5), 0.25)), view_projection)
+                .unwrap();
+        let candidate =
+            project_world_sphere_to_screen(Some((Vec3::new(0.0, 0.0, 1.0), 0.1)), view_projection)
+                .unwrap();
+        let side_candidate =
+            project_world_sphere_to_screen(Some((Vec3::new(0.5, 0.0, 1.0), 0.1)), view_projection)
+                .unwrap();
+        let near_candidate =
+            project_world_sphere_to_screen(Some((Vec3::new(0.0, 0.0, 0.5), 0.1)), view_projection)
+                .unwrap();
+
+        assert!(screen_bounds_occlude(candidate, &[occluder]));
+        assert!(!screen_bounds_occlude(side_candidate, &[occluder]));
+        assert!(!screen_bounds_occlude(near_candidate, &[occluder]));
     }
 
     #[test]

@@ -120,7 +120,8 @@ pub fn build_world(
                 }
                 render_object
             }
-        };
+        }
+        .with_occluder(object.occluder);
         let object_id = if let Some(group_id) = object.model_group {
             world
                 .add_group_object(ModelGroupId(group_id), render_object)
@@ -182,6 +183,7 @@ mod tests {
                 model_group: None,
                 parent_node: None,
                 name: "Object".to_owned(),
+                occluder: false,
                 position: [0.0, 2.0, 0.0],
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 scale: [1.0; 3],

@@ -100,12 +100,23 @@ fn append_colliders(
     Ok(())
 }
 
+fn has_collider_component(components: &[ObjectComponent]) -> bool {
+    components.iter().any(|component| {
+        matches!(
+            component,
+            ObjectComponent::BoxCollider { .. }
+                | ObjectComponent::SphereCollider { .. }
+                | ObjectComponent::CapsuleCollider { .. }
+        )
+    })
+}
+
 fn step_scene_physics_body(
-    transform: &mut Transform,
-    components: &mut [ObjectComponent],
+    transform: Transform,
+    components: &[ObjectComponent],
     dt: f32,
     colliders: &[crate::physics::Collider],
-) -> Result<bool, String> {
+) -> Result<PhysicsBodyStep, String> {
     if dt > 1.0 {
         return Err("PhysicsBody timestep must not exceed one second".to_owned());
     }
@@ -166,15 +177,30 @@ fn step_scene_physics_body(
         },
         colliders,
     );
-    transform.position = physics_step.feet + Vec3::Y * total_half_height;
-    components[body_index] = ObjectComponent::PhysicsBody {
-        velocity: physics_step.velocity.to_array(),
+    let mut next_transform = transform;
+    next_transform.position = physics_step.feet + Vec3::Y * total_half_height;
+    let next_velocity = physics_step.velocity.to_array();
+    let next_grounded = physics_step.grounded;
+    Ok(PhysicsBodyStep {
+        transform: next_transform,
+        body_component_index: body_index,
+        velocity: next_velocity,
         gravity,
-        grounded: physics_step.grounded,
-    };
-    Ok(previous_position != transform.position
-        || physics_step.velocity.to_array() != velocity
-        || physics_step.grounded != grounded)
+        grounded: next_grounded,
+        changed: previous_position != next_transform.position
+            || next_velocity != velocity
+            || next_grounded != grounded,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct PhysicsBodyStep {
+    transform: Transform,
+    body_component_index: usize,
+    velocity: [f32; 3],
+    gravity: f32,
+    grounded: bool,
+    changed: bool,
 }
 
 pub(crate) fn validate_physics_body_transform(transform: &Transform) -> Result<(), String> {
@@ -416,6 +442,80 @@ pub struct World {
     active_triggers: HashSet<(RaycastEntity, RaycastEntity)>,
     inactive_objects: HashSet<ObjectId>,
     inactive_model_groups: HashSet<ModelGroupId>,
+    update_scratch: WorldUpdateScratch,
+}
+
+#[derive(Default)]
+struct WorldUpdateScratch {
+    group_transforms: HashMap<usize, Transform>,
+    object_transforms: HashMap<usize, Transform>,
+    next_dirty_groups: HashSet<ModelGroupId>,
+    next_dirty_objects: HashSet<ObjectId>,
+    group_body_steps: Vec<(usize, PhysicsBodyStep)>,
+    object_body_steps: Vec<(usize, PhysicsBodyStep)>,
+    candidate_local_group_matrices: HashMap<ModelGroupId, glam::Mat4>,
+    candidate_group_matrices: HashMap<ModelGroupId, glam::Mat4>,
+    candidate_local_object_matrices: HashMap<ObjectId, glam::Mat4>,
+    candidate_object_matrices: HashMap<ObjectId, glam::Mat4>,
+    group_stack: Vec<ModelGroupId>,
+    visited_groups: HashSet<ModelGroupId>,
+    tracked_others: HashSet<RaycastEntity>,
+    trigger_candidates: Vec<TriggerCandidate>,
+    trigger_colliders: Vec<Vec<crate::physics::Collider>>,
+    trigger_collider_count: usize,
+    next_active_triggers: HashSet<(RaycastEntity, RaycastEntity)>,
+    trigger_events: Vec<WorldEvent>,
+    trigger_light_changes: Vec<(usize, bool)>,
+    trigger_object_changes: Vec<(RaycastEntity, bool)>,
+}
+
+impl Clone for WorldUpdateScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+struct TriggerCandidate {
+    entity: RaycastEntity,
+    collider_index: usize,
+    is_trigger: bool,
+    is_active: bool,
+}
+
+impl WorldUpdateScratch {
+    fn reset(&mut self) {
+        self.group_transforms.clear();
+        self.object_transforms.clear();
+        self.next_dirty_groups.clear();
+        self.next_dirty_objects.clear();
+        self.group_body_steps.clear();
+        self.object_body_steps.clear();
+        self.candidate_local_group_matrices.clear();
+        self.candidate_group_matrices.clear();
+        self.candidate_local_object_matrices.clear();
+        self.candidate_object_matrices.clear();
+        self.group_stack.clear();
+        self.visited_groups.clear();
+        self.tracked_others.clear();
+        self.trigger_candidates.clear();
+        for colliders in &mut self.trigger_colliders {
+            colliders.clear();
+        }
+        self.trigger_collider_count = 0;
+        self.next_active_triggers.clear();
+        self.trigger_events.clear();
+        self.trigger_light_changes.clear();
+        self.trigger_object_changes.clear();
+    }
+
+    fn trigger_collider_buffer(&mut self) -> usize {
+        let index = self.trigger_collider_count;
+        self.trigger_collider_count += 1;
+        if index == self.trigger_colliders.len() {
+            self.trigger_colliders.push(Vec::new());
+        }
+        index
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,21 +561,14 @@ impl Default for World {
 }
 
 impl World {
-    fn update_trigger_events(&mut self) -> Result<(), String> {
-        // Keep inactive targets in tracked overlaps so disabling one does not fake an exit.
-        let tracked_others: HashSet<_> = self
-            .active_triggers
-            .iter()
-            .map(|(_, other)| *other)
-            .collect();
-        let mut candidates: Vec<(RaycastEntity, Vec<crate::physics::Collider>, bool, bool)> =
-            Vec::new();
-        let mut generated_events = Vec::new();
-
+    fn prepare_trigger_update(&self, scratch: &mut WorldUpdateScratch) -> Result<(), String> {
+        scratch
+            .tracked_others
+            .extend(self.active_triggers.iter().map(|(_, other)| *other));
         for &group_id in self.model_group_ids() {
             let entity = RaycastEntity::ModelGroup(group_id);
             let is_active = self.is_model_group_active(group_id);
-            if !is_active && !tracked_others.contains(&entity) {
+            if !is_active && !scratch.tracked_others.contains(&entity) {
                 continue;
             }
             let Some(group) = self.model_group(group_id) else {
@@ -486,16 +579,26 @@ impl World {
                     .components
                     .iter()
                     .any(|component| matches!(component, ObjectComponent::Trigger));
-            let mut colliders = Vec::new();
+            if !is_trigger && !has_collider_component(&group.components) {
+                self.staged_model_group_world_matrix(group_id, scratch);
+                continue;
+            }
+            let collider_index = scratch.trigger_collider_buffer();
+            let matrix = self.staged_model_group_world_matrix(group_id, scratch);
             append_colliders(
-                &mut colliders,
-                self.model_group_world_matrix(group_id),
+                &mut scratch.trigger_colliders[collider_index],
+                matrix,
                 &group.components,
                 MATERIAL_DEFAULT,
                 &group.name,
             )?;
-            if is_trigger || !colliders.is_empty() {
-                candidates.push((entity, colliders, is_trigger, is_active));
+            if is_trigger || !scratch.trigger_colliders[collider_index].is_empty() {
+                scratch.trigger_candidates.push(TriggerCandidate {
+                    entity,
+                    collider_index,
+                    is_trigger,
+                    is_active,
+                });
             }
         }
 
@@ -503,7 +606,7 @@ impl World {
             let object_id = self.object_ids[index];
             let entity = RaycastEntity::Object(object_id);
             let is_active = self.is_object_active(object_id);
-            if !is_active && !tracked_others.contains(&entity) {
+            if !is_active && !scratch.tracked_others.contains(&entity) {
                 continue;
             }
             let is_trigger = is_active
@@ -511,35 +614,45 @@ impl World {
                     .components()
                     .iter()
                     .any(|component| matches!(component, ObjectComponent::Trigger));
-            let mut colliders = Vec::new();
+            if !is_trigger && !has_collider_component(object.components()) {
+                self.staged_group_model_matrix_for_id(object_id, scratch);
+                continue;
+            }
+            let collider_index = scratch.trigger_collider_buffer();
             let matrix = self
-                .group_model_matrix_for_id(object_id)
+                .staged_group_model_matrix_for_id(object_id, scratch)
                 .unwrap_or_else(|| object.model_matrix());
             append_colliders(
-                &mut colliders,
+                &mut scratch.trigger_colliders[collider_index],
                 matrix,
                 object.components(),
                 object.material_id,
                 &object.name,
             )?;
-            if is_trigger || !colliders.is_empty() {
-                candidates.push((entity, colliders, is_trigger, is_active));
+            if is_trigger || !scratch.trigger_colliders[collider_index].is_empty() {
+                scratch.trigger_candidates.push(TriggerCandidate {
+                    entity,
+                    collider_index,
+                    is_trigger,
+                    is_active,
+                });
             }
         }
 
-        let mut next = HashSet::new();
-        for (trigger, trigger_colliders, is_trigger, _) in &candidates {
-            if !is_trigger {
+        for trigger in &scratch.trigger_candidates {
+            if !trigger.is_trigger {
                 continue;
             }
-            for (other, other_colliders, _, other_is_active) in &candidates {
-                if trigger == other {
+            let trigger_colliders = &scratch.trigger_colliders[trigger.collider_index];
+            for other in &scratch.trigger_candidates {
+                if trigger.entity == other.entity {
                     continue;
                 }
-                let pair = (*trigger, *other);
-                if !other_is_active && !self.active_triggers.contains(&pair) {
+                let pair = (trigger.entity, other.entity);
+                if !other.is_active && !self.active_triggers.contains(&pair) {
                     continue;
                 }
+                let other_colliders = &scratch.trigger_colliders[other.collider_index];
                 let overlaps = trigger_colliders
                     .iter()
                     .any(|left| other_colliders.iter().any(|right| left.overlaps(right)));
@@ -547,36 +660,63 @@ impl World {
                     continue;
                 }
                 if self.active_triggers.contains(&pair) {
-                    generated_events.push(WorldEvent::TriggerStayed {
-                        trigger: *trigger,
-                        other: *other,
+                    scratch.trigger_events.push(WorldEvent::TriggerStayed {
+                        trigger: trigger.entity,
+                        other: other.entity,
                     });
                 } else {
-                    generated_events.push(WorldEvent::TriggerEntered {
-                        trigger: *trigger,
-                        other: *other,
+                    scratch.trigger_events.push(WorldEvent::TriggerEntered {
+                        trigger: trigger.entity,
+                        other: other.entity,
                     });
                 }
-                next.insert(pair);
+                scratch.next_active_triggers.insert(pair);
             }
         }
 
-        for pair in self.active_triggers.difference(&next) {
-            generated_events.push(WorldEvent::TriggerExited {
+        for pair in self
+            .active_triggers
+            .difference(&scratch.next_active_triggers)
+        {
+            scratch.trigger_events.push(WorldEvent::TriggerExited {
                 trigger: pair.0,
                 other: pair.1,
             });
         }
-        self.active_triggers = next;
-        self.apply_trigger_light_actions(&generated_events);
-        self.apply_trigger_object_actions(&generated_events);
-        self.events.extend(generated_events);
+        self.prepare_trigger_actions(scratch);
         Ok(())
     }
 
-    fn apply_trigger_light_actions(&mut self, events: &[WorldEvent]) {
-        let mut changes = Vec::new();
-        for event in events {
+    fn commit_trigger_update(&mut self, scratch: &mut WorldUpdateScratch) {
+        std::mem::swap(&mut self.active_triggers, &mut scratch.next_active_triggers);
+        for &(index, enabled) in &scratch.trigger_light_changes {
+            if let Some(light) = self.local_lights.get_mut(index) {
+                light.enabled = enabled;
+            }
+        }
+        for &(entity, active) in &scratch.trigger_object_changes {
+            match entity {
+                RaycastEntity::Object(id) => {
+                    if active {
+                        self.inactive_objects.remove(&id);
+                    } else {
+                        self.inactive_objects.insert(id);
+                    }
+                }
+                RaycastEntity::ModelGroup(id) => {
+                    if active {
+                        self.inactive_model_groups.remove(&id);
+                    } else {
+                        self.inactive_model_groups.insert(id);
+                    }
+                }
+            }
+        }
+        self.events.append(&mut scratch.trigger_events);
+    }
+
+    fn prepare_trigger_actions(&self, scratch: &mut WorldUpdateScratch) {
+        for event in &scratch.trigger_events {
             let (trigger, entered) = match event {
                 WorldEvent::TriggerEntered { trigger, .. } => (*trigger, true),
                 WorldEvent::TriggerExited { trigger, .. } => (*trigger, false),
@@ -602,13 +742,62 @@ impl World {
                     } else {
                         *enabled_on_exit
                     };
-                    changes.push((*target_light_index, target_light_name.clone(), desired));
+                    if let Some(index) =
+                        self.resolve_local_light_index(*target_light_index, target_light_name)
+                    {
+                        scratch.trigger_light_changes.push((index, desired));
+                    }
                 }
             }
         }
 
-        for (target_index, target_name, enabled) in changes {
-            self.set_local_light_enabled(target_index, &target_name, enabled);
+        for event in &scratch.trigger_events {
+            let (trigger, entered) = match event {
+                WorldEvent::TriggerEntered { trigger, .. } => (*trigger, true),
+                WorldEvent::TriggerExited { trigger, .. } => (*trigger, false),
+                _ => continue,
+            };
+            let Some(components) = (match trigger {
+                RaycastEntity::Object(id) => self.get_object(id).map(RenderObject::components),
+                RaycastEntity::ModelGroup(id) => self.model_group_components(id),
+            }) else {
+                continue;
+            };
+            for component in components {
+                if let ObjectComponent::TriggerObjectAction {
+                    target_index,
+                    target_name,
+                    target_is_model_group,
+                    active_on_enter,
+                    active_on_exit,
+                    ..
+                } = component
+                {
+                    let active = if entered {
+                        *active_on_enter
+                    } else {
+                        *active_on_exit
+                    };
+                    if *target_is_model_group {
+                        if let Some(target) =
+                            self.resolve_named_model_group(*target_index, target_name)
+                            && trigger != RaycastEntity::ModelGroup(target)
+                            && !self.trigger_is_within_model_group(trigger, target)
+                        {
+                            scratch
+                                .trigger_object_changes
+                                .push((RaycastEntity::ModelGroup(target), active));
+                        }
+                    } else if let Some(target) =
+                        self.resolve_named_object(*target_index, target_name)
+                        && trigger != RaycastEntity::Object(target)
+                    {
+                        scratch
+                            .trigger_object_changes
+                            .push((RaycastEntity::Object(target), active));
+                    }
+                }
+            }
         }
     }
 
@@ -725,76 +914,15 @@ impl World {
         }
     }
 
-    fn apply_trigger_object_actions(&mut self, events: &[WorldEvent]) {
-        let mut changes = Vec::new();
-        for event in events {
-            let (trigger, entered) = match event {
-                WorldEvent::TriggerEntered { trigger, .. } => (*trigger, true),
-                WorldEvent::TriggerExited { trigger, .. } => (*trigger, false),
-                _ => continue,
-            };
-            let Some(components) = (match trigger {
-                RaycastEntity::Object(id) => self.get_object(id).map(RenderObject::components),
-                RaycastEntity::ModelGroup(id) => self.model_group_components(id),
-            }) else {
-                continue;
-            };
-            for component in components {
-                if let ObjectComponent::TriggerObjectAction {
-                    target_index,
-                    target_name,
-                    target_is_model_group,
-                    active_on_enter,
-                    active_on_exit,
-                    ..
-                } = component
-                {
-                    let active = if entered {
-                        *active_on_enter
-                    } else {
-                        *active_on_exit
-                    };
-                    changes.push((
-                        *target_index,
-                        target_name.clone(),
-                        *target_is_model_group,
-                        active,
-                        trigger,
-                    ));
-                }
-            }
-        }
-        for (target_index, target_name, is_model_group, active, trigger) in changes {
-            if is_model_group {
-                let target = self.resolve_named_model_group(target_index, &target_name);
-                if let Some(target) = target
-                    && trigger != RaycastEntity::ModelGroup(target)
-                    && !self.trigger_is_within_model_group(trigger, target)
-                {
-                    if active {
-                        self.inactive_model_groups.remove(&target);
-                    } else {
-                        self.inactive_model_groups.insert(target);
-                    }
-                }
-            } else {
-                let target = self.resolve_named_object(target_index, &target_name);
-                if let Some(target) = target
-                    && trigger != RaycastEntity::Object(target)
-                {
-                    if active {
-                        self.inactive_objects.remove(&target);
-                    } else {
-                        self.inactive_objects.insert(target);
-                    }
-                }
-            }
+    fn set_local_light_enabled(&mut self, target_index: usize, target_name: &str, enabled: bool) {
+        let resolved_index = self.resolve_local_light_index(target_index, target_name);
+        if let Some(light) = resolved_index.and_then(|index| self.local_lights.get_mut(index)) {
+            light.enabled = enabled;
         }
     }
 
-    fn set_local_light_enabled(&mut self, target_index: usize, target_name: &str, enabled: bool) {
-        let resolved_index = self
-            .local_lights
+    fn resolve_local_light_index(&self, target_index: usize, target_name: &str) -> Option<usize> {
+        self.local_lights
             .get(target_index)
             .filter(|light| light.name == target_name)
             .map(|_| target_index)
@@ -806,10 +934,7 @@ impl World {
                     .filter(|(_, light)| light.name == target_name);
                 let (index, _) = matching.next()?;
                 matching.next().is_none().then_some(index)
-            });
-        if let Some(light) = resolved_index.and_then(|index| self.local_lights.get_mut(index)) {
-            light.enabled = enabled;
-        }
+            })
     }
 
     fn resolve_named_object(&self, target_index: usize, target_name: &str) -> Option<ObjectId> {
@@ -961,6 +1086,7 @@ impl World {
             active_triggers: HashSet::new(),
             inactive_objects: HashSet::new(),
             inactive_model_groups: HashSet::new(),
+            update_scratch: WorldUpdateScratch::default(),
         }
     }
 
@@ -1814,6 +1940,163 @@ impl World {
         Ok(nearest)
     }
 
+    fn mark_staged_group_dirty(&self, root: ModelGroupId, scratch: &mut WorldUpdateScratch) {
+        scratch.group_stack.clear();
+        scratch.visited_groups.clear();
+        scratch.group_stack.push(root);
+        while let Some(group_id) = scratch.group_stack.pop() {
+            if !scratch.visited_groups.insert(group_id) {
+                continue;
+            }
+            scratch.next_dirty_groups.insert(group_id);
+            scratch.candidate_local_group_matrices.remove(&group_id);
+            scratch.candidate_group_matrices.remove(&group_id);
+            for (index, object) in self.objects.iter().enumerate() {
+                let attached = object
+                    .model_group()
+                    .is_some_and(|owner| self.group_is_descendant_of(owner, group_id))
+                    || object
+                        .parent_node()
+                        .is_some_and(|node| self.group_is_descendant_of(node, group_id));
+                if attached {
+                    scratch.next_dirty_objects.insert(self.object_ids[index]);
+                    scratch
+                        .candidate_local_object_matrices
+                        .remove(&self.object_ids[index]);
+                    scratch
+                        .candidate_object_matrices
+                        .remove(&self.object_ids[index]);
+                }
+            }
+            scratch.group_stack.extend(
+                self.model_group_ids
+                    .iter()
+                    .copied()
+                    .filter(|&candidate| self.model_group_parent(candidate) == Some(group_id)),
+            );
+        }
+    }
+
+    fn mark_staged_object_dirty(&self, object_id: ObjectId, scratch: &mut WorldUpdateScratch) {
+        scratch.next_dirty_objects.insert(object_id);
+        scratch.candidate_local_object_matrices.remove(&object_id);
+        scratch.candidate_object_matrices.remove(&object_id);
+    }
+
+    fn staged_model_group_world_matrix(
+        &self,
+        id: ModelGroupId,
+        scratch: &mut WorldUpdateScratch,
+    ) -> glam::Mat4 {
+        if let Some(matrix) = scratch.candidate_group_matrices.get(&id) {
+            return *matrix;
+        }
+        let Some(group) = self.model_group(id) else {
+            return glam::Mat4::IDENTITY;
+        };
+        let group_index = self.model_group_indices.get(&id).copied();
+        let transform = group_index
+            .and_then(|index| scratch.group_transforms.get(&index).copied())
+            .unwrap_or(group.transform);
+        let parent = group.parent;
+        let parent_world = parent.map_or(glam::Mat4::IDENTITY, |parent_id| {
+            self.staged_model_group_world_matrix(parent_id, scratch)
+        });
+        let local_matrix = transform.to_matrix();
+        let matrix = parent_world * local_matrix;
+        scratch
+            .candidate_local_group_matrices
+            .insert(id, local_matrix);
+        scratch.candidate_group_matrices.insert(id, matrix);
+        matrix
+    }
+
+    fn staged_group_model_matrix_for_id(
+        &self,
+        object_id: ObjectId,
+        scratch: &mut WorldUpdateScratch,
+    ) -> Option<glam::Mat4> {
+        let object = self.get_object(object_id)?;
+        let object_index = *self.object_indices.get(&object_id)?;
+        let transform = scratch
+            .object_transforms
+            .get(&object_index)
+            .copied()
+            .unwrap_or(object.transform);
+        let local_matrix = transform.to_matrix();
+        let parent_node = object.parent_node().or_else(|| object.model_group());
+        let Some(parent_node) = parent_node else {
+            return Some(local_matrix);
+        };
+        if let Some(matrix) = scratch.candidate_object_matrices.get(&object_id) {
+            return Some(*matrix);
+        }
+        let matrix = self.staged_model_group_world_matrix(parent_node, scratch) * local_matrix;
+        scratch
+            .candidate_local_object_matrices
+            .insert(object_id, local_matrix);
+        scratch.candidate_object_matrices.insert(object_id, matrix);
+        Some(matrix)
+    }
+
+    fn collect_staged_physics_colliders(
+        &self,
+        excluded_group: Option<ModelGroupId>,
+        excluded_object: Option<ObjectId>,
+        scratch: &mut WorldUpdateScratch,
+    ) -> Result<Vec<crate::physics::Collider>, String> {
+        let is_excluded = |group_id: ModelGroupId| {
+            let mut current = Some(group_id);
+            while let Some(current_id) = current {
+                if Some(current_id) == excluded_group {
+                    return true;
+                }
+                current = self.model_group_parent(current_id);
+            }
+            false
+        };
+        let mut colliders = Vec::new();
+        for &group_id in self.model_group_ids() {
+            if is_excluded(group_id) || !self.is_model_group_active(group_id) {
+                continue;
+            }
+            let Some(group) = self.model_group(group_id) else {
+                continue;
+            };
+            let matrix = self.staged_model_group_world_matrix(group_id, scratch);
+            append_colliders(
+                &mut colliders,
+                matrix,
+                &group.components,
+                MATERIAL_DEFAULT,
+                &group.name,
+            )?;
+        }
+        for (index, object) in self.objects.iter().enumerate() {
+            let object_id = self.object_ids[index];
+            if Some(object_id) == excluded_object
+                || !self.is_object_active(object_id)
+                || object
+                    .parent_node()
+                    .or_else(|| object.model_group())
+                    .is_some_and(is_excluded)
+            {
+                continue;
+            }
+            let matrix = self
+                .staged_group_model_matrix_for_id(object_id, scratch)
+                .unwrap_or_else(|| object.model_matrix());
+            append_colliders(
+                &mut colliders,
+                matrix,
+                object.components(),
+                object.material_id,
+                &object.name,
+            )?;
+        }
+        Ok(colliders)
+    }
+
     pub fn physics_colliders_excluding_group(
         &self,
         excluded_group: ModelGroupId,
@@ -2181,102 +2464,186 @@ impl World {
         if !dt.is_finite() || dt <= 0.0 {
             return Ok(());
         }
-        for index in 0..self.model_group_ids.len() {
-            let group_id = self.model_group_ids[index];
+
+        let mut scratch = std::mem::take(&mut self.update_scratch);
+        scratch.reset();
+        if let Err(error) = self.prepare_update(dt, &mut scratch) {
+            self.update_scratch = scratch;
+            return Err(error);
+        }
+        if let Err(error) = self.reserve_commit_capacity(&scratch) {
+            self.update_scratch = scratch;
+            return Err(error);
+        }
+        self.commit_update(&mut scratch);
+        self.update_scratch = scratch;
+        Ok(())
+    }
+
+    fn reserve_commit_capacity(&mut self, scratch: &WorldUpdateScratch) -> Result<(), String> {
+        self.events
+            .try_reserve(scratch.trigger_events.len())
+            .map_err(|error| format!("Could not reserve world event capacity: {error}"))?;
+        let object_insertions = scratch
+            .trigger_object_changes
+            .iter()
+            .filter(|(entity, active)| matches!(entity, RaycastEntity::Object(_)) && !active)
+            .count();
+        self.inactive_objects
+            .try_reserve(object_insertions)
+            .map_err(|error| format!("Could not reserve inactive object capacity: {error}"))?;
+        let group_insertions = scratch
+            .trigger_object_changes
+            .iter()
+            .filter(|(entity, active)| matches!(entity, RaycastEntity::ModelGroup(_)) && !active)
+            .count();
+        self.inactive_model_groups
+            .try_reserve(group_insertions)
+            .map_err(|error| format!("Could not reserve inactive model group capacity: {error}"))?;
+        Ok(())
+    }
+
+    fn prepare_update(&self, dt: f32, scratch: &mut WorldUpdateScratch) -> Result<(), String> {
+        scratch
+            .next_dirty_groups
+            .extend(self.dirty_groups.borrow().iter().copied());
+        scratch
+            .next_dirty_objects
+            .extend(self.dirty_objects.borrow().iter().copied());
+
+        for (index, &group_id) in self.model_group_ids.iter().enumerate() {
             if !self.is_model_group_active(group_id) {
                 continue;
             }
-            let has_physics_body =
-                self.model_group_components(group_id)
-                    .is_some_and(|components| {
-                        components.iter().any(|component| {
-                            matches!(component, ObjectComponent::PhysicsBody { .. })
-                        })
-                    });
+            let Some(group) = self.model_group(group_id) else {
+                continue;
+            };
+            let has_physics_body = group
+                .components
+                .iter()
+                .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
             if has_physics_body {
                 if self.model_group_parent(group_id).is_some() {
                     return Err("PhysicsBody must be attached to a root scene node".to_owned());
                 }
-                let group = self
-                    .model_group(group_id)
-                    .ok_or_else(|| "Physics body model group no longer exists".to_owned())?;
                 validate_physics_body_transform(&group.transform)?;
             }
-            let changed = self
-                .model_group_mut(group_id)
-                .is_some_and(|group| apply_components(&mut group.transform, &group.components, dt));
+
+            let mut transform = group.transform;
+            let changed = apply_components(&mut transform, &group.components, dt);
             if changed {
-                self.mark_group_dirty(group_id);
+                scratch.group_transforms.insert(index, transform);
+                self.mark_staged_group_dirty(group_id, scratch);
             }
             if has_physics_body {
-                let colliders = self.physics_colliders_excluding_group(group_id)?;
-                let changed = self.update_physics_body_group(group_id, dt, &colliders)?;
-                if changed {
-                    self.mark_group_dirty(group_id);
+                let colliders =
+                    self.collect_staged_physics_colliders(Some(group_id), None, scratch)?;
+                let step = step_scene_physics_body(transform, &group.components, dt, &colliders)?;
+                if step.changed {
+                    scratch.group_transforms.insert(index, step.transform);
+                    self.mark_staged_group_dirty(group_id, scratch);
                 }
+                scratch.group_body_steps.push((index, step));
             }
         }
-        for index in 0..self.object_ids.len() {
-            let object_id = self.object_ids[index];
+        for (index, &object_id) in self.object_ids.iter().enumerate() {
             if !self.is_object_active(object_id) {
                 continue;
             }
-            let has_physics_body = self.get_object(object_id).is_some_and(|object| {
-                object
-                    .components()
-                    .iter()
-                    .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }))
-            });
+            let Some(object) = self.get_object(object_id) else {
+                continue;
+            };
+            let has_physics_body = object
+                .components()
+                .iter()
+                .any(|component| matches!(component, ObjectComponent::PhysicsBody { .. }));
             if has_physics_body {
-                let object = self
-                    .get_object(object_id)
-                    .ok_or_else(|| "Physics body object no longer exists".to_owned())?;
                 if object.model_group().is_some() || object.parent_node().is_some() {
                     return Err("PhysicsBody must be attached to a root scene object".to_owned());
                 }
                 validate_physics_body_transform(&object.transform)?;
             }
-            let changed = self
-                .get_object_mut(object_id)
-                .is_some_and(|object| object.update_components(dt));
+
+            let mut transform = object.transform;
+            let changed = apply_components(&mut transform, object.components(), dt);
             if changed {
-                self.mark_object_dirty(object_id);
+                scratch.object_transforms.insert(index, transform);
+                self.mark_staged_object_dirty(object_id, scratch);
             }
             if has_physics_body {
-                let colliders = self.physics_colliders_excluding_object(object_id)?;
-                let changed = self.update_physics_body_object(object_id, dt, &colliders)?;
-                if changed {
-                    self.mark_object_dirty(object_id);
+                let colliders =
+                    self.collect_staged_physics_colliders(None, Some(object_id), scratch)?;
+                let step = step_scene_physics_body(transform, object.components(), dt, &colliders)?;
+                if step.changed {
+                    scratch.object_transforms.insert(index, step.transform);
+                    self.mark_staged_object_dirty(object_id, scratch);
                 }
+                scratch.object_body_steps.push((index, step));
             }
         }
-        self.update_trigger_events()?;
+
+        self.prepare_trigger_update(scratch)?;
+        for id in scratch.candidate_group_matrices.keys() {
+            scratch.next_dirty_groups.remove(id);
+        }
+        for id in scratch.candidate_object_matrices.keys() {
+            scratch.next_dirty_objects.remove(id);
+        }
         Ok(())
     }
 
-    fn update_physics_body_group(
-        &mut self,
-        group_id: ModelGroupId,
-        dt: f32,
-        colliders: &[crate::physics::Collider],
-    ) -> Result<bool, String> {
-        let group = self
-            .model_group_mut(group_id)
-            .ok_or_else(|| "Physics body model group no longer exists".to_owned())?;
-        step_scene_physics_body(&mut group.transform, &mut group.components, dt, colliders)
+    fn commit_update(&mut self, scratch: &mut WorldUpdateScratch) {
+        for (&index, &transform) in &scratch.group_transforms {
+            self.model_groups[index].transform = transform;
+        }
+        for (&index, &transform) in &scratch.object_transforms {
+            self.objects[index].transform = transform;
+        }
+        for (group_index, step) in &scratch.group_body_steps {
+            self.model_groups[*group_index].components[step.body_component_index] =
+                ObjectComponent::PhysicsBody {
+                    velocity: step.velocity,
+                    gravity: step.gravity,
+                    grounded: step.grounded,
+                };
+        }
+        for (object_index, step) in &scratch.object_body_steps {
+            let (_, components) = self.objects[*object_index].physics_body_parts_mut();
+            components[step.body_component_index] = ObjectComponent::PhysicsBody {
+                velocity: step.velocity,
+                gravity: step.gravity,
+                grounded: step.grounded,
+            };
+        }
+        self.commit_staged_matrix_caches(scratch);
+        self.commit_trigger_update(scratch);
     }
 
-    fn update_physics_body_object(
-        &mut self,
-        object_id: ObjectId,
-        dt: f32,
-        colliders: &[crate::physics::Collider],
-    ) -> Result<bool, String> {
-        let object = self
-            .get_object_mut(object_id)
-            .ok_or_else(|| "Physics body object no longer exists".to_owned())?;
-        let (transform, components) = object.physics_body_parts_mut();
-        step_scene_physics_body(transform, components, dt, colliders)
+    fn commit_staged_matrix_caches(&self, scratch: &mut WorldUpdateScratch) {
+        std::mem::swap(
+            &mut *self.cached_local_group_matrices.borrow_mut(),
+            &mut scratch.candidate_local_group_matrices,
+        );
+        std::mem::swap(
+            &mut *self.cached_world_group_matrices.borrow_mut(),
+            &mut scratch.candidate_group_matrices,
+        );
+        std::mem::swap(
+            &mut *self.cached_local_object_matrices.borrow_mut(),
+            &mut scratch.candidate_local_object_matrices,
+        );
+        std::mem::swap(
+            &mut *self.cached_world_object_matrices.borrow_mut(),
+            &mut scratch.candidate_object_matrices,
+        );
+        std::mem::swap(
+            &mut *self.dirty_groups.borrow_mut(),
+            &mut scratch.next_dirty_groups,
+        );
+        std::mem::swap(
+            &mut *self.dirty_objects.borrow_mut(),
+            &mut scratch.next_dirty_objects,
+        );
     }
 
     pub fn objects(&self) -> &[RenderObject] {
@@ -2624,6 +2991,356 @@ mod tests {
     }
 
     #[test]
+    fn aabb_trigger_detects_capsule_enter_stay_and_exit() {
+        let mut world = World::new();
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0, 1.0, 1.0],
+                }),
+        );
+        let capsule = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::CapsuleCollider {
+                center: [0.0; 3],
+                radius: 0.5,
+                half_height: 1.0,
+            }),
+        );
+        world.drain_events();
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerEntered {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(capsule),
+        }));
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerStayed {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(capsule),
+        }));
+
+        world.get_object_mut(capsule).unwrap().transform.position = Vec3::new(2.51, 0.0, 0.0);
+        world.mark_object_dirty(capsule);
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerExited {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(capsule),
+        }));
+    }
+
+    #[test]
+    fn capsule_trigger_detects_aabb_enter() {
+        let mut world = World::new();
+        let trigger = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::CapsuleCollider {
+                    center: [0.0; 3],
+                    radius: 0.5,
+                    half_height: 1.0,
+                }),
+        );
+        let aabb = world.add_object(
+            RenderObject::new(
+                Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                MeshId(0),
+                MaterialId(0),
+            )
+            .with_component(ObjectComponent::BoxCollider {
+                center: [0.0; 3],
+                half_extents: [0.5, 1.0, 0.5],
+            }),
+        );
+        world.drain_events();
+
+        world.update(1.0 / 60.0).unwrap();
+        assert!(world.drain_events().contains(&WorldEvent::TriggerEntered {
+            trigger: RaycastEntity::Object(trigger),
+            other: RaycastEntity::Object(aabb),
+        }));
+    }
+
+    #[test]
+    fn update_rolls_back_entities_and_active_state_when_staged_collider_fails() {
+        let mut world = World::new();
+        let target = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_name("Target"),
+        );
+        world
+            .add_local_light(LocalLight::point("Trigger light", [0.0; 3]))
+            .unwrap();
+        let group = world.add_empty_node("Rotating capsule", Transform::default());
+        world
+            .set_model_group_components(
+                group,
+                vec![
+                    ObjectComponent::Spin {
+                        axis: [1.0, 0.0, 0.0],
+                        degrees_per_second: 90.0,
+                    },
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::Trigger,
+                    ObjectComponent::TriggerLightAction {
+                        target_light_index: 0,
+                        target_light_name: "Trigger light".to_owned(),
+                        enabled_on_start: true,
+                        enabled_on_enter: false,
+                        enabled_on_exit: true,
+                    },
+                    ObjectComponent::TriggerObjectAction {
+                        target_index: target.0,
+                        target_name: "Target".to_owned(),
+                        target_is_model_group: false,
+                        active_on_start: true,
+                        active_on_enter: false,
+                        active_on_exit: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let moving_object = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                moving_object,
+                vec![ObjectComponent::Move {
+                    velocity: [2.0, 0.0, 0.0],
+                }],
+            )
+            .unwrap();
+        world.initialize_trigger_actions();
+        world.drain_events();
+
+        world.model_group_world_matrix(group);
+        let group_transform = world.model_group(group).unwrap().transform;
+        let object_transform = world.get_object(moving_object).unwrap().transform;
+        let cached_local_groups = world.cached_local_group_matrices.borrow().clone();
+        let cached_world_groups = world.cached_world_group_matrices.borrow().clone();
+        let cached_local_objects = world.cached_local_object_matrices.borrow().clone();
+        let cached_world_objects = world.cached_world_object_matrices.borrow().clone();
+        let dirty_groups = world.dirty_groups.borrow().clone();
+        let dirty_objects = world.dirty_objects.borrow().clone();
+        world.active_triggers.insert((
+            RaycastEntity::ModelGroup(group),
+            RaycastEntity::Object(moving_object),
+        ));
+        let active_triggers = world.active_triggers.clone();
+        let inactive_objects = world.inactive_objects.clone();
+        let light_enabled = world.local_lights()[0].enabled;
+        world.events.push(WorldEvent::ObjectSpawned(moving_object));
+        let expected_events = world.events.clone();
+
+        let error = world.update(0.25).unwrap_err();
+
+        assert!(error.contains("must stay aligned to world vertical"));
+        let actual_group_transform = world.model_group(group).unwrap().transform;
+        assert_eq!(actual_group_transform.position, group_transform.position);
+        assert_eq!(actual_group_transform.rotation, group_transform.rotation);
+        assert_eq!(actual_group_transform.scale, group_transform.scale);
+        let actual_object_transform = world.get_object(moving_object).unwrap().transform;
+        assert_eq!(actual_object_transform.position, object_transform.position);
+        assert_eq!(actual_object_transform.rotation, object_transform.rotation);
+        assert_eq!(actual_object_transform.scale, object_transform.scale);
+        assert_eq!(world.active_triggers, active_triggers);
+        assert_eq!(world.inactive_objects, inactive_objects);
+        assert_eq!(world.local_lights()[0].enabled, light_enabled);
+        assert_eq!(world.events, expected_events);
+        assert_eq!(
+            *world.cached_local_group_matrices.borrow(),
+            cached_local_groups
+        );
+        assert_eq!(
+            *world.cached_world_group_matrices.borrow(),
+            cached_world_groups
+        );
+        assert_eq!(
+            *world.cached_local_object_matrices.borrow(),
+            cached_local_objects
+        );
+        assert_eq!(
+            *world.cached_world_object_matrices.borrow(),
+            cached_world_objects
+        );
+        assert_eq!(*world.dirty_groups.borrow(), dirty_groups);
+        assert_eq!(*world.dirty_objects.borrow(), dirty_objects);
+    }
+
+    #[test]
+    fn update_rolls_back_earlier_objects_when_later_physics_body_fails() {
+        let mut world = World::new();
+        let moving = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                moving,
+                vec![ObjectComponent::Move {
+                    velocity: [1.0, 0.0, 0.0],
+                }],
+            )
+            .unwrap();
+        let body = world.add_object(RenderObject::new(
+            Transform::from_translation(Vec3::Y),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                body,
+                vec![
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [0.0; 3],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ],
+            )
+            .unwrap();
+        world.drain_events();
+        let moving_transform = world.get_object(moving).unwrap().transform;
+        let body_transform = world.get_object(body).unwrap().transform;
+        let body_components = world.get_object(body).unwrap().components().to_vec();
+
+        let error = world.update(1.1).unwrap_err();
+
+        assert!(error.contains("timestep must not exceed one second"));
+        let actual_moving_transform = world.get_object(moving).unwrap().transform;
+        assert_eq!(actual_moving_transform.position, moving_transform.position);
+        assert_eq!(actual_moving_transform.rotation, moving_transform.rotation);
+        assert_eq!(actual_moving_transform.scale, moving_transform.scale);
+        let actual_body_transform = world.get_object(body).unwrap().transform;
+        assert_eq!(actual_body_transform.position, body_transform.position);
+        assert_eq!(actual_body_transform.rotation, body_transform.rotation);
+        assert_eq!(actual_body_transform.scale, body_transform.scale);
+        assert_eq!(
+            world.get_object(body).unwrap().components(),
+            body_components
+        );
+    }
+
+    #[test]
+    fn update_rolls_back_group_and_later_objects_when_group_physics_fails() {
+        let mut world = World::new();
+        let group = world.add_empty_node("Physics group", Transform::from_translation(Vec3::Y));
+        world
+            .set_model_group_components(
+                group,
+                vec![
+                    ObjectComponent::CapsuleCollider {
+                        center: [0.0; 3],
+                        radius: 0.25,
+                        half_height: 0.5,
+                    },
+                    ObjectComponent::PhysicsBody {
+                        velocity: [0.0; 3],
+                        gravity: 9.81,
+                        grounded: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let later_object = world.add_object(RenderObject::new(
+            Transform::default(),
+            MeshId(0),
+            MaterialId(0),
+        ));
+        world
+            .set_object_components(
+                later_object,
+                vec![ObjectComponent::Move {
+                    velocity: [1.0, 0.0, 0.0],
+                }],
+            )
+            .unwrap();
+        let group_transform = world.model_group(group).unwrap().transform;
+        let group_components = world.model_group_components(group).unwrap().to_vec();
+        let object_transform = world.get_object(later_object).unwrap().transform;
+
+        let error = world.update(1.1).unwrap_err();
+
+        assert!(error.contains("timestep must not exceed one second"));
+        let actual_group_transform = world.model_group(group).unwrap().transform;
+        assert_eq!(actual_group_transform.position, group_transform.position);
+        assert_eq!(actual_group_transform.rotation, group_transform.rotation);
+        assert_eq!(actual_group_transform.scale, group_transform.scale);
+        assert_eq!(
+            world.model_group_components(group).unwrap(),
+            group_components
+        );
+        let actual_object_transform = world.get_object(later_object).unwrap().transform;
+        assert_eq!(actual_object_transform.position, object_transform.position);
+        assert_eq!(actual_object_transform.rotation, object_transform.rotation);
+        assert_eq!(actual_object_transform.scale, object_transform.scale);
+    }
+
+    #[test]
+    fn successful_staged_update_preserves_transform_and_trigger_event_order() {
+        let mut world = World::new();
+        let first = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [1.0; 3],
+                })
+                .with_component(ObjectComponent::Move {
+                    velocity: [1.0, 0.0, 0.0],
+                }),
+        );
+        let second = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0))
+                .with_component(ObjectComponent::Trigger)
+                .with_component(ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5; 3],
+                }),
+        );
+        world.drain_events();
+
+        world.update(0.25).unwrap();
+
+        assert_eq!(
+            world.get_object(first).unwrap().transform.position,
+            Vec3::new(0.25, 0.0, 0.0)
+        );
+        assert_eq!(
+            world.drain_events(),
+            vec![
+                WorldEvent::TriggerEntered {
+                    trigger: RaycastEntity::Object(first),
+                    other: RaycastEntity::Object(second),
+                },
+                WorldEvent::TriggerEntered {
+                    trigger: RaycastEntity::Object(second),
+                    other: RaycastEntity::Object(first),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn trigger_light_action_changes_light_on_enter_and_exit() {
         let mut world = World::new();
         let light = LocalLight::point("Trigger light", [0.0; 3]);
@@ -2693,11 +3410,14 @@ mod tests {
             ),
         );
 
-        world.apply_trigger_light_actions(&[WorldEvent::TriggerEntered {
+        let mut scratch = WorldUpdateScratch::default();
+        scratch.trigger_events.push(WorldEvent::TriggerEntered {
             trigger: RaycastEntity::Object(trigger),
             other: RaycastEntity::Object(ObjectId(999)),
-        }]);
+        });
+        world.prepare_trigger_actions(&mut scratch);
 
+        assert!(scratch.trigger_light_changes.is_empty());
         assert!(world.local_lights().iter().all(|light| !light.enabled));
     }
 
@@ -3069,6 +3789,55 @@ mod tests {
         assert_eq!(hit.entity, RaycastEntity::Object(near));
         assert!((hit.distance - 2.5).abs() < 1e-5);
         assert_eq!(hit.normal, Vec3::NEG_Z);
+    }
+
+    #[test]
+    fn world_raycast_from_inside_aabb_returns_exit_hit() {
+        let mut world = World::new();
+        let aabb = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5, 0.5, 0.5],
+                },
+            ),
+        );
+
+        let hit = world.raycast(Vec3::ZERO, Vec3::X, 10.0).unwrap().unwrap();
+
+        assert_eq!(hit.entity, RaycastEntity::Object(aabb));
+        assert_eq!(hit.distance, 0.5);
+        assert_eq!(hit.point, Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(hit.normal, Vec3::X);
+    }
+
+    #[test]
+    fn world_raycast_on_aabb_boundary_respects_inward_and_outward_direction() {
+        let mut world = World::new();
+        let aabb = world.add_object(
+            RenderObject::new(Transform::default(), MeshId(0), MaterialId(0)).with_component(
+                ObjectComponent::BoxCollider {
+                    center: [0.0; 3],
+                    half_extents: [0.5, 0.5, 0.5],
+                },
+            ),
+        );
+
+        let inward = world
+            .raycast(Vec3::new(-0.5, 0.0, 0.0), Vec3::X, 10.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inward.entity, RaycastEntity::Object(aabb));
+        assert_eq!(inward.distance, 0.0);
+        assert_eq!(inward.normal, Vec3::NEG_X);
+
+        let outward = world
+            .raycast(Vec3::new(-0.5, 0.0, 0.0), Vec3::NEG_X, 10.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outward.entity, RaycastEntity::Object(aabb));
+        assert_eq!(outward.distance, 0.0);
+        assert_eq!(outward.normal, Vec3::NEG_X);
     }
 
     #[test]

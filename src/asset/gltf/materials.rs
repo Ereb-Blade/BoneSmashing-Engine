@@ -1,7 +1,9 @@
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use super::GltfImageData;
 use super::images::is_binary_cutout_texture;
+use crate::asset::check_cancelled;
 
 #[derive(Debug)]
 pub struct GltfMaterialData {
@@ -238,10 +240,12 @@ pub(super) fn read_materials(
     document: &gltf::Document,
     images: &[GltfImageData],
     path: &Path,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(Vec<GltfMaterialData>, usize), String> {
     let mut materials = document
         .materials()
         .map(|material| {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
             if let Some(extension) = material.extensions().and_then(|extensions| {
                 extensions
                     .keys()

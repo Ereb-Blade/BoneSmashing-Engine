@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 use crate::asset::mesh::{
     MeshData, MorphTargetData, SkinVertex, UvSetsVertex, Vertex, calculate_normals,
@@ -8,6 +9,7 @@ use crate::asset::mesh::{
 use super::GltfPrimitiveData;
 use super::hierarchy::read_morph_target_names;
 use super::materials::GltfMaterialData;
+use crate::asset::check_cancelled;
 
 type PrimitiveLookup = HashMap<(usize, usize), usize>;
 
@@ -16,11 +18,14 @@ pub(super) fn read_primitives(
     buffers: &[gltf::buffer::Data],
     materials: &[GltfMaterialData],
     default_material_index: usize,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(Vec<GltfPrimitiveData>, PrimitiveLookup), String> {
     let mut primitives = Vec::new();
     let mut primitive_indices = HashMap::new();
     for mesh in document.meshes() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         for (primitive_index, primitive) in mesh.primitives().enumerate() {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
             if primitive.mode() != gltf::mesh::Mode::Triangles {
                 return Err(format!(
                     "mesh '{}' contains a non-triangle primitive",

@@ -50,13 +50,20 @@ impl Collider {
                 distance_squared_capsule_sphere(other, self.center)
                     .is_some_and(|d| d <= (a + b).powi(2))
             }
+            (ColliderShape::Aabb, ColliderShape::Capsule { radius, .. }) => {
+                distance_squared_aabb_capsule(self, other)
+                    .is_some_and(|distance| distance <= radius * radius)
+            }
+            (ColliderShape::Capsule { radius, .. }, ColliderShape::Aabb) => {
+                distance_squared_aabb_capsule(other, self)
+                    .is_some_and(|distance| distance <= radius * radius)
+            }
             (
                 ColliderShape::Capsule { radius: a, .. },
                 ColliderShape::Capsule { radius: b, .. },
             ) => {
                 distance_squared_capsule_capsule(self, other).is_some_and(|d| d <= (a + b).powi(2))
             }
-            _ => false,
         }
     }
     pub fn raycast(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RaycastHit> {
@@ -339,11 +346,23 @@ fn raycast_aabb(
     direction: Vec3,
     max_distance: f32,
 ) -> Option<RaycastHit> {
+    if !origin.is_finite()
+        || !direction.is_finite()
+        || direction.length_squared() <= f32::EPSILON
+        || !max_distance.is_finite()
+        || max_distance < 0.0
+        || !collider.is_valid()
+        || !matches!(collider.shape, ColliderShape::Aabb)
+    {
+        return None;
+    }
+
     let min = collider.center - collider.half_extents;
     let max = collider.center + collider.half_extents;
-    let mut near = 0.0_f32;
-    let mut far = max_distance;
-    let mut normal = Vec3::ZERO;
+    let mut near = f32::NEG_INFINITY;
+    let mut far = f32::INFINITY;
+    let mut near_normal = Vec3::ZERO;
+    let mut far_normal = Vec3::ZERO;
 
     for axis in 0..3 {
         let origin_axis = origin[axis];
@@ -366,20 +385,83 @@ fn raycast_aabb(
         }
         if enter > near {
             near = enter;
-            normal = enter_normal;
+            near_normal = enter_normal;
         }
-        far = far.min(exit);
+        let exit_normal = -enter_normal;
+        if exit < far {
+            far = exit;
+            far_normal = exit_normal;
+        }
         if near > far {
             return None;
         }
     }
 
-    if near < 0.0 || near > max_distance {
+    if !near.is_finite() || !far.is_finite() || near > far {
         return None;
     }
-    let point = origin + direction * near;
+
+    let strictly_inside = (0..3).all(|axis| origin[axis] > min[axis] && origin[axis] < max[axis]);
+    let on_boundary = (0..3).all(|axis| origin[axis] >= min[axis] && origin[axis] <= max[axis])
+        && !strictly_inside;
+
+    let outward_direction = (0..3).any(|axis| {
+        (origin[axis] <= min[axis] && direction[axis] < 0.0)
+            || (origin[axis] >= max[axis] && direction[axis] > 0.0)
+    });
+
+    if far < 0.0 {
+        return None;
+    }
+
+    let distance = if strictly_inside || (on_boundary && outward_direction) {
+        far
+    } else if near >= 0.0 {
+        near
+    } else {
+        0.0
+    };
+    let mut normal = if strictly_inside || (on_boundary && outward_direction) {
+        far_normal
+    } else {
+        near_normal
+    };
+
+    if on_boundary && !strictly_inside && !outward_direction {
+        let mut boundary_normal = Vec3::ZERO;
+        for axis in 0..3 {
+            if origin[axis] <= min[axis] {
+                boundary_normal = Vec3::ZERO;
+                boundary_normal[axis] = -1.0;
+                break;
+            }
+            if origin[axis] >= max[axis] {
+                boundary_normal = Vec3::ZERO;
+                boundary_normal[axis] = 1.0;
+                break;
+            }
+        }
+        if boundary_normal == Vec3::ZERO {
+            for axis in 0..3 {
+                if direction[axis].abs() > f32::EPSILON {
+                    boundary_normal = Vec3::ZERO;
+                    boundary_normal[axis] = if direction[axis] > 0.0 { 1.0 } else { -1.0 };
+                    break;
+                }
+            }
+        }
+        normal = boundary_normal;
+    }
+
+    if distance < 0.0 || distance > max_distance || !distance.is_finite() || !normal.is_finite() {
+        return None;
+    }
+    let point = origin + direction * distance;
+    if !point.is_finite() {
+        return None;
+    }
     Some(RaycastHit {
-        distance: near,
+        distance,
         point,
         normal,
     })
@@ -482,6 +564,37 @@ fn distance_squared_from_aabb(point: Vec3, aabb: &Collider) -> f32 {
     let offset = (point - aabb.center).abs() - aabb.half_extents;
     let offset = Vec3::new(offset.x.max(0.0), offset.y.max(0.0), offset.z.max(0.0));
     offset.length_squared()
+}
+
+fn distance_squared_aabb_capsule(aabb: &Collider, capsule: &Collider) -> Option<f32> {
+    if !aabb.is_valid() || !capsule.is_valid() {
+        return None;
+    }
+    let ColliderShape::Capsule {
+        radius: _,
+        half_height,
+    } = capsule.shape
+    else {
+        return None;
+    };
+
+    let dx = ((capsule.center.x - aabb.center.x).abs() - aabb.half_extents.x).max(0.0);
+    let dz = ((capsule.center.z - aabb.center.z).abs() - aabb.half_extents.z).max(0.0);
+
+    let box_bottom = aabb.center.y - aabb.half_extents.y;
+    let box_top = aabb.center.y + aabb.half_extents.y;
+    let segment_bottom = capsule.center.y - half_height;
+    let segment_top = capsule.center.y + half_height;
+    let dy = if segment_top < box_bottom {
+        box_bottom - segment_top
+    } else if segment_bottom > box_top {
+        segment_bottom - box_top
+    } else {
+        0.0
+    };
+
+    let distance_squared = dx * dx + dy * dy + dz * dz;
+    distance_squared.is_finite().then_some(distance_squared)
 }
 
 fn distance_squared_capsule_sphere(capsule: &Collider, point: Vec3) -> Option<f32> {
@@ -935,6 +1048,201 @@ mod tests {
                 .raycast(Vec3::new(0.0, 0.0, -3.0), Vec3::X, 1.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn raycast_aabb_from_inside_returns_exit_distance_and_normal() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::splat(0.5), MATERIAL_DEFAULT);
+
+        let hit_x = aabb.raycast(Vec3::ZERO, Vec3::X, 10.0).unwrap();
+        assert_eq!(hit_x.distance, 0.5);
+        assert_eq!(hit_x.point, Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(hit_x.normal, Vec3::X);
+
+        let hit_z = aabb.raycast(Vec3::ZERO, Vec3::NEG_Z, 10.0).unwrap();
+        assert_eq!(hit_z.distance, 0.5);
+        assert_eq!(hit_z.point, Vec3::new(0.0, 0.0, -0.5));
+        assert_eq!(hit_z.normal, Vec3::NEG_Z);
+
+        let hit_corner = aabb
+            .raycast(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 10.0)
+            .unwrap();
+        assert!((hit_corner.distance - 0.8660254).abs() < 1e-5);
+        assert_eq!(hit_corner.normal, Vec3::X);
+    }
+
+    #[test]
+    fn raycast_aabb_on_boundary_inward_outward_and_tangent() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::splat(0.5), MATERIAL_DEFAULT);
+
+        let inward = aabb
+            .raycast(Vec3::new(-0.5, 0.0, 0.0), Vec3::X, 10.0)
+            .unwrap();
+        assert_eq!(inward.distance, 0.0);
+        assert_eq!(inward.point, Vec3::new(-0.5, 0.0, 0.0));
+        assert_eq!(inward.normal, Vec3::NEG_X);
+
+        let outward = aabb
+            .raycast(Vec3::new(-0.5, 0.0, 0.0), Vec3::NEG_X, 10.0)
+            .unwrap();
+        assert_eq!(outward.distance, 0.0);
+        assert_eq!(outward.point, Vec3::new(-0.5, 0.0, 0.0));
+        assert_eq!(outward.normal, Vec3::NEG_X);
+
+        let tangent = aabb
+            .raycast(Vec3::new(-0.5, 0.5, 0.0), Vec3::Z, 10.0)
+            .unwrap();
+        assert_eq!(tangent.distance, 0.0);
+        assert_eq!(tangent.point, Vec3::new(-0.5, 0.5, 0.0));
+        assert_eq!(tangent.normal, Vec3::NEG_X);
+
+        let corner_outward = aabb
+            .raycast(Vec3::new(-0.5, -0.5, 0.0), Vec3::new(-1.0, -1.0, 0.0), 10.0)
+            .unwrap();
+        assert_eq!(corner_outward.distance, 0.0);
+        assert_eq!(corner_outward.point, Vec3::new(-0.5, -0.5, 0.0));
+        assert_eq!(corner_outward.normal, Vec3::NEG_X);
+    }
+
+    #[test]
+    fn raycast_aabb_respects_limits_parallel_axes_and_behind_box() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::splat(0.5), MATERIAL_DEFAULT);
+
+        let parallel_miss = aabb.raycast(Vec3::new(0.0, 1.0, -1.0), Vec3::Z, 10.0);
+        assert!(parallel_miss.is_none());
+
+        let max_limit = aabb.raycast(Vec3::ZERO, Vec3::X, 0.5);
+        assert!(max_limit.is_some());
+        assert_eq!(max_limit.unwrap().distance, 0.5);
+
+        let over_limit = aabb.raycast(Vec3::ZERO, Vec3::X, 0.499);
+        assert!(over_limit.is_none());
+
+        let behind = aabb.raycast(Vec3::new(1.0, 0.0, 0.0), Vec3::X, 10.0);
+        assert!(behind.is_none());
+
+        let zero_extent = Collider::aabb(Vec3::ZERO, Vec3::ZERO, MATERIAL_DEFAULT);
+        let zero_hit = zero_extent.raycast(Vec3::ZERO, Vec3::Y, 10.0).unwrap();
+        assert_eq!(zero_hit.distance, 0.0);
+        assert_eq!(zero_hit.normal, Vec3::Y);
+    }
+
+    #[test]
+    fn raycast_aabb_rejects_nonfinite_and_invalid_inputs() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::splat(0.5), MATERIAL_DEFAULT);
+        assert!(
+            aabb.raycast(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, 10.0)
+                .is_none()
+        );
+        assert!(
+            aabb.raycast(Vec3::ZERO, Vec3::new(f32::INFINITY, 0.0, 0.0), 10.0)
+                .is_none()
+        );
+        assert!(aabb.raycast(Vec3::ZERO, Vec3::X, f32::NAN).is_none());
+        assert!(aabb.raycast(Vec3::ZERO, Vec3::ZERO, 10.0).is_none());
+
+        let invalid = Collider::aabb(Vec3::ZERO, Vec3::new(-1.0, 0.5, 0.5), MATERIAL_DEFAULT);
+        assert!(invalid.raycast(Vec3::ZERO, Vec3::X, 10.0).is_none());
+    }
+
+    #[test]
+    fn aabb_capsule_overlap_is_symmetric_and_exact() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::ONE, MATERIAL_DEFAULT);
+        let capsule = Collider::capsule(Vec3::new(1.5, 0.0, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+
+        assert!(aabb.overlaps(&capsule));
+        assert!(capsule.overlaps(&aabb));
+
+        let separated = Collider::capsule(Vec3::new(1.51, 0.0, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(!aabb.overlaps(&separated));
+        assert!(!separated.overlaps(&aabb));
+
+        let tangent = Collider::capsule(Vec3::new(2.0, 0.0, 0.0), 1.0, 0.25, MATERIAL_DEFAULT);
+        assert!(aabb.overlaps(&tangent));
+        assert!(tangent.overlaps(&aabb));
+
+        let inside_box = Collider::capsule(Vec3::new(0.25, 0.0, 0.25), 0.5, 1.5, MATERIAL_DEFAULT);
+        assert!(aabb.overlaps(&inside_box));
+        assert!(inside_box.overlaps(&aabb));
+    }
+
+    #[test]
+    fn aabb_capsule_overlap_handles_vertical_distance_and_caps() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::ONE, MATERIAL_DEFAULT);
+        let above = Collider::capsule(Vec3::new(0.0, 2.5, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(aabb.overlaps(&above));
+        assert!(above.overlaps(&aabb));
+
+        let farther_above =
+            Collider::capsule(Vec3::new(0.0, 2.51, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(!aabb.overlaps(&farther_above));
+        assert!(!farther_above.overlaps(&aabb));
+
+        let below = Collider::capsule(Vec3::new(0.0, -2.5, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(aabb.overlaps(&below));
+        assert!(below.overlaps(&aabb));
+    }
+
+    #[test]
+    fn aabb_capsule_overlap_uses_corner_distance() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::ONE, MATERIAL_DEFAULT);
+        let corner_touch = Collider::capsule(Vec3::new(1.8, 0.0, 1.6), 1.0, 0.0, MATERIAL_DEFAULT);
+        assert!(aabb.overlaps(&corner_touch));
+        assert!(corner_touch.overlaps(&aabb));
+
+        let corner_outside =
+            Collider::capsule(Vec3::new(1.801, 0.0, 1.601), 1.0, 0.0, MATERIAL_DEFAULT);
+        assert!(!aabb.overlaps(&corner_outside));
+        assert!(!corner_outside.overlaps(&aabb));
+    }
+
+    #[test]
+    fn aabb_capsule_overlap_supports_zero_height_and_zero_aabb_extents() {
+        let point_aabb = Collider::aabb(Vec3::ZERO, Vec3::ZERO, MATERIAL_DEFAULT);
+        let zero_height_capsule =
+            Collider::capsule(Vec3::new(0.5, 0.0, 0.0), 0.5, 0.0, MATERIAL_DEFAULT);
+        assert!(point_aabb.overlaps(&zero_height_capsule));
+        assert!(zero_height_capsule.overlaps(&point_aabb));
+
+        let sphere_like = Collider::capsule(Vec3::new(1.0, 0.0, 0.0), 1.0, 0.0, MATERIAL_DEFAULT);
+        assert!(point_aabb.overlaps(&sphere_like));
+
+        let separate = Collider::capsule(Vec3::new(1.01, 0.0, 0.0), 1.0, 0.0, MATERIAL_DEFAULT);
+        assert!(!point_aabb.overlaps(&separate));
+        assert!(!separate.overlaps(&point_aabb));
+    }
+
+    #[test]
+    fn aabb_capsule_overlap_rejects_invalid_and_nonfinite_parameters() {
+        let aabb = Collider::aabb(Vec3::ZERO, Vec3::ONE, MATERIAL_DEFAULT);
+        let invalid_capsule = Collider::capsule(Vec3::ZERO, -0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(!aabb.overlaps(&invalid_capsule));
+        assert!(!invalid_capsule.overlaps(&aabb));
+
+        let nonfinite_capsule =
+            Collider::capsule(Vec3::new(f32::NAN, 0.0, 0.0), 0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(!aabb.overlaps(&nonfinite_capsule));
+        assert!(!nonfinite_capsule.overlaps(&aabb));
+
+        let nonfinite_aabb = Collider::aabb(
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::ONE,
+            MATERIAL_DEFAULT,
+        );
+        assert!(!nonfinite_aabb.overlaps(&Collider::capsule(
+            Vec3::ZERO,
+            0.5,
+            1.0,
+            MATERIAL_DEFAULT
+        )));
+
+        let negative_aabb = Collider::aabb(Vec3::ZERO, Vec3::new(-1.0, 1.0, 1.0), MATERIAL_DEFAULT);
+        assert!(!negative_aabb.overlaps(&Collider::capsule(
+            Vec3::ZERO,
+            0.5,
+            1.0,
+            MATERIAL_DEFAULT
+        )));
     }
 
     fn block(center: Vec3, half_extents: Vec3) -> Collider {

@@ -1,4 +1,6 @@
-use crate::asset::{MaterialParams, ParsedAsset, parse_asset};
+use crate::asset::{
+    MaterialParams, ParsedAsset, check_cancelled, parse_asset_cancellable, read_bounded_cancellable,
+};
 use crate::camera::Camera;
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
@@ -10,9 +12,14 @@ use crate::scene::{
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SCENE_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SCENE_FORMAT_VERSION: u32 = 13;
 const MAX_SCENE_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -433,6 +440,7 @@ impl SceneFile {
             environment: None,
         };
         file.validate()?;
+        collect_canonical_model_paths(&file, &scene_directory, None)?;
         Ok(file)
     }
 
@@ -485,6 +493,11 @@ impl SceneFile {
 
     pub fn write(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
+        let scene_directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        collect_canonical_model_paths(self, scene_directory, None)?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("Could not encode scene: {error}"))?;
         if bytes.len() as u64 > MAX_SCENE_FILE_BYTES {
@@ -493,7 +506,7 @@ impl SceneFile {
                 MAX_SCENE_FILE_BYTES / (1024 * 1024)
             ));
         }
-        fs::write(path, bytes)
+        write_scene_atomically(path, &bytes)
             .map_err(|error| format!("Could not save scene to {}: {error}", path.display()))
     }
 
@@ -504,6 +517,7 @@ impl SceneFile {
                 self.version
             ));
         }
+
         if self.objects.len() > MAX_SCENE_OBJECTS {
             return Err(format!(
                 "Scene contains too many objects (maximum: {MAX_SCENE_OBJECTS})"
@@ -752,6 +766,40 @@ impl SceneFile {
     }
 }
 
+fn collect_canonical_model_paths(
+    file: &SceneFile,
+    scene_directory: &Path,
+    cancellation: Option<&AtomicBool>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut model_paths = BTreeSet::new();
+    for (index, group) in file.groups.iter().enumerate() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        if let Some(path) = &group.path {
+            let resolved_path = resolve_asset_path(path, scene_directory).map_err(|error| {
+                format!("Model group {index} references an unavailable model: {error}")
+            })?;
+            model_paths.insert(resolved_path);
+        }
+    }
+    for (index, object) in file.objects.iter().enumerate() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let SceneObjectSource::Asset { path, .. } = &object.source else {
+            continue;
+        };
+        let resolved_path = resolve_asset_path(path, scene_directory).map_err(|error| {
+            format!("Scene object {index} references an unavailable model: {error}")
+        })?;
+        model_paths.insert(resolved_path);
+    }
+    if model_paths.len() > MAX_SCENE_ASSETS {
+        return Err(format!(
+            "Scene references too many model files (maximum: {MAX_SCENE_ASSETS}, found: {})",
+            model_paths.len()
+        ));
+    }
+    Ok(model_paths)
+}
+
 impl SceneRendererSettings {
     fn is_valid(self) -> bool {
         [
@@ -788,36 +836,118 @@ impl SceneObject {
     }
 }
 
+fn write_scene_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Scene path has no file name")
+    })?;
+    let temp_path = loop {
+        let counter = SCENE_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            counter
+        );
+        let candidate = parent.join(temp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_result = (|| {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })();
+                drop(file);
+                if let Err(error) = write_result {
+                    return cleanup_failed_scene_write(&candidate, error);
+                }
+                break candidate;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    if let Err(error) = replace_scene_file(&temp_path, path) {
+        return cleanup_failed_scene_write(&temp_path, error);
+    }
+    Ok(())
+}
+
+fn cleanup_failed_scene_write(temp_path: &Path, write_error: io::Error) -> io::Result<()> {
+    match fs::remove_file(temp_path) {
+        Ok(()) => Err(write_error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(write_error),
+        Err(cleanup_error) => Err(io::Error::new(
+            write_error.kind(),
+            format!(
+                "{write_error}; additionally could not remove temporary scene file {}: {cleanup_error}",
+                temp_path.display()
+            ),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn replace_scene_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let result = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_scene_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
+    load_scene_cancellable(path, None)
+}
+
+pub(crate) fn load_scene_cancellable(
+    path: &Path,
+    cancellation: Option<&AtomicBool>,
+) -> Result<LoadedScene, String> {
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
     let path = fs::canonicalize(path)
         .map_err(|error| format!("Could not open scene {}: {error}", path.display()))?;
-    let metadata = fs::metadata(&path)
-        .map_err(|error| format!("Could not read scene metadata {}: {error}", path.display()))?;
-    if metadata.len() > MAX_SCENE_FILE_BYTES {
-        return Err(format!(
-            "Scene file exceeds the {} MiB limit",
-            MAX_SCENE_FILE_BYTES / (1024 * 1024)
-        ));
-    }
-    let bytes = fs::read(&path)
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
+    let bytes = read_bounded_cancellable(&path, MAX_SCENE_FILE_BYTES, cancellation)
         .map_err(|error| format!("Could not read scene {}: {error}", path.display()))?;
-    if bytes.len() as u64 > MAX_SCENE_FILE_BYTES {
-        return Err(format!(
-            "Scene file exceeds the {} MiB limit",
-            MAX_SCENE_FILE_BYTES / (1024 * 1024)
-        ));
-    }
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
     let mut file: SceneFile = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Could not parse scene {}: {error}", path.display()))?;
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
     let legacy_scene = file.version == 1;
     if matches!(file.version, 1..=12) {
         file.version = SCENE_FORMAT_VERSION;
     }
     file.validate()?;
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
 
     let scene_directory = path
         .parent()
         .ok_or_else(|| format!("Scene path has no parent directory: {}", path.display()))?;
+    let referenced_assets = collect_canonical_model_paths(&file, scene_directory, cancellation)?;
     if let Some(environment_path) = file
         .environment
         .as_mut()
@@ -842,8 +972,8 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
             .to_owned();
     }
     let mut assets = BTreeMap::new();
-    let mut referenced_assets = BTreeMap::<PathBuf, ()>::new();
     for (index, group) in file.groups.iter_mut().enumerate() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         if let Some(path) = group.path.as_mut() {
             let resolved_path = resolve_asset_path(path, scene_directory).map_err(|error| {
                 format!("Model group {index} references an unavailable model: {error}")
@@ -854,10 +984,10 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
                     format!("Model path is not valid UTF-8: {}", resolved_path.display())
                 })?
                 .to_owned();
-            referenced_assets.insert(resolved_path, ());
         }
     }
     for (index, object) in file.objects.iter_mut().enumerate() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let SceneObjectSource::Asset { path, .. } = &mut object.source else {
             continue;
         };
@@ -868,20 +998,16 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
             .to_str()
             .ok_or_else(|| format!("Model path is not valid UTF-8: {}", resolved_path.display()))?
             .to_owned();
-        referenced_assets.insert(resolved_path, ());
     }
     if legacy_scene {
         upgrade_legacy_model_groups(&mut file);
         file.validate()?;
     }
-    for (resolved_path, ()) in referenced_assets {
-        if assets.len() >= MAX_SCENE_ASSETS {
-            return Err(format!(
-                "Scene references too many model files (maximum: {MAX_SCENE_ASSETS})"
-            ));
-        }
-        let parsed = parse_asset(&resolved_path)
+    for resolved_path in referenced_assets {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let parsed = parse_asset_cancellable(&resolved_path, cancellation)
             .map_err(|error| format!("Could not load scene model: {error}"))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         assets.insert(resolved_path, parsed);
     }
     for (index, object) in file.objects.iter().enumerate() {
@@ -1009,6 +1135,158 @@ mod tests {
     use crate::scene::{
         AnimationKeyboardControl, ModelAnimationPlayback, ModelGroupId, RenderObject, World,
     };
+
+    fn test_scene_with_asset_paths(paths: impl IntoIterator<Item = String>) -> SceneFile {
+        SceneFile {
+            version: SCENE_FORMAT_VERSION,
+            groups: Vec::new(),
+            lights: Vec::new(),
+            objects: paths
+                .into_iter()
+                .map(|path| SceneObject {
+                    source: SceneObjectSource::Asset {
+                        path,
+                        instance_index: 0,
+                    },
+                    model_group: None,
+                    parent_node: None,
+                    name: "Model".to_owned(),
+                    occluder: false,
+                    position: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0; 3],
+                    material_override: None,
+                    morph_weights: Vec::new(),
+                    components: Vec::new(),
+                })
+                .collect(),
+            camera: None,
+            renderer_settings: None,
+            environment: None,
+        }
+    }
+
+    fn test_scene_directory(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_{label}_{}_{}",
+            std::process::id(),
+            SCENE_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    fn create_empty_models(directory: &Path, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let name = format!("model-{index}.obj");
+                fs::write(directory.join(&name), b"").unwrap();
+                name
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_and_load_share_the_distinct_model_asset_limit() {
+        let scene_directory = test_scene_directory("asset_limit");
+        let paths = create_empty_models(&scene_directory, MAX_SCENE_ASSETS + 1);
+        let at_limit = test_scene_with_asset_paths(paths[..MAX_SCENE_ASSETS].iter().cloned());
+        let at_limit_path = scene_directory.join("at-limit.scene");
+        at_limit.write(&at_limit_path).unwrap();
+        assert_eq!(
+            collect_canonical_model_paths(&at_limit, &scene_directory, None)
+                .unwrap()
+                .len(),
+            MAX_SCENE_ASSETS
+        );
+
+        let over_limit = test_scene_with_asset_paths(paths);
+        let save_error = over_limit
+            .write(&scene_directory.join("over-limit.scene"))
+            .unwrap_err();
+        assert!(save_error.contains("maximum: 256"));
+        assert!(save_error.contains("found: 257"));
+
+        let load_path = scene_directory.join("load-over-limit.scene");
+        fs::write(&load_path, serde_json::to_vec(&over_limit).unwrap()).unwrap();
+        let load_error = load_scene(&load_path).err().unwrap();
+        assert_eq!(load_error, save_error);
+        fs::remove_dir_all(scene_directory).unwrap();
+    }
+
+    #[test]
+    fn canonical_model_paths_deduplicate_repeated_group_and_object_references() {
+        let scene_directory = test_scene_directory("asset_aliases");
+        fs::create_dir(scene_directory.join("sub")).unwrap();
+        fs::write(scene_directory.join("model.obj"), b"").unwrap();
+        let mut scene =
+            test_scene_with_asset_paths(["model.obj".to_owned(), "sub/../model.obj".to_owned()]);
+        scene.groups.push(SceneGroup {
+            name: "Shared model".to_owned(),
+            path: Some("./model.obj".to_owned()),
+            parent_group: None,
+            gltf_node_index: None,
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            animation: None,
+            components: Vec::new(),
+        });
+
+        let paths = collect_canonical_model_paths(&scene, &scene_directory, None).unwrap();
+        assert_eq!(paths.len(), 1);
+        fs::remove_dir_all(scene_directory).unwrap();
+    }
+
+    #[test]
+    fn builtins_and_environment_do_not_consume_model_asset_slots() {
+        let mut scene = test_scene_with_asset_paths(std::iter::empty());
+        scene.objects = (0..=MAX_SCENE_ASSETS)
+            .map(|index| SceneObject {
+                source: SceneObjectSource::BuiltIn {
+                    mesh_id: index,
+                    material_id: index,
+                },
+                model_group: None,
+                parent_node: None,
+                name: "Built-in".to_owned(),
+                occluder: false,
+                position: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+                material_override: None,
+                morph_weights: Vec::new(),
+                components: Vec::new(),
+            })
+            .collect();
+        scene.environment = Some(SceneEnvironment {
+            path: Some("studio.hdr".to_owned()),
+        });
+
+        assert!(
+            collect_canonical_model_paths(&scene, Path::new("."), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gltf_external_buffers_and_textures_are_not_scene_model_assets() {
+        let scene_directory = test_scene_directory("gltf_dependencies");
+        fs::write(
+            scene_directory.join("model.gltf"),
+            br#"{"buffers":[{"uri":"model.bin"}],"images":[{"uri":"texture.png"}]}"#,
+        )
+        .unwrap();
+        fs::write(scene_directory.join("model.bin"), b"").unwrap();
+        fs::write(scene_directory.join("texture.png"), b"").unwrap();
+        let scene = test_scene_with_asset_paths(["model.gltf".to_owned()]);
+
+        let paths = collect_canonical_model_paths(&scene, &scene_directory, None).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(paths.iter().all(|path| path.ends_with("model.gltf")));
+        fs::remove_dir_all(scene_directory).unwrap();
+    }
 
     #[test]
     fn older_renderer_settings_default_to_eight_shadow_pcf_taps() {
@@ -2683,5 +2961,88 @@ mod tests {
 
         let world = build_world(&file, 1, 1, assets).unwrap();
         assert_eq!(world.objects()[0].morph_weights(), &[0.25, 0.75]);
+    }
+
+    #[test]
+    fn scene_write_atomically_replaces_existing_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_atomic_scene_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("scene.bse-scene");
+        fs::write(&target, b"old scene").unwrap();
+
+        write_scene_atomically(&target, b"new scene").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new scene");
+        assert!(fs::read_dir(&directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scene_write_failure_preserves_existing_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_scene_write_failure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("scene.bse-scene");
+        fs::write(&target, b"old scene").unwrap();
+        let invalid = SceneFile {
+            version: SCENE_FORMAT_VERSION + 1,
+            groups: Vec::new(),
+            lights: Vec::new(),
+            objects: Vec::new(),
+            camera: None,
+            renderer_settings: None,
+            environment: None,
+        };
+
+        assert!(invalid.write(&target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old scene");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_scene_replace_cleans_up_temporary_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_failed_scene_replace_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("target");
+        fs::create_dir(&target).unwrap();
+
+        assert!(write_scene_atomically(&target, b"scene").is_err());
+        assert!(target.is_dir());
+        assert!(fs::read_dir(&directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

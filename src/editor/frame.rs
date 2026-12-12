@@ -433,6 +433,13 @@ impl DebugUi {
                     self.scene_status = Some(Err(error));
                 }
             }
+            IoJobPoll::Cancelled { id, kind } => {
+                if kind == IoJobKind::AssetImport && self.active_asset_job == Some(id) {
+                    self.active_asset_job = None;
+                } else if kind == IoJobKind::SceneLoad && self.active_scene_load_job == Some(id) {
+                    self.active_scene_load_job = None;
+                }
+            }
             IoJobPoll::Pending => {}
         }
         if let Some(dialog) = &self.environment_dialog {

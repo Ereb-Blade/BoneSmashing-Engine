@@ -260,6 +260,40 @@ const INITIAL_INSTANCE_CAPACITY: usize = 256;
 const INITIAL_SKIN_MATRIX_CAPACITY: usize = 256;
 const INITIAL_MORPH_WEIGHT_CAPACITY: usize = 64;
 
+struct SharedBindGroups {
+    shared: wgpu::BindGroup,
+    shadow: wgpu::BindGroup,
+    spot_shadows: [wgpu::BindGroup; MAX_LOCAL_SHADOW_SPOTLIGHTS],
+}
+
+struct PreparedMorphTargetUpload {
+    buffer: wgpu::Buffer,
+    capacity: usize,
+    bind_groups: SharedBindGroups,
+}
+
+fn commit_staged_asset_batch<T, M, A, P>(
+    active_meshes: &mut Vec<M>,
+    active_materials: &mut Vec<A>,
+    mut staged_meshes: Vec<M>,
+    mut staged_materials: Vec<A>,
+    upload_result: Result<(T, P), String>,
+    gpu_result: Result<(), String>,
+) -> Result<(T, P), String> {
+    let (loaded, prepared) = match (upload_result, gpu_result) {
+        (Ok(staged), Ok(())) => staged,
+        (Err(upload_error), Err(gpu_error)) => {
+            return Err(format!("{upload_error}; {gpu_error}"));
+        }
+        (Err(upload_error), Ok(())) => return Err(upload_error),
+        (Ok(_), Err(gpu_error)) => return Err(gpu_error),
+    };
+
+    active_meshes.append(&mut staged_meshes);
+    active_materials.append(&mut staged_materials);
+    Ok((loaded, prepared))
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
@@ -808,13 +842,20 @@ impl Renderer {
     }
 
     pub(super) fn rebuild_shared_bind_groups(&mut self) {
-        let shared_bind_group = create_shared_bind_group(
+        let bind_groups = self.create_shared_bind_groups(&self.morph_delta_buffer);
+        self.shared_bind_group = bind_groups.shared;
+        self.shadow_shared_bind_group = bind_groups.shadow;
+        self.spot_shadow_render_bind_groups = bind_groups.spot_shadows;
+    }
+
+    fn create_shared_bind_groups(&self, morph_delta_buffer: &wgpu::Buffer) -> SharedBindGroups {
+        let shared = create_shared_bind_group(
             &self.device,
             &self.shared_bind_group_layout,
             &self.camera_buffer,
             &self._light_buffer,
             &self.skin_buffer,
-            &self.morph_delta_buffer,
+            morph_delta_buffer,
             &self.morph_weight_buffer,
             &self.instance_buffer,
             &self.shadow_matrix_buffer,
@@ -823,29 +864,31 @@ impl Renderer {
             &self.spot_shadow_view,
             &self.shadow_sampler,
         );
-        let shadow_shared_bind_group = create_shadow_bind_group(
+        let shadow = create_shadow_bind_group(
             &self.device,
             &self.shadow_bind_group_layout,
             &self.skin_buffer,
-            &self.morph_delta_buffer,
+            morph_delta_buffer,
             &self.morph_weight_buffer,
             &self.shadow_instance_buffer,
             &self.shadow_matrix_buffer,
         );
-        let spot_shadow_render_bind_groups = std::array::from_fn(|slot| {
+        let spot_shadows = std::array::from_fn(|slot| {
             create_shadow_bind_group(
                 &self.device,
                 &self.shadow_bind_group_layout,
                 &self.skin_buffer,
-                &self.morph_delta_buffer,
+                morph_delta_buffer,
                 &self.morph_weight_buffer,
                 &self.shadow_instance_buffer,
                 &self.spot_shadow_render_matrix_buffers[slot],
             )
         });
-        self.shared_bind_group = shared_bind_group;
-        self.shadow_shared_bind_group = shadow_shared_bind_group;
-        self.spot_shadow_render_bind_groups = spot_shadow_render_bind_groups;
+        SharedBindGroups {
+            shared,
+            shadow,
+            spot_shadows,
+        }
     }
 
     fn sync_morph_target_buffer(&mut self, first_mesh: usize) -> Result<(), String> {
@@ -908,6 +951,114 @@ impl Renderer {
             self.rebuild_shared_bind_groups();
         }
         Ok(())
+    }
+
+    fn prepare_morph_target_upload(
+        &self,
+        staged_meshes: &[Mesh],
+        staged_record_count: usize,
+    ) -> Result<Option<PreparedMorphTargetUpload>, String> {
+        if staged_record_count == self.morph_delta_record_count {
+            return Ok(None);
+        }
+        if staged_record_count < self.morph_delta_record_count {
+            return Err("asset upload reduced the existing morph target record count".to_owned());
+        }
+
+        let limits = self.device.limits();
+        let record_size = std::mem::size_of::<MorphDelta>() as u64;
+        let max_buffer_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let max_records = usize::try_from(max_buffer_bytes / record_size)
+            .map_err(|_| "adapter morph buffer limit exceeds address space".to_owned())?;
+        let required_records = staged_record_count.max(1);
+        if required_records > max_records {
+            let required_bytes = (staged_record_count as u64).saturating_mul(record_size);
+            return Err(format!(
+                "morph target data needs {required_bytes} bytes across {staged_record_count} records; adapter limits are max_storage_buffer_binding_size={} bytes and max_buffer_size={} bytes",
+                limits.max_storage_buffer_binding_size, limits.max_buffer_size
+            ));
+        }
+        let target_capacity = required_records
+            .checked_next_power_of_two()
+            .unwrap_or(required_records)
+            .min(max_records);
+        let capacity = self
+            .morph_delta_capacity
+            .max(target_capacity)
+            .min(max_records);
+        let buffer_size = (capacity as u64)
+            .checked_mul(record_size)
+            .ok_or_else(|| "morph target buffer size overflows u64".to_owned())?;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("morph target delta buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut next_record = 0_usize;
+        for mesh in self.meshes.iter().chain(staged_meshes) {
+            let expected_offset = u32::try_from(next_record)
+                .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
+            if mesh.morph_target_offset() != expected_offset {
+                return Err("mesh morph target offsets are not contiguous".to_owned());
+            }
+            let record_count = mesh
+                .morph_target_record_count()
+                .ok_or_else(|| "morph target vertex count overflows address space".to_owned())?;
+            if record_count > 0 {
+                let mut deltas = Vec::with_capacity(record_count);
+                mesh.append_morph_deltas(&mut deltas)?;
+                if deltas.len() != record_count {
+                    return Err("packed morph target data has an unexpected length".to_owned());
+                }
+                self.queue.write_buffer(
+                    &buffer,
+                    u64::from(expected_offset) * record_size,
+                    bytemuck::cast_slice(&deltas),
+                );
+            }
+            next_record = next_record
+                .checked_add(record_count)
+                .ok_or_else(|| "morph target data size overflows address space".to_owned())?;
+        }
+        if next_record != staged_record_count {
+            return Err("morph target record count does not match staged meshes".to_owned());
+        }
+
+        let bind_groups = self.create_shared_bind_groups(&buffer);
+        Ok(Some(PreparedMorphTargetUpload {
+            buffer,
+            capacity,
+            bind_groups,
+        }))
+    }
+
+    fn push_asset_upload_error_scopes(&self) {
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    }
+
+    fn pop_asset_upload_error_scopes(&self) -> Result<(), String> {
+        let internal_error = pollster::block_on(self.device.pop_error_scope());
+        let out_of_memory_error = pollster::block_on(self.device.pop_error_scope());
+        let validation_error = pollster::block_on(self.device.pop_error_scope());
+        let errors = [
+            internal_error.map(|error| format!("internal GPU error: {error}")),
+            out_of_memory_error.map(|error| format!("GPU out-of-memory error: {error}")),
+            validation_error.map(|error| format!("GPU validation error: {error}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     fn repack_morph_targets(&mut self) -> Result<(), String> {
@@ -1428,6 +1579,8 @@ impl Renderer {
             meshes: &mut self.meshes,
             materials: &mut self.materials,
             morph_delta_record_count: &mut self.morph_delta_record_count,
+            mesh_id_base: 0,
+            material_id_base: 0,
         }
         .upload_obj_mesh(mesh_data, path)
     }
@@ -1456,15 +1609,7 @@ impl Renderer {
         model: ObjModelData,
         path: &Path,
     ) -> Result<LoadedObjModel, String> {
-        AssetUploadContext {
-            device: &self.device,
-            queue: &self.queue,
-            texture_bind_group_layout: &self.texture_bind_group_layout,
-            meshes: &mut self.meshes,
-            materials: &mut self.materials,
-            morph_delta_record_count: &mut self.morph_delta_record_count,
-        }
-        .upload_obj_model(model, path)
+        self.upload_asset_batch(|context| context.upload_obj_model(model, path))
     }
 
     fn upload_gltf(
@@ -1472,19 +1617,54 @@ impl Renderer {
         model: GltfModelData,
         path: &Path,
     ) -> Result<LoadedGltfModel, String> {
-        let first_mesh = self.meshes.len();
-        let loaded = {
-            AssetUploadContext {
+        self.upload_asset_batch(|context| context.upload_gltf(model, path))
+    }
+
+    fn upload_asset_batch<T>(
+        &mut self,
+        upload: impl FnOnce(&mut AssetUploadContext<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mesh_id_base = self.meshes.len();
+        let material_id_base = self.materials.len();
+        let mut staged_meshes = Vec::new();
+        let mut staged_materials = Vec::new();
+        let mut staged_record_count = self.morph_delta_record_count;
+
+        self.push_asset_upload_error_scopes();
+        let upload_result = {
+            let mut context = AssetUploadContext {
                 device: &self.device,
                 queue: &self.queue,
                 texture_bind_group_layout: &self.texture_bind_group_layout,
-                meshes: &mut self.meshes,
-                materials: &mut self.materials,
-                morph_delta_record_count: &mut self.morph_delta_record_count,
-            }
-            .upload_gltf(model, path)?
+                meshes: &mut staged_meshes,
+                materials: &mut staged_materials,
+                morph_delta_record_count: &mut staged_record_count,
+                mesh_id_base,
+                material_id_base,
+            };
+            upload(&mut context)
         };
-        self.sync_morph_target_buffer(first_mesh)?;
+        let upload_result = upload_result.and_then(|loaded| {
+            self.prepare_morph_target_upload(&staged_meshes, staged_record_count)
+                .map(|prepared| (loaded, prepared))
+        });
+        let gpu_result = self.pop_asset_upload_error_scopes();
+        let (loaded, prepared_morph_upload) = commit_staged_asset_batch(
+            &mut self.meshes,
+            &mut self.materials,
+            staged_meshes,
+            staged_materials,
+            upload_result,
+            gpu_result,
+        )?;
+        self.morph_delta_record_count = staged_record_count;
+        if let Some(prepared) = prepared_morph_upload {
+            self.morph_delta_buffer = prepared.buffer;
+            self.morph_delta_capacity = prepared.capacity;
+            self.shared_bind_group = prepared.bind_groups.shared;
+            self.shadow_shared_bind_group = prepared.bind_groups.shadow;
+            self.spot_shadow_render_bind_groups = prepared.bind_groups.spot_shadows;
+        }
         Ok(loaded)
     }
 
@@ -1576,6 +1756,70 @@ mod tests {
     use super::*;
     use crate::scene::LocalLight;
     use glam::Vec3;
+
+    #[test]
+    fn failed_asset_upload_stages_leave_active_resources_unchanged() {
+        let failures = [
+            "material creation failed",
+            "mesh creation failed",
+            "morph buffer preparation failed",
+        ];
+        for failure in failures {
+            let mut meshes = vec![1, 2];
+            let mut materials = vec![10];
+            let upload_result: Result<((), ()), String> = Err(failure.to_owned());
+
+            assert!(
+                commit_staged_asset_batch(
+                    &mut meshes,
+                    &mut materials,
+                    vec![3],
+                    vec![11],
+                    upload_result,
+                    Ok(()),
+                )
+                .is_err()
+            );
+            assert_eq!(meshes, [1, 2]);
+            assert_eq!(materials, [10]);
+        }
+
+        let mut meshes = vec![1, 2];
+        let mut materials = vec![10];
+        assert!(
+            commit_staged_asset_batch(
+                &mut meshes,
+                &mut materials,
+                vec![3],
+                vec![11],
+                Ok(((), ())),
+                Err("GPU validation failed".to_owned()),
+            )
+            .is_err()
+        );
+        assert_eq!(meshes, [1, 2]);
+        assert_eq!(materials, [10]);
+    }
+
+    #[test]
+    fn successful_asset_upload_commits_staged_resources() {
+        let mut meshes = vec![1, 2];
+        let mut materials = vec![10];
+
+        let (loaded, _) = commit_staged_asset_batch(
+            &mut meshes,
+            &mut materials,
+            vec![3],
+            vec![11, 12],
+            Ok((7, ())),
+            Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(loaded, 7);
+        assert_eq!(meshes, [1, 2, 3]);
+        assert_eq!(materials, [10, 11, 12]);
+    }
 
     #[test]
     fn screen_coverage_unions_overlapping_mesh_bounds() {

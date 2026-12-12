@@ -1,8 +1,16 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     error::Error,
     fmt,
+    io::{BufRead, Cursor, Read},
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+
+use crate::asset::{
+    ImportBudget, MAX_ASSET_FILE_SIZE, MAX_IMPORT_TOTAL_SIZE, check_cancelled,
+    read_bounded_resource_with_limit_cancellable,
 };
 
 pub const MAX_IMPORTED_TEXTURE_DIMENSION: u32 = 4096;
@@ -62,10 +70,16 @@ pub struct ObjModelData {
 
 impl ObjModelData {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ObjImportError> {
+        Self::load_cancellable(path, None)
+    }
+
+    pub(crate) fn load_cancellable(
+        path: impl AsRef<Path>,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Self, ObjImportError> {
         let path = path.as_ref();
-        let (models, materials) =
-            tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS).map_err(ObjImportError::Load)?;
-        let materials = materials.map_err(ObjImportError::Load)?;
+        let mut budget = ImportBudget::new(MAX_IMPORT_TOTAL_SIZE);
+        let (models, materials) = load_obj_models_cancellable(path, &mut budget, cancellation)?;
         let texture_directory = path.parent().unwrap_or_else(|| Path::new("."));
         let mut textures = Vec::new();
         let mut texture_cache = HashMap::new();
@@ -74,11 +88,12 @@ impl ObjModelData {
         let mut loaded_materials = Vec::with_capacity(materials.len());
 
         for material in materials {
-            let load_texture = |filename: Option<String>,
-                                cache: &mut HashMap<PathBuf, usize>,
-                                textures: &mut Vec<ObjTextureData>,
-                                raw_bytes: &mut u64,
-                                mipmap_bytes: &mut u64|
+            check_obj_import_cancelled(cancellation)?;
+            let mut load_texture = |filename: Option<String>,
+                                    cache: &mut HashMap<PathBuf, usize>,
+                                    textures: &mut Vec<ObjTextureData>,
+                                    raw_bytes: &mut u64,
+                                    mipmap_bytes: &mut u64|
              -> Result<Option<usize>, ObjImportError> {
                 let Some(filename) = filename else {
                     return Ok(None);
@@ -103,13 +118,28 @@ impl ObjModelData {
                     return Ok(Some(index));
                 }
 
-                let image = image::open(&texture_path).map_err(|error| {
+                let encoded = read_bounded_resource_with_limit_cancellable(
+                    &texture_path,
+                    &mut budget,
+                    MAX_ASSET_FILE_SIZE,
+                    cancellation,
+                )
+                .map_err(|error| {
+                    ObjImportError::Invalid(format!(
+                        "material '{}' texture {} could not be read: {error}",
+                        material.name,
+                        texture_path.display()
+                    ))
+                })?;
+                check_obj_import_cancelled(cancellation)?;
+                let image = image::load_from_memory(&encoded).map_err(|error| {
                     ObjImportError::Invalid(format!(
                         "material '{}' texture {} could not be decoded: {error}",
                         material.name,
                         texture_path.display()
                     ))
                 })?;
+                check_obj_import_cancelled(cancellation)?;
                 let image = downscale_obj_texture(image);
                 let image = image.to_rgba8();
                 let image = image::imageops::flip_vertical(&image);
@@ -199,6 +229,7 @@ impl ObjModelData {
 
         let mut primitives = Vec::with_capacity(models.len());
         for model in &models {
+            check_obj_import_cancelled(cancellation)?;
             if model
                 .mesh
                 .material_id
@@ -211,7 +242,10 @@ impl ObjModelData {
             }
             primitives.push(ObjPrimitiveData {
                 name: model.name.clone(),
-                mesh: MeshData::from_obj_models(std::slice::from_ref(model))?,
+                mesh: MeshData::from_obj_models_cancellable(
+                    std::slice::from_ref(model),
+                    cancellation,
+                )?,
                 material_index: model.mesh.material_id,
             });
         }
@@ -354,20 +388,117 @@ impl fmt::Display for ObjImportError {
 
 impl Error for ObjImportError {}
 
+struct CancellableBufRead<'a, R> {
+    inner: R,
+    cancellation: Option<&'a AtomicBool>,
+}
+
+impl<'a, R> CancellableBufRead<'a, R> {
+    fn new(inner: R, cancellation: Option<&'a AtomicBool>) -> Self {
+        Self {
+            inner,
+            cancellation,
+        }
+    }
+}
+
+impl<R: Read> Read for CancellableBufRead<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        check_cancelled(self.cancellation)?;
+        let bytes_read = self.inner.read(buffer)?;
+        check_cancelled(self.cancellation)?;
+        Ok(bytes_read)
+    }
+}
+
+impl<R: BufRead> BufRead for CancellableBufRead<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        check_cancelled(self.cancellation)?;
+        let buffer = self.inner.fill_buf()?;
+        check_cancelled(self.cancellation)?;
+        Ok(buffer)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+    }
+}
+
+fn load_obj_models(
+    path: &Path,
+    budget: &mut ImportBudget,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>), ObjImportError> {
+    load_obj_models_with_limit(path, budget, MAX_ASSET_FILE_SIZE)
+}
+
+fn load_obj_models_cancellable(
+    path: &Path,
+    budget: &mut ImportBudget,
+    cancellation: Option<&AtomicBool>,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>), ObjImportError> {
+    load_obj_models_with_limit_cancellable(path, budget, MAX_ASSET_FILE_SIZE, cancellation)
+}
+
+fn load_obj_models_with_limit(
+    path: &Path,
+    budget: &mut ImportBudget,
+    max_file_size: u64,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>), ObjImportError> {
+    load_obj_models_with_limit_cancellable(path, budget, max_file_size, None)
+}
+
+fn load_obj_models_with_limit_cancellable(
+    path: &Path,
+    budget: &mut ImportBudget,
+    max_file_size: u64,
+    cancellation: Option<&AtomicBool>,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>), ObjImportError> {
+    let source =
+        read_bounded_resource_with_limit_cancellable(path, budget, max_file_size, cancellation)
+            .map_err(|error| ObjImportError::Invalid(format!("{}: {error}", path.display())))?;
+    let mut reader = CancellableBufRead::new(Cursor::new(source), cancellation);
+    let budget = RefCell::new(budget);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let (models, materials) =
+        tobj::load_obj_buf(&mut reader, &tobj::GPU_LOAD_OPTIONS, |material_path| {
+            let full_path = parent.join(material_path);
+            let mut budget_guard = budget.borrow_mut();
+            let data = read_bounded_resource_with_limit_cancellable(
+                &full_path,
+                &mut budget_guard,
+                max_file_size,
+                cancellation,
+            )
+            .map_err(|_| tobj::LoadError::ReadError)?;
+            let mut reader = CancellableBufRead::new(Cursor::new(data), cancellation);
+            tobj::load_mtl_buf(&mut reader)
+        })
+        .map_err(ObjImportError::Load)?;
+    let materials = materials.map_err(ObjImportError::Load)?;
+    Ok((models, materials))
+}
+
 impl MeshData {
     pub fn load_obj(path: impl AsRef<Path>) -> Result<Self, ObjImportError> {
         let path = path.as_ref();
-        let (models, materials) =
-            tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS).map_err(ObjImportError::Load)?;
-        materials.map_err(ObjImportError::Load)?;
+        let mut budget = ImportBudget::new(MAX_IMPORT_TOTAL_SIZE);
+        let (models, _) = load_obj_models(path, &mut budget)?;
         Self::from_obj_models(&models)
     }
 
     pub(crate) fn from_obj_models(models: &[tobj::Model]) -> Result<Self, ObjImportError> {
+        Self::from_obj_models_cancellable(models, None)
+    }
+
+    fn from_obj_models_cancellable(
+        models: &[tobj::Model],
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Self, ObjImportError> {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
 
         for model in models {
+            check_obj_import_cancelled(cancellation)?;
             let mesh = &model.mesh;
             if mesh.positions.is_empty() || mesh.positions.len() % 3 != 0 {
                 return Err(ObjImportError::Invalid(format!(
@@ -375,6 +506,7 @@ impl MeshData {
                     model.name
                 )));
             }
+
             if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
                 return Err(ObjImportError::Invalid(format!(
                     "model '{}' has no triangles",
@@ -422,6 +554,9 @@ impl MeshData {
 
             for (index, &fallback_normal) in fallback_normals.iter().enumerate().take(vertex_count)
             {
+                if index % 4096 == 0 {
+                    check_obj_import_cancelled(cancellation)?;
+                }
                 let position = [
                     mesh.positions[index * 3],
                     mesh.positions[index * 3 + 1],
@@ -456,7 +591,10 @@ impl MeshData {
                 });
             }
 
-            for &index in &mesh.indices {
+            for (index_in_mesh, &index) in mesh.indices.iter().enumerate() {
+                if index_in_mesh % 4096 == 0 {
+                    check_obj_import_cancelled(cancellation)?;
+                }
                 indices.push(base_index.checked_add(index).ok_or_else(|| {
                     ObjImportError::Invalid("vertex count exceeds u32 index range".to_owned())
                 })?);
@@ -492,6 +630,10 @@ impl MeshData {
             morph_targets: Vec::new(),
         })
     }
+}
+
+fn check_obj_import_cancelled(cancellation: Option<&AtomicBool>) -> Result<(), ObjImportError> {
+    check_cancelled(cancellation).map_err(|error| ObjImportError::Invalid(error.to_string()))
 }
 
 pub(crate) fn calculate_normals(positions: &[f32], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -596,4 +738,89 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub color: [f32; 3],
     pub tex_coords: [f32; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cancellable_obj_reader_stops_when_cancelled_during_read() {
+        struct CancelDuringFill<'a> {
+            inner: Cursor<Vec<u8>>,
+            cancellation: &'a AtomicBool,
+        }
+
+        impl Read for CancelDuringFill<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buffer)
+            }
+        }
+
+        impl BufRead for CancelDuringFill<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                let bytes = self.inner.fill_buf()?;
+                self.cancellation
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(bytes)
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+            }
+        }
+
+        let cancellation = AtomicBool::new(false);
+        let inner = CancelDuringFill {
+            inner: Cursor::new(b"v 0 0 0\n".to_vec()),
+            cancellation: &cancellation,
+        };
+        let mut reader = CancellableBufRead::new(inner, Some(&cancellation));
+
+        assert_eq!(
+            reader.fill_buf().unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn obj_over_the_file_limit_is_rejected_before_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "bone_smashing_large_obj_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, vec![b'x'; 5]).unwrap();
+        let mut budget = ImportBudget::new(64);
+
+        assert!(load_obj_models_with_limit(&path, &mut budget, 4).is_err());
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn external_mtl_over_the_file_limit_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_external_mtl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let obj_path = directory.join("model.obj");
+        std::fs::write(&obj_path, "mtllib large.mtl\n").unwrap();
+        std::fs::write(directory.join("large.mtl"), vec![b'x'; 33]).unwrap();
+        let mut budget = ImportBudget::new(64);
+
+        assert!(load_obj_models_with_limit(&obj_path, &mut budget, 32).is_err());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

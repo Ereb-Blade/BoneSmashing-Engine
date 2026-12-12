@@ -1,5 +1,8 @@
+use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
+use base64::Engine;
 use glam::{Mat4, Quat, Vec3};
 use rayon::prelude::*;
 
@@ -29,7 +32,7 @@ use geometry::read_primitives;
 use hierarchy::read_morph_target_names;
 use hierarchy::{
     build_instances, calculate_global_transforms, collect_node_instances, read_animations,
-    read_nodes, read_skins,
+    read_nodes, read_skins, validate_gltf_node_count,
 };
 use images::{
     convert_image, estimate_converted_image_bytes, fit_images_to_byte_budget,
@@ -47,6 +50,10 @@ use materials::{IDENTITY_UV_TRANSFORM, adjust_named_material_roughness};
 #[cfg(test)]
 use crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION;
 use crate::asset::mesh::MeshData;
+use crate::asset::{
+    ImportBudget, MAX_ASSET_FILE_SIZE, MAX_IMPORT_TOTAL_SIZE, check_cancelled,
+    read_bounded_resource_with_limit_cancellable,
+};
 const MAX_IMPORTED_IMAGE_DATA_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -100,28 +107,87 @@ impl GltfModelData {
         if resized {
             prepare_image_mip_levels(&mut self.images, &self.materials)?;
         }
-        Ok(())
+        Ok::<(), String>(())
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load_with_limits(path, MAX_ASSET_FILE_SIZE, MAX_IMPORT_TOTAL_SIZE)
+    }
+
+    pub(crate) fn load_cancellable(
+        path: impl AsRef<Path>,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::load_with_limits_cancellable(
+            path,
+            MAX_ASSET_FILE_SIZE,
+            MAX_IMPORT_TOTAL_SIZE,
+            cancellation,
+        )
+    }
+
+    fn load_with_limits(
+        path: impl AsRef<Path>,
+        max_file_size: u64,
+        max_import_size: u64,
+    ) -> Result<Self, String> {
+        Self::load_with_limits_cancellable(path, max_file_size, max_import_size, None)
+    }
+
+    fn load_with_limits_cancellable(
+        path: impl AsRef<Path>,
+        max_file_size: u64,
+        max_import_size: u64,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
         let path = path.as_ref();
-        let source = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut budget = ImportBudget::new(max_import_size);
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let source = read_bounded_resource_with_limit_cancellable(
+            path,
+            &mut budget,
+            max_file_size,
+            cancellation,
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let gltf = gltf::Gltf::from_slice_without_validation(&source)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let mut document_json = gltf.document.into_json();
         document_json
             .extensions_required
             .retain(|extension| extension != "KHR_materials_clearcoat");
         let document = gltf::Document::from_json(document_json)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        validate_gltf_node_count(&document)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let base_path = path.parent();
-        let buffers = gltf::import_buffers(&document, base_path, gltf.blob)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let images = gltf::import_images(&document, base_path, &buffers)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let buffers = import_gltf_buffers(
+            &document,
+            base_path,
+            gltf.blob,
+            &mut budget,
+            max_file_size,
+            cancellation,
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+        let images = import_gltf_images(
+            &document,
+            base_path,
+            &buffers,
+            &mut budget,
+            max_file_size,
+            cancellation,
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
 
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let estimated_bytes = estimate_converted_image_bytes(&images)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let image_scale = if estimated_bytes > MAX_IMPORTED_IMAGE_DATA_BYTES as u64 {
             (MAX_IMPORTED_IMAGE_DATA_BYTES as f64 / estimated_bytes as f64).sqrt()
         } else {
@@ -130,8 +196,10 @@ impl GltfModelData {
         let mut converted_images = images
             .into_par_iter()
             .map(|image| {
+                check_cancelled(cancellation).map_err(|error| error.to_string())?;
                 let mut converted = convert_image(&image)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
+                check_cancelled(cancellation).map_err(|error| error.to_string())?;
                 if image_scale < 1.0 {
                     let width = ((converted.width as f64 * image_scale).floor() as u32).max(1);
                     let height = ((converted.height as f64 * image_scale).floor() as u32).max(1);
@@ -141,16 +209,28 @@ impl GltfModelData {
                 Ok(converted)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        fit_images_to_byte_budget(&mut converted_images, MAX_IMPORTED_IMAGE_DATA_BYTES as u64)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        fit_images_to_byte_budget(
+            &mut converted_images,
+            MAX_IMPORTED_IMAGE_DATA_BYTES as u64,
+            cancellation,
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut images = converted_images;
 
-        let (materials, default_material_index) = read_materials(&document, &images, path)?;
-        let (primitives, primitive_indices) =
-            read_primitives(&document, &buffers, &materials, default_material_index)?;
+        let (materials, default_material_index) =
+            read_materials(&document, &images, path, cancellation)?;
+        let (primitives, primitive_indices) = read_primitives(
+            &document,
+            &buffers,
+            &materials,
+            default_material_index,
+            cancellation,
+        )?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
 
-        let (nodes, parents) =
-            read_nodes(&document).map_err(|error| format!("{}: {error}", path.display()))?;
+        let (nodes, parents) = read_nodes(&document, cancellation)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut morph_weights = document
             .nodes()
             .map(|node| {
@@ -189,9 +269,9 @@ impl GltfModelData {
                     .unwrap_or_else(|| format!("Node {}", node.index() + 1))
             })
             .collect();
-        let skins = read_skins(&document, &buffers)
+        let skins = read_skins(&document, &buffers, cancellation)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        let (clips, animation_infos) = read_animations(&document, &buffers)
+        let (clips, animation_infos) = read_animations(&document, &buffers, cancellation)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let scene = document
             .default_scene()
@@ -262,10 +342,13 @@ impl GltfModelData {
                 ));
             }
         }
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         prepare_image_mip_levels(&mut images, &materials)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let globals = calculate_global_transforms(&nodes, &parents)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let mesh_ids = vec![MeshId(0); primitives.len()];
         let material_ids = primitives
             .iter()
@@ -273,6 +356,7 @@ impl GltfModelData {
             .collect::<Vec<_>>();
         build_instances(&instances, &globals, &skins, &mesh_ids, &material_ids)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
 
         Ok(Self {
             images,
@@ -355,6 +439,212 @@ impl GltfModelData {
             animation_data,
         })
     }
+}
+
+fn import_gltf_buffers(
+    document: &gltf::Document,
+    base_path: Option<&Path>,
+    mut blob: Option<Vec<u8>>,
+    budget: &mut ImportBudget,
+    max_file_size: u64,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<gltf::buffer::Data>, String> {
+    let mut buffers = Vec::with_capacity(document.buffers().len());
+    for buffer in document.buffers() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let mut data = match buffer.source() {
+            gltf::buffer::Source::Bin => blob.take().ok_or_else(|| {
+                format!(
+                    "glTF buffer {} is missing its binary payload",
+                    buffer.index()
+                )
+            })?,
+            gltf::buffer::Source::Uri(uri) => {
+                load_gltf_resource_uri(uri, base_path, budget, max_file_size, cancellation)?
+            }
+        };
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        if data.len() < buffer.length() {
+            return Err(format!(
+                "glTF buffer {} has length {}, but {} bytes were loaded",
+                buffer.index(),
+                buffer.length(),
+                data.len()
+            ));
+        }
+        buffers.push(gltf::buffer::Data(data));
+    }
+    Ok(buffers)
+}
+
+fn import_gltf_images(
+    document: &gltf::Document,
+    base_path: Option<&Path>,
+    buffers: &[gltf::buffer::Data],
+    budget: &mut ImportBudget,
+    max_file_size: u64,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<gltf::image::Data>, String> {
+    let mut images = Vec::with_capacity(document.images().len());
+    for image in document.images() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let data = match image.source() {
+            gltf::image::Source::View { view, mime_type } => {
+                let buffer = buffers.get(view.buffer().index()).ok_or_else(|| {
+                    format!("image references missing buffer {}", view.buffer().index())
+                })?;
+                let begin = view.offset();
+                let end = begin
+                    .checked_add(view.length())
+                    .ok_or_else(|| "image buffer view length overflow".to_owned())?;
+                let encoded = buffer
+                    .0
+                    .get(begin..end)
+                    .ok_or_else(|| "image buffer view is outside its buffer".to_owned())?;
+                decode_gltf_image(encoded, Some(mime_type), cancellation)?
+            }
+            gltf::image::Source::Uri { uri, mime_type } => {
+                let encoded =
+                    load_gltf_resource_uri(uri, base_path, budget, max_file_size, cancellation)?;
+                decode_gltf_image(&encoded, mime_type, cancellation)?
+            }
+        };
+        images.push(data);
+    }
+    Ok(images)
+}
+
+fn load_gltf_resource_uri(
+    uri: &str,
+    base_path: Option<&Path>,
+    budget: &mut ImportBudget,
+    max_file_size: u64,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
+    if let Some(data_uri) = uri.strip_prefix("data:") {
+        let encoded = data_uri
+            .split_once(',')
+            .map(|(_, encoded)| encoded)
+            .unwrap_or(data_uri);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|error| format!("Could not decode glTF data URI: {error}"))?;
+        if decoded.len() as u64 > max_file_size {
+            return Err(format!(
+                "glTF data URI exceeds the {} MiB resource limit",
+                max_file_size / (1024 * 1024)
+            ));
+        }
+        budget
+            .reserve(decoded.len() as u64)
+            .map_err(|error| format!("Could not reserve glTF data URI budget: {error}"))?;
+        return Ok(decoded);
+    }
+
+    let path = if let Some(path) = uri.strip_prefix("file://") {
+        std::path::PathBuf::from(path)
+    } else if let Some(path) = uri.strip_prefix("file:") {
+        std::path::PathBuf::from(path)
+    } else {
+        if uri.contains(':') {
+            return Err(format!("Unsupported glTF resource URI: {uri}"));
+        }
+        let decoded = urlencoding::decode(uri)
+            .map_err(|error| format!("Could not decode glTF resource URI: {error}"))?;
+        let base_path =
+            base_path.ok_or_else(|| "External glTF resource has no base directory".to_owned())?;
+        base_path.join(decoded.as_ref())
+    };
+    read_bounded_resource_with_limit_cancellable(&path, budget, max_file_size, cancellation)
+        .map_err(|error| format!("Could not read glTF resource {}: {error}", path.display()))
+}
+
+fn decode_gltf_image(
+    encoded: &[u8],
+    mime_type: Option<&str>,
+    cancellation: Option<&AtomicBool>,
+) -> Result<gltf::image::Data, String> {
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
+    let dimension_reader = gltf_image_reader(encoded, mime_type)?;
+    let (width, height) = dimension_reader
+        .into_dimensions()
+        .map_err(|error| format!("Could not read glTF image dimensions: {error}"))?;
+    if width > crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION
+        || height > crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION
+    {
+        return Err(format!(
+            "glTF image dimensions {width}x{height} exceed the {} px limit",
+            crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION
+        ));
+    }
+    let decoded_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "glTF image dimensions overflow".to_owned())?;
+    if decoded_bytes > MAX_IMPORTED_IMAGE_DATA_BYTES as u64 {
+        return Err(format!(
+            "glTF image data exceeds the {} MiB decoded image budget",
+            MAX_IMPORTED_IMAGE_DATA_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let decode_reader = gltf_image_reader(encoded, mime_type)?;
+    let image = decode_reader
+        .decode()
+        .map_err(|error| format!("Could not decode glTF image: {error}"))?;
+    check_cancelled(cancellation).map_err(|error| error.to_string())?;
+    gltf_image_data(image)
+}
+
+fn gltf_image_reader<'a>(
+    encoded: &'a [u8],
+    mime_type: Option<&str>,
+) -> Result<image::ImageReader<Cursor<&'a [u8]>>, String> {
+    let reader = image::ImageReader::new(Cursor::new(encoded));
+    match mime_type {
+        Some("image/png") => {
+            let mut reader = reader;
+            reader.set_format(image::ImageFormat::Png);
+            Ok(reader)
+        }
+        Some("image/jpeg") => {
+            let mut reader = reader;
+            reader.set_format(image::ImageFormat::Jpeg);
+            Ok(reader)
+        }
+        _ => reader
+            .with_guessed_format()
+            .map_err(|error| format!("Could not detect glTF image format: {error}")),
+    }
+}
+
+fn gltf_image_data(image: image::DynamicImage) -> Result<gltf::image::Data, String> {
+    use image::GenericImageView;
+
+    let format = match image {
+        image::DynamicImage::ImageLuma8(_) => gltf::image::Format::R8,
+        image::DynamicImage::ImageLumaA8(_) => gltf::image::Format::R8G8,
+        image::DynamicImage::ImageRgb8(_) => gltf::image::Format::R8G8B8,
+        image::DynamicImage::ImageRgba8(_) => gltf::image::Format::R8G8B8A8,
+        image::DynamicImage::ImageLuma16(_) => gltf::image::Format::R16,
+        image::DynamicImage::ImageLumaA16(_) => gltf::image::Format::R16G16,
+        image::DynamicImage::ImageRgb16(_) => gltf::image::Format::R16G16B16,
+        image::DynamicImage::ImageRgba16(_) => gltf::image::Format::R16G16B16A16,
+        image::DynamicImage::ImageRgb32F(_) => gltf::image::Format::R32G32B32FLOAT,
+        image::DynamicImage::ImageRgba32F(_) => gltf::image::Format::R32G32B32A32FLOAT,
+        _ => return Err("glTF image uses an unsupported pixel format".to_owned()),
+    };
+    let (width, height) = image.dimensions();
+    let pixels = image.into_bytes();
+    Ok(gltf::image::Data {
+        pixels,
+        format,
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]
@@ -1186,7 +1476,7 @@ mod tests {
             emissive_mip_levels: None,
         }];
 
-        fit_images_to_byte_budget(&mut images, 16).unwrap();
+        fit_images_to_byte_budget(&mut images, 16, None).unwrap();
 
         assert_eq!((images[0].width, images[0].height), (2, 2));
         assert_eq!(images[0].rgba.len(), 16);
@@ -1355,5 +1645,72 @@ mod tests {
         };
 
         assert!(!is_binary_cutout_texture(&smooth_alpha));
+    }
+
+    #[test]
+    fn external_bin_over_the_file_limit_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_external_bin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let scene_path = directory.join("external.gltf");
+        std::fs::write(
+            &scene_path,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"external.bin","byteLength":257}]}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.join("external.bin"), vec![0_u8; 257]).unwrap();
+
+        let result = GltfModelData::load_with_limits(&scene_path, 256, 512);
+
+        assert!(result.is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn external_image_over_the_file_limit_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "bone_smashing_external_image_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let scene_path = directory.join("external.gltf");
+        std::fs::write(
+            &scene_path,
+            r#"{"asset":{"version":"2.0"},"images":[{"uri":"external.png"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.join("external.png"), vec![0_u8; 257]).unwrap();
+
+        let result = GltfModelData::load_with_limits(&scene_path, 256, 512);
+
+        assert!(result.is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn data_uri_is_counted_against_the_import_budget() {
+        let mut budget = ImportBudget::new(2);
+
+        assert!(
+            load_gltf_resource_uri(
+                "data:application/octet-stream;base64,AQID",
+                None,
+                &mut budget,
+                4,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(budget.remaining(), 2);
     }
 }

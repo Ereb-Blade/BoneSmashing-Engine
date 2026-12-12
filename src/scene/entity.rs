@@ -422,10 +422,6 @@ impl RenderObject {
         self.components = components;
     }
 
-    pub(crate) fn update_components(&mut self, dt: f32) -> bool {
-        apply_components(&mut self.transform, &self.components, dt)
-    }
-
     pub fn with_skin_matrices(mut self, skin_matrices: Vec<Mat4>) -> Self {
         self.skin_matrices = skin_matrices;
         self

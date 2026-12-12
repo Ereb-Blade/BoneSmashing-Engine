@@ -1,8 +1,10 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
-use crate::asset::{ParsedAsset, parse_asset};
-use crate::scene::{LoadedScene, load_scene};
+use crate::asset::{ParsedAsset, parse_asset_cancellable};
+use crate::scene::LoadedScene;
+use crate::scene::io::load_scene_cancellable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoJobKind {
@@ -35,16 +37,22 @@ pub enum IoJobPoll {
         kind: IoJobKind,
         error: String,
     },
+    Cancelled {
+        id: IoJobId,
+        kind: IoJobKind,
+    },
 }
 
 struct ActiveJob {
     id: IoJobId,
     kind: IoJobKind,
     receiver: mpsc::Receiver<IoJobResult>,
+    cancellation: Arc<AtomicBool>,
 }
 
 pub struct IoJobQueue {
     active: Vec<ActiveJob>,
+    cancelled: Vec<(IoJobId, IoJobKind)>,
     next_id: u64,
 }
 
@@ -52,6 +60,7 @@ impl Default for IoJobQueue {
     fn default() -> Self {
         Self {
             active: Vec::new(),
+            cancelled: Vec::new(),
             next_id: 1,
         }
     }
@@ -62,45 +71,57 @@ impl IoJobQueue {
         &mut self,
         path: std::path::PathBuf,
     ) -> std::io::Result<IoJobId> {
-        let (sender, receiver) = mpsc::channel();
-        let worker_path = path.clone();
-        thread::Builder::new()
-            .name("model-import".to_owned())
-            .spawn(move || {
-                let result = parse_asset(&worker_path);
-                let _ = sender.send(IoJobResult::AssetImport {
+        self.start_job(
+            path,
+            IoJobKind::AssetImport,
+            "model-import",
+            |worker_path, cancellation| {
+                let result = parse_asset_cancellable(&worker_path, Some(&cancellation));
+                IoJobResult::AssetImport {
                     path: worker_path,
                     result,
-                });
-            })?;
-        let id = self.allocate_id();
-        self.active.push(ActiveJob {
-            id,
-            kind: IoJobKind::AssetImport,
-            receiver,
-        });
-        Ok(id)
+                }
+            },
+        )
     }
 
     pub(crate) fn start_scene_load(
         &mut self,
         path: std::path::PathBuf,
     ) -> std::io::Result<IoJobId> {
+        self.start_job(
+            path,
+            IoJobKind::SceneLoad,
+            "scene-load",
+            |worker_path, cancellation| IoJobResult::SceneLoad {
+                result: load_scene_cancellable(&worker_path, Some(&cancellation)),
+                path: worker_path,
+            },
+        )
+    }
+
+    fn start_job(
+        &mut self,
+        path: std::path::PathBuf,
+        kind: IoJobKind,
+        thread_name: &str,
+        operation: impl FnOnce(std::path::PathBuf, Arc<AtomicBool>) -> IoJobResult + Send + 'static,
+    ) -> std::io::Result<IoJobId> {
         let (sender, receiver) = mpsc::channel();
-        let worker_path = path.clone();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let worker_cancellation = Arc::clone(&cancellation);
         thread::Builder::new()
-            .name("scene-load".to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || {
-                let _ = sender.send(IoJobResult::SceneLoad {
-                    path: worker_path.clone(),
-                    result: load_scene(&worker_path),
-                });
+                let result = operation(path, worker_cancellation);
+                let _ = sender.send(result);
             })?;
         let id = self.allocate_id();
         self.active.push(ActiveJob {
             id,
-            kind: IoJobKind::SceneLoad,
+            kind,
             receiver,
+            cancellation,
         });
         Ok(id)
     }
@@ -112,12 +133,17 @@ impl IoJobQueue {
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.active.clear();
+        for active in self.active.drain(..) {
+            active.cancellation.store(true, Ordering::Release);
+            self.cancelled.push((active.id, active.kind));
+        }
     }
 
     pub(crate) fn cancel_job(&mut self, id: IoJobId) {
         if let Some(index) = self.active.iter().position(|active| active.id == id) {
-            self.active.remove(index);
+            let active = self.active.remove(index);
+            active.cancellation.store(true, Ordering::Release);
+            self.cancelled.push((active.id, active.kind));
         }
     }
 
@@ -130,6 +156,9 @@ impl IoJobQueue {
     }
 
     pub(crate) fn poll(&mut self) -> IoJobPoll {
+        if let Some((id, kind)) = self.cancelled.pop() {
+            return IoJobPoll::Cancelled { id, kind };
+        }
         for index in 0..self.active.len() {
             let active = &self.active[index];
             match active.receiver.try_recv() {
@@ -159,6 +188,7 @@ impl IoJobQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn job_queue_tracks_asset_and_scene_kinds_concurrently() {
@@ -174,9 +204,23 @@ mod tests {
         assert!(jobs.is_busy_kind(IoJobKind::SceneLoad));
         assert_ne!(asset_id, scene_id);
         jobs.cancel_job(asset_id);
+        assert!(matches!(
+            jobs.poll(),
+            IoJobPoll::Cancelled {
+                id,
+                kind: IoJobKind::AssetImport
+            } if id == asset_id
+        ));
         assert!(jobs.is_busy_kind(IoJobKind::SceneLoad));
         assert!(!jobs.is_busy_kind(IoJobKind::AssetImport));
         jobs.cancel_job(scene_id);
+        assert!(matches!(
+            jobs.poll(),
+            IoJobPoll::Cancelled {
+                id,
+                kind: IoJobKind::SceneLoad
+            } if id == scene_id
+        ));
         assert!(!jobs.is_busy());
     }
 
@@ -187,6 +231,115 @@ mod tests {
             .start_asset_import(std::env::temp_dir().join("missing-model.glb"))
             .unwrap();
         jobs.cancel_job(id);
+        assert!(matches!(
+            jobs.poll(),
+            IoJobPoll::Cancelled {
+                id: cancelled_id,
+                kind: IoJobKind::AssetImport
+            } if cancelled_id == id
+        ));
+    }
+
+    #[test]
+    fn cancelling_running_worker_sets_token_and_worker_exits() {
+        let mut jobs = IoJobQueue::default();
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (stopped_sender, stopped_receiver) = mpsc::channel();
+        let id = jobs
+            .start_job(
+                std::env::temp_dir().join("cooperative-cancel-test.obj"),
+                IoJobKind::AssetImport,
+                "test-cancellable-import",
+                move |path, cancellation| {
+                    started_sender.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !cancellation.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    let observed_cancellation = cancellation.load(Ordering::Acquire);
+                    stopped_sender.send(observed_cancellation).unwrap();
+                    IoJobResult::AssetImport {
+                        path,
+                        result: Err("test worker stopped".to_owned()),
+                    }
+                },
+            )
+            .unwrap();
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        jobs.cancel_job(id);
+        assert!(matches!(
+            jobs.poll(),
+            IoJobPoll::Cancelled {
+                id: cancelled_id,
+                kind: IoJobKind::AssetImport
+            } if cancelled_id == id
+        ));
+        assert!(
+            stopped_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+        );
         assert!(matches!(jobs.poll(), IoJobPoll::Pending));
+    }
+
+    #[test]
+    fn completed_worker_cannot_be_cancelled_after_completion_is_polled() {
+        let mut jobs = IoJobQueue::default();
+        let path = std::env::temp_dir().join("completed-cancel-race.obj");
+        let id = jobs
+            .start_job(
+                path.clone(),
+                IoJobKind::AssetImport,
+                "test-completed-import",
+                move |path, _| IoJobResult::AssetImport {
+                    path,
+                    result: Err("test completion".to_owned()),
+                },
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match jobs.poll() {
+                IoJobPoll::Completed {
+                    id: completed_id, ..
+                } => {
+                    assert_eq!(completed_id, id);
+                    break;
+                }
+                IoJobPoll::Pending if Instant::now() < deadline => thread::yield_now(),
+                IoJobPoll::Pending => panic!("worker did not complete before timeout"),
+                IoJobPoll::Cancelled { .. } => panic!("worker was cancelled unexpectedly"),
+                IoJobPoll::Failed { error, .. } => panic!("worker failed: {error}"),
+            }
+        }
+
+        jobs.cancel_job(id);
+        assert!(matches!(jobs.poll(), IoJobPoll::Pending));
+    }
+
+    #[test]
+    fn cancel_all_reports_each_job_as_cancelled() {
+        let mut jobs = IoJobQueue::default();
+        let asset_id = jobs
+            .start_asset_import(std::env::temp_dir().join("missing-model.glb"))
+            .unwrap();
+        let scene_id = jobs
+            .start_scene_load(std::env::temp_dir().join("missing-scene.json"))
+            .unwrap();
+
+        jobs.cancel();
+
+        let mut cancelled = Vec::new();
+        while let IoJobPoll::Cancelled { id, kind } = jobs.poll() {
+            cancelled.push((id, kind));
+        }
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.contains(&(asset_id, IoJobKind::AssetImport)));
+        assert!(cancelled.contains(&(scene_id, IoJobKind::SceneLoad)));
+        assert!(!jobs.is_busy());
     }
 }

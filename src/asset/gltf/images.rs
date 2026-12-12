@@ -1,7 +1,9 @@
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 
 use super::GltfMaterialData;
+use crate::asset::check_cancelled;
 use crate::asset::mesh::MAX_IMPORTED_TEXTURE_DIMENSION;
 
 const MAX_IMPORTED_MIPMAP_BYTES: u64 = 128 * 1024 * 1024;
@@ -47,13 +49,17 @@ pub struct GltfImageData {
 pub(super) fn fit_images_to_byte_budget(
     images: &mut [GltfImageData],
     max_bytes: u64,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(), String> {
     loop {
-        let total_bytes = images.iter().try_fold(0_u64, |total, image| {
-            total
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
+        let mut total_bytes = 0_u64;
+        for image in images.iter() {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
+            total_bytes = total_bytes
                 .checked_add(image.rgba.len() as u64)
-                .ok_or_else(|| "converted image data size overflow".to_owned())
-        })?;
+                .ok_or_else(|| "converted image data size overflow".to_owned())?;
+        }
         if total_bytes <= max_bytes {
             return Ok(());
         }
@@ -65,10 +71,12 @@ pub(super) fn fit_images_to_byte_budget(
         let resized_results = images
             .par_iter_mut()
             .map(|image| {
+                check_cancelled(cancellation).map_err(|error| error.to_string())?;
                 let width = ((image.width as f64 * scale).floor() as u32).max(1);
                 let height = ((image.height as f64 * scale).floor() as u32).max(1);
                 if width != image.width || height != image.height {
                     resize_gltf_image(image, width, height)?;
+                    check_cancelled(cancellation).map_err(|error| error.to_string())?;
                     Ok(true)
                 } else {
                     Ok(false)
@@ -77,6 +85,7 @@ pub(super) fn fit_images_to_byte_budget(
             .collect::<Vec<Result<bool, String>>>();
         let mut resized = false;
         for result in resized_results {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
             if result? {
                 resized = true;
             }

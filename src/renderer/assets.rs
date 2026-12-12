@@ -20,6 +20,8 @@ pub(crate) struct AssetUploadContext<'a> {
     pub(crate) meshes: &'a mut Vec<Mesh>,
     pub(crate) materials: &'a mut Vec<Material>,
     pub(crate) morph_delta_record_count: &'a mut usize,
+    pub(crate) mesh_id_base: usize,
+    pub(crate) material_id_base: usize,
 }
 
 impl AssetUploadContext<'_> {
@@ -38,7 +40,11 @@ impl AssetUploadContext<'_> {
         u32::try_from(next_record_count)
             .map_err(|_| "morph target data exceeds the GPU index range".to_owned())?;
         mesh.set_morph_target_offset(offset);
-        let mesh_id = MeshId(self.meshes.len());
+        let mesh_id = MeshId(
+            self.mesh_id_base
+                .checked_add(self.meshes.len())
+                .ok_or_else(|| "mesh ID exceeds address space".to_owned())?,
+        );
         self.meshes.push(mesh);
         *self.morph_delta_record_count = next_record_count;
         Ok(mesh_id)
@@ -84,7 +90,10 @@ impl AssetUploadContext<'_> {
 
         let white_mips = [vec![255; 4]];
         let flat_normal_mips = [vec![128, 128, 255, 255]];
-        let first_material_id = self.materials.len();
+        let first_material_id = self
+            .material_id_base
+            .checked_add(self.materials.len())
+            .ok_or_else(|| "material ID exceeds address space".to_owned())?;
         for material in &model.materials {
             let diffuse = material.diffuse_texture.map(|index| &model.textures[index]);
             let diffuse_mips = diffuse
@@ -376,7 +385,10 @@ impl AssetUploadContext<'_> {
 
         let default_texture_mip_levels = [vec![255; 4]];
         let flat_normal_mip_levels = [vec![128, 128, 255, 255]];
-        let first_material_id = self.materials.len();
+        let first_material_id = self
+            .material_id_base
+            .checked_add(self.materials.len())
+            .ok_or_else(|| "material ID exceeds address space".to_owned())?;
         for (index, material_data) in model.materials.iter().enumerate() {
             let base_color = material_data
                 .base_color_image
@@ -633,7 +645,10 @@ impl AssetUploadContext<'_> {
             ));
         }
 
-        let first_mesh_id = self.meshes.len();
+        let first_mesh_id = self
+            .mesh_id_base
+            .checked_add(self.meshes.len())
+            .ok_or_else(|| "mesh ID exceeds address space".to_owned())?;
         for (index, primitive) in model.primitives.iter().enumerate() {
             let label = format!(
                 "{} primitive {index}",

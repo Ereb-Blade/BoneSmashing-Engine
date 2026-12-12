@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 
 use glam::{Mat4, Quat, Vec3};
 
+use crate::asset::check_cancelled;
 use crate::asset::gltf_types::{GltfAnimationInfo, GltfPrimitiveInstance};
 use crate::core::{MaterialId, MeshId};
 
@@ -10,6 +12,22 @@ use super::animation::{
     AnimationChannelData, AnimationClipData, AnimationInstanceData, AnimationPath, Interpolation,
     NodePose, SkinData,
 };
+
+pub(super) const MAX_GLTF_NODE_DEPTH: usize = 256;
+pub(super) const MAX_GLTF_NODE_COUNT: usize = 100_000;
+
+pub(super) fn validate_gltf_node_count(document: &gltf::Document) -> Result<(), String> {
+    validate_gltf_node_count_value(document.nodes().len())
+}
+
+fn validate_gltf_node_count_value(node_count: usize) -> Result<(), String> {
+    if node_count > MAX_GLTF_NODE_COUNT {
+        return Err(format!(
+            "glTF contains {node_count} nodes, exceeding the {MAX_GLTF_NODE_COUNT} node limit"
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn instance_name(
     node: &gltf::Node<'_>,
@@ -52,10 +70,12 @@ pub(super) fn read_morph_target_names(extras: Option<&str>, target_count: usize)
 
 pub(super) fn read_nodes(
     document: &gltf::Document,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(Vec<NodePose>, Vec<Option<usize>>), String> {
     let mut nodes = Vec::new();
     let mut parents = vec![None; document.nodes().len()];
     for node in document.nodes() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let matrix = Mat4::from_cols_array_2d(&node.transform().matrix());
         if matrix
             .to_cols_array()
@@ -102,10 +122,12 @@ pub(super) fn read_nodes(
 pub(super) fn read_skins(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    cancellation: Option<&AtomicBool>,
 ) -> Result<Vec<SkinData>, String> {
     document
         .skins()
         .map(|skin| {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
             let joints = skin.joints().map(|joint| joint.index()).collect::<Vec<_>>();
             if joints.is_empty() {
                 return Err(format!(
@@ -150,15 +172,18 @@ pub(super) fn read_skins(
 pub(super) fn read_animations(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(Vec<AnimationClipData>, Vec<GltfAnimationInfo>), String> {
     use gltf::animation::util::ReadOutputs;
 
     let mut clips = Vec::new();
     let mut infos = Vec::new();
     for animation in document.animations() {
+        check_cancelled(cancellation).map_err(|error| error.to_string())?;
         let mut channels = Vec::new();
         let mut duration = 0.0_f32;
         for channel in animation.channels() {
+            check_cancelled(cancellation).map_err(|error| error.to_string())?;
             let reader = channel.reader(|buffer| {
                 buffers
                     .get(buffer.index())
@@ -289,53 +314,74 @@ pub(super) fn calculate_global_transforms_into(
     computed: &mut Vec<bool>,
     visiting: &mut Vec<bool>,
 ) -> Result<(), String> {
-    fn calculate(
-        index: usize,
-        nodes: &[NodePose],
-        parents: &[Option<usize>],
-        globals: &mut [Mat4],
-        computed: &mut [bool],
-        visiting: &mut [bool],
-    ) -> Result<Mat4, String> {
-        if computed[index] {
-            return Ok(globals[index]);
-        }
-        if visiting[index] {
-            return Err("node hierarchy contains a cycle".to_owned());
-        }
-        visiting[index] = true;
-        let local = nodes[index].matrix();
-        let global = if let Some(parent) = parents[index] {
-            if parent >= nodes.len() {
-                return Err(format!("node {index} references missing parent {parent}"));
-            }
-            calculate(parent, nodes, parents, globals, computed, visiting)? * local
-        } else {
-            local
-        };
-        visiting[index] = false;
-        if global
-            .to_cols_array()
-            .iter()
-            .any(|value| !value.is_finite())
-        {
-            return Err(format!("node {index} has a non-finite world transform"));
-        }
-        globals[index] = global;
-        computed[index] = true;
-        Ok(global)
-    }
-
     if nodes.len() != parents.len() {
         return Err("node and parent arrays have different lengths".to_owned());
     }
+    validate_gltf_node_count_value(nodes.len())?;
     globals.resize(nodes.len(), Mat4::IDENTITY);
     computed.resize(nodes.len(), false);
     computed.fill(false);
     visiting.resize(nodes.len(), false);
     visiting.fill(false);
+    let mut depths = vec![0_usize; nodes.len()];
     for index in 0..nodes.len() {
-        calculate(index, nodes, parents, globals, computed, visiting)?;
+        if computed[index] {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut current = index;
+        let mut depth = 0_usize;
+        loop {
+            if depth > MAX_GLTF_NODE_DEPTH {
+                return Err(format!(
+                    "node hierarchy exceeds the maximum depth of {MAX_GLTF_NODE_DEPTH}"
+                ));
+            }
+            if computed[current] {
+                if depth.saturating_add(depths[current]) > MAX_GLTF_NODE_DEPTH {
+                    return Err(format!(
+                        "node hierarchy exceeds the maximum depth of {MAX_GLTF_NODE_DEPTH}"
+                    ));
+                }
+                break;
+            }
+            if visiting[current] {
+                return Err("node hierarchy contains a cycle".to_owned());
+            }
+            visiting[current] = true;
+            path.push(current);
+            let Some(parent) = parents[current] else {
+                break;
+            };
+            if parent >= nodes.len() {
+                return Err(format!("node {current} references missing parent {parent}"));
+            }
+            current = parent;
+            depth += 1;
+        }
+
+        for node_index in path.into_iter().rev() {
+            let local = nodes[node_index].matrix();
+            let global = if let Some(parent) = parents[node_index] {
+                globals[parent] * local
+            } else {
+                local
+            };
+            if global
+                .to_cols_array()
+                .iter()
+                .any(|value| !value.is_finite())
+            {
+                return Err(format!(
+                    "node {node_index} has a non-finite world transform"
+                ));
+            }
+            globals[node_index] = global;
+            computed[node_index] = true;
+            visiting[node_index] = false;
+            depths[node_index] =
+                parents[node_index].map_or(0, |parent| depths[parent].saturating_add(1));
+        }
     }
     Ok(())
 }
@@ -409,70 +455,288 @@ pub(super) fn collect_node_instances(
     primitives: &[GltfPrimitiveData],
     instances: &mut Vec<AnimationInstanceData>,
 ) -> Result<(), String> {
-    let node_index = node.index();
-    let skin_index = node.skin().map(|skin| skin.index());
-    if let Some(skin_index) = skin_index {
-        let skin = skins.get(skin_index).ok_or_else(|| {
-            format!(
-                "node '{}' references a missing skin",
-                node.name().unwrap_or("unnamed")
-            )
-        })?;
-        if skin.joints.is_empty() {
-            return Err(format!("skin {skin_index} does not contain any joints"));
+    let mut stack = vec![(node, 0_usize)];
+    let mut visited = HashSet::new();
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_GLTF_NODE_DEPTH {
+            return Err(format!(
+                "node hierarchy exceeds the maximum depth of {MAX_GLTF_NODE_DEPTH}"
+            ));
         }
-    }
-    if let Some(mesh) = node.mesh() {
-        for (primitive_index, _) in mesh.primitives().enumerate() {
-            let primitive_data_index = primitive_indices
-                .get(&(mesh.index(), primitive_index))
-                .copied()
-                .ok_or_else(|| format!("mesh '{}' primitive was not imported", mesh.index()))?;
-            if let Some(skin_index) = skin_index {
-                let skin_vertex_data = &primitives[primitive_data_index].mesh.skin_vertices;
-                if skin_vertex_data.iter().any(|vertex| {
-                    vertex.weights.iter().any(|&weight| weight > 0.0)
-                        && vertex
-                            .joints
-                            .iter()
-                            .zip(vertex.weights)
-                            .any(|(&joint, weight)| {
-                                weight > 0.0 && joint as usize >= skins[skin_index].joints.len()
-                            })
-                }) || skin_vertex_data
-                    .iter()
-                    .all(|vertex| vertex.weights.iter().all(|&weight| weight == 0.0))
-                {
-                    return Err(format!(
-                        "node '{}' has skinning data incompatible with skin {skin_index}",
-                        node.name().unwrap_or("unnamed")
-                    ));
-                }
+        if !visited.insert(node.index()) {
+            return Err("node hierarchy contains a cycle".to_owned());
+        }
+        if visited.len() > MAX_GLTF_NODE_COUNT {
+            return Err(format!(
+                "node hierarchy exceeds the maximum node count of {MAX_GLTF_NODE_COUNT}"
+            ));
+        }
+
+        let node_index = node.index();
+        let skin_index = node.skin().map(|skin| skin.index());
+        if let Some(skin_index) = skin_index {
+            let skin = skins.get(skin_index).ok_or_else(|| {
+                format!(
+                    "node '{}' references a missing skin",
+                    node.name().unwrap_or("unnamed")
+                )
+            })?;
+            if skin.joints.is_empty() {
+                return Err(format!("skin {skin_index} does not contain any joints"));
             }
-            instances.push(AnimationInstanceData {
-                name: instance_name(&node, &mesh, primitive_index),
-                primitive_index: primitive_data_index,
-                node_index,
-                skin_index,
-                morph_weights: node
-                    .weights()
-                    .or_else(|| mesh.weights())
-                    .map(|weights| weights.to_vec())
-                    .unwrap_or_else(|| {
-                        vec![0.0; primitives[primitive_data_index].mesh.morph_targets.len()]
-                    }),
-                morph_target_names: primitives[primitive_data_index]
-                    .mesh
-                    .morph_targets
-                    .iter()
-                    .map(|target| target.name.clone())
-                    .collect(),
-            });
+        }
+        if let Some(mesh) = node.mesh() {
+            for (primitive_index, _) in mesh.primitives().enumerate() {
+                let primitive_data_index = primitive_indices
+                    .get(&(mesh.index(), primitive_index))
+                    .copied()
+                    .ok_or_else(|| format!("mesh '{}' primitive was not imported", mesh.index()))?;
+                if let Some(skin_index) = skin_index {
+                    let skin_vertex_data = &primitives[primitive_data_index].mesh.skin_vertices;
+                    if skin_vertex_data.iter().any(|vertex| {
+                        vertex.weights.iter().any(|&weight| weight > 0.0)
+                            && vertex
+                                .joints
+                                .iter()
+                                .zip(vertex.weights)
+                                .any(|(&joint, weight)| {
+                                    weight > 0.0 && joint as usize >= skins[skin_index].joints.len()
+                                })
+                    }) || skin_vertex_data
+                        .iter()
+                        .all(|vertex| vertex.weights.iter().all(|&weight| weight == 0.0))
+                    {
+                        return Err(format!(
+                            "node '{}' has skinning data incompatible with skin {skin_index}",
+                            node.name().unwrap_or("unnamed")
+                        ));
+                    }
+                }
+                instances.push(AnimationInstanceData {
+                    name: instance_name(&node, &mesh, primitive_index),
+                    primitive_index: primitive_data_index,
+                    node_index,
+                    skin_index,
+                    morph_weights: node
+                        .weights()
+                        .or_else(|| mesh.weights())
+                        .map(|weights| weights.to_vec())
+                        .unwrap_or_else(|| {
+                            vec![0.0; primitives[primitive_data_index].mesh.morph_targets.len()]
+                        }),
+                    morph_target_names: primitives[primitive_data_index]
+                        .mesh
+                        .morph_targets
+                        .iter()
+                        .map(|target| target.name.clone())
+                        .collect(),
+                });
+            }
+        }
+
+        let mut children = node.children().collect::<Vec<_>>();
+        children.reverse();
+        stack.extend(
+            children
+                .into_iter()
+                .map(|child| (child, depth.saturating_add(1))),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset::mesh::{MeshData, MorphTargetData, SkinVertex, UvSetsVertex, Vertex};
+
+    fn identity_node() -> NodePose {
+        NodePose {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            matrix: Mat4::IDENTITY,
+            animated: false,
         }
     }
 
-    for child in node.children() {
-        collect_node_instances(child, primitive_indices, skins, primitives, instances)?;
+    fn node_chain(count: usize) -> (Vec<NodePose>, Vec<Option<usize>>) {
+        (
+            vec![identity_node(); count],
+            (0..count)
+                .map(|index| index.checked_sub(1))
+                .collect::<Vec<_>>(),
+        )
     }
-    Ok(())
+
+    fn json_node_chain(count: usize) -> String {
+        let nodes = (0..count)
+            .map(|index| {
+                if index + 1 == count {
+                    "{}".to_owned()
+                } else {
+                    format!(r#"{{"children":[{}]}}"#, index + 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{nodes}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        )
+    }
+
+    fn collect_root_from_json(json: &str) -> Result<(), String> {
+        let gltf = gltf::Gltf::from_slice_without_validation(json.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let scene = gltf.document.scenes().next().ok_or("missing scene")?;
+        let root = scene.nodes().next().ok_or("missing root")?;
+        collect_node_instances(root, &HashMap::new(), &[], &[], &mut Vec::new())
+    }
+
+    #[test]
+    fn global_transform_depth_accepts_the_limit_and_rejects_one_more() {
+        let (nodes, parents) = node_chain(MAX_GLTF_NODE_DEPTH + 1);
+        let mut globals = Vec::new();
+        let mut computed = Vec::new();
+        let mut visiting = Vec::new();
+
+        assert!(
+            calculate_global_transforms_into(
+                &nodes,
+                &parents,
+                &mut globals,
+                &mut computed,
+                &mut visiting,
+            )
+            .is_ok()
+        );
+
+        let (nodes, parents) = node_chain(MAX_GLTF_NODE_DEPTH + 2);
+        assert!(
+            calculate_global_transforms_into(
+                &nodes,
+                &parents,
+                &mut globals,
+                &mut computed,
+                &mut visiting,
+            )
+            .is_err()
+        );
+    }
+
+    fn complex_primitive() -> GltfPrimitiveData {
+        GltfPrimitiveData {
+            mesh: MeshData {
+                vertices: Vec::<Vertex>::new(),
+                uv_sets: Vec::<UvSetsVertex>::new(),
+                indices: Vec::new(),
+                skin_vertices: Vec::<SkinVertex>::new(),
+                tangents: Vec::new(),
+                morph_targets: Vec::<MorphTargetData>::new(),
+            },
+            material_index: 0,
+        }
+    }
+
+    #[test]
+    fn node_count_limit_rejects_one_node_over_the_limit() {
+        assert!(validate_gltf_node_count_value(MAX_GLTF_NODE_COUNT).is_ok());
+        assert!(validate_gltf_node_count_value(MAX_GLTF_NODE_COUNT + 1).is_err());
+    }
+
+    #[test]
+    fn iterative_instance_collection_accepts_depth_limit_and_rejects_one_more() {
+        let exact = json_node_chain(MAX_GLTF_NODE_DEPTH + 1);
+        assert!(collect_root_from_json(&exact).is_ok());
+
+        let over = json_node_chain(MAX_GLTF_NODE_DEPTH + 2);
+        assert!(collect_root_from_json(&over).is_err());
+    }
+
+    #[test]
+    fn global_transforms_support_multiple_roots_and_branches() {
+        let nodes = vec![
+            NodePose {
+                matrix: Mat4::from_translation(Vec3::ZERO),
+                ..identity_node()
+            },
+            NodePose {
+                translation: Vec3::X,
+                matrix: Mat4::from_translation(Vec3::X),
+                ..identity_node()
+            },
+            NodePose {
+                translation: Vec3::Y,
+                matrix: Mat4::from_translation(Vec3::Y),
+                ..identity_node()
+            },
+            NodePose {
+                translation: Vec3::Z,
+                matrix: Mat4::from_translation(Vec3::Z),
+                ..identity_node()
+            },
+        ];
+        let parents = vec![None, Some(0), Some(0), None];
+        let globals = calculate_global_transforms(&nodes, &parents).unwrap();
+
+        assert_eq!(globals[1].w_axis.truncate(), Vec3::X);
+        assert_eq!(globals[2].w_axis.truncate(), Vec3::Y);
+        assert_eq!(globals[3].w_axis.truncate(), Vec3::Z);
+    }
+
+    #[test]
+    fn global_transforms_reject_cycles_without_recursion() {
+        let nodes = vec![identity_node(), identity_node()];
+        let parents = vec![Some(1), Some(0)];
+
+        assert!(calculate_global_transforms(&nodes, &parents).is_err());
+    }
+
+    #[test]
+    fn instance_collection_preserves_child_order_for_multiple_roots() {
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "nodes":[
+                {"mesh":0,"children":[1,2]},
+                {"mesh":0,"children":[3]},
+                {"mesh":0},
+                {"mesh":0},
+                {"mesh":0,"children":[5]},
+                {"mesh":0}
+            ],
+            "meshes":[{"primitives":[{"attributes":{}}]}],
+            "scenes":[{"nodes":[0,4]}],
+            "scene":0
+        }"#;
+        let gltf = gltf::Gltf::from_slice_without_validation(json.as_bytes()).unwrap();
+        let scene = gltf.document.scenes().next().unwrap();
+        let primitive_indices = HashMap::from([((0, 0), 0)]);
+        let primitives = vec![complex_primitive()];
+        let mut instances = Vec::new();
+
+        for root in scene.nodes() {
+            collect_node_instances(root, &primitive_indices, &[], &primitives, &mut instances)
+                .unwrap();
+        }
+
+        assert_eq!(
+            instances
+                .iter()
+                .map(|instance| instance.node_index)
+                .collect::<Vec<_>>(),
+            [0, 1, 3, 2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn instance_collection_rejects_a_cycle() {
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "nodes":[{"children":[1]},{"children":[0]}],
+            "scenes":[{"nodes":[0]}],
+            "scene":0
+        }"#;
+
+        assert!(collect_root_from_json(json).is_err());
+    }
 }

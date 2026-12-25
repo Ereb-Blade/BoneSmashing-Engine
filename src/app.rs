@@ -1,9 +1,9 @@
 use glam::{Quat, Vec3};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -13,6 +13,7 @@ use winit::{
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
+use crate::asset::gltf::LoadedGltfModel;
 use crate::camera::{Camera, CameraController};
 use crate::config::{CAMERA_SENSITIVITY, CAMERA_SPEED};
 use crate::core::{
@@ -30,7 +31,7 @@ use crate::render_settings::RendererSettings;
 use crate::renderer::state::Renderer;
 use crate::scene::{
     AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, ModelGroupId,
-    ObjectComponent, ObjectId, RenderObject, World,
+    ObjectComponent, ObjectId, RenderObject, SceneFile, World,
 };
 
 mod gameplay_demo;
@@ -61,6 +62,27 @@ fn adaptive_render_scale_step(current: f32, fps: f32) -> f32 {
     } else {
         current
     }
+}
+
+fn should_load_gameplay_scene(gameplay_demo_mode: bool, engine: &Engine) -> bool {
+    gameplay_demo_mode
+        || (engine.has_frame_simulation()
+            && engine.simulation_mode() != crate::engine::SimulationMode::Editing)
+}
+
+fn should_load_sample_assets(
+    sample_assets_mode: bool,
+    benchmark: Option<&BenchmarkConfig>,
+    gameplay_demo_mode: bool,
+) -> bool {
+    sample_assets_mode && benchmark.is_none() && !gameplay_demo_mode
+}
+
+fn split_update_timings(total: Duration, animation: Duration) -> (f32, f32) {
+    (
+        total.saturating_sub(animation).as_secs_f32() * 1000.0,
+        animation.as_secs_f32() * 1000.0,
+    )
 }
 
 impl BenchmarkConfig {
@@ -256,7 +278,10 @@ pub struct App {
     renderer: Option<Renderer>,
     benchmark: Option<BenchmarkConfig>,
     gameplay_demo_mode: bool,
+    sample_assets_mode: bool,
     play_mode_snapshot: Option<(World, Camera)>,
+    pending_world_update_cpu_time: Duration,
+    pending_animation_cpu_time: Duration,
     gameplay_environment_load_started: bool,
     benchmark_capture_started: bool,
     benchmark_run_index: u32,
@@ -538,7 +563,10 @@ impl App {
             renderer: None,
             benchmark: None,
             gameplay_demo_mode: false,
+            sample_assets_mode: false,
             play_mode_snapshot: None,
+            pending_world_update_cpu_time: Duration::ZERO,
+            pending_animation_cpu_time: Duration::ZERO,
             gameplay_environment_load_started: false,
             benchmark_capture_started: false,
             benchmark_run_index: 0,
@@ -575,6 +603,26 @@ impl App {
     pub fn with_gameplay_demo(mut self) -> Self {
         self.gameplay_demo_mode = true;
         self
+    }
+
+    pub fn with_sample_assets(mut self) -> Self {
+        self.sample_assets_mode = true;
+        self
+    }
+
+    fn start_gameplay_demo(
+        &mut self,
+        world: World,
+        file: SceneFile,
+        animation_models: HashMap<PathBuf, LoadedGltfModel>,
+    ) -> Result<(), String> {
+        self.engine
+            .apply_loaded_scene(world, &file, animation_models);
+        let gameplay_demo = GameplayDemo::from_loaded_scene(self.engine.world_mut())?;
+        self.engine.set_frame_simulation(Box::new(gameplay_demo));
+        self.engine.world_mut().initialize_trigger_actions();
+        self.engine.enter_play_mode();
+        Ok(())
     }
 
     pub fn benchmark_completed(&self) -> bool {
@@ -710,9 +758,7 @@ impl ApplicationHandler for App {
                 }
             }
 
-            if self.engine.has_frame_simulation()
-                && self.engine.simulation_mode() != crate::engine::SimulationMode::Editing
-            {
+            if should_load_gameplay_scene(self.gameplay_demo_mode, &self.engine) {
                 let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("assets")
                     .join("scenes")
@@ -726,19 +772,11 @@ impl ApplicationHandler for App {
                 });
                 match gameplay_scene {
                     Ok((world, file, animation_models)) => {
-                        self.engine
-                            .apply_loaded_scene(world, &file, animation_models);
-                        match GameplayDemo::from_loaded_scene(self.engine.world_mut()) {
-                            Ok(gameplay_demo) => {
-                                self.engine.set_frame_simulation(Box::new(gameplay_demo));
-                                self.engine.world_mut().initialize_trigger_actions();
-                                self.engine.enter_play_mode();
-                            }
-                            Err(error) => {
-                                eprintln!("Could not initialize gameplay character: {error}");
-                                event_loop.exit();
-                                return;
-                            }
+                        if let Err(error) = self.start_gameplay_demo(world, file, animation_models)
+                        {
+                            eprintln!("Could not initialize gameplay character: {error}");
+                            event_loop.exit();
+                            return;
                         }
                     }
                     Err(error) => {
@@ -887,10 +925,11 @@ impl ApplicationHandler for App {
                 ));
             }
 
-            if self.benchmark.is_none()
-                && !self.gameplay_demo_mode
-                && std::env::args().any(|argument| argument == "--sample-assets")
-            {
+            if should_load_sample_assets(
+                self.sample_assets_mode,
+                self.benchmark.as_ref(),
+                self.gameplay_demo_mode,
+            ) {
                 let rotating_cube_id = self.engine.world_mut().add_object(RenderObject::new(
                     Transform::from_translation(Vec3::new(0.0, 0.0, -2.0)),
                     MESH_CUBE,
@@ -1223,14 +1262,27 @@ impl ApplicationHandler for App {
                     self.engine.camera().pitch,
                 );
                 let world_update_started = Instant::now();
-                if !profile_capture_active {
-                    self.engine.tick_with_input(dt, &self.input);
-                }
+                let animation_cpu_time = if profile_capture_active {
+                    Duration::ZERO
+                } else {
+                    self.engine.tick_with_input_timed(dt, &self.input)
+                };
                 let world_events = self.engine.drain_world_events();
                 if let Some(debug_ui) = self.debug_ui.as_mut() {
                     debug_ui.record_world_events(self.engine.world(), world_events);
                 }
-                let world_update_cpu_ms = world_update_started.elapsed().as_secs_f32() * 1000.0;
+                let pending_world_update_cpu_time =
+                    std::mem::take(&mut self.pending_world_update_cpu_time);
+                let pending_animation_cpu_time =
+                    std::mem::take(&mut self.pending_animation_cpu_time);
+                let animation_cpu_time =
+                    animation_cpu_time.saturating_add(pending_animation_cpu_time);
+                let total_update_cpu_time = world_update_started
+                    .elapsed()
+                    .saturating_add(pending_world_update_cpu_time)
+                    .saturating_add(pending_animation_cpu_time);
+                let (world_update_cpu_ms, animation_cpu_ms) =
+                    split_update_timings(total_update_cpu_time, animation_cpu_time);
                 if self.gameplay_demo_mode {
                     self.engine.update_frame_simulation_camera(&self.input);
                 } else if !profile_capture_active && !keyboard_controller_active {
@@ -1249,8 +1301,6 @@ impl ApplicationHandler for App {
                 }
                 self.input.reset_mouse_delta();
 
-                let animation_started = Instant::now();
-                let animation_cpu_ms = animation_started.elapsed().as_secs_f32() * 1000.0;
                 renderer.record_update_timings(world_update_cpu_ms, animation_cpu_ms);
 
                 if let Some(debug_ui) = self.debug_ui.as_mut() {
@@ -1429,7 +1479,16 @@ impl ApplicationHandler for App {
                                 self.engine.resume();
                             }
                             EditorCommand::StepPlayMode => {
-                                self.engine.step_simulation(&self.input);
+                                if self.engine.simulation_mode()
+                                    == crate::engine::SimulationMode::Paused
+                                {
+                                    let step_started = Instant::now();
+                                    let animation_cpu_time =
+                                        self.engine.step_simulation_timed(&self.input);
+                                    self.pending_animation_cpu_time += animation_cpu_time;
+                                    self.pending_world_update_cpu_time +=
+                                        step_started.elapsed().saturating_sub(animation_cpu_time);
+                                }
                             }
                             EditorCommand::StopPlayMode => {
                                 if let Some((world, camera)) = self.play_mode_snapshot.take() {
@@ -1608,6 +1667,135 @@ impl ApplicationHandler for App {
 mod tests {
     use super::*;
     use crate::scene::{LocalLight, ModelAnimationClip, ModelAnimationPlayback, ObjectId};
+
+    #[test]
+    fn update_timing_excludes_animation_from_world_update() {
+        let (world_update_ms, animation_ms) =
+            split_update_timings(Duration::from_millis(17), Duration::from_millis(5));
+
+        assert_eq!(world_update_ms, 12.0);
+        assert_eq!(animation_ms, 5.0);
+    }
+
+    #[test]
+    fn sample_assets_builder_selects_sample_startup() {
+        let app = App::new().with_sample_assets();
+
+        assert!(should_load_sample_assets(
+            app.sample_assets_mode,
+            app.benchmark.as_ref(),
+            app.gameplay_demo_mode
+        ));
+    }
+
+    #[test]
+    fn ordinary_editor_startup_does_not_select_sample_assets() {
+        let app = App::new();
+
+        assert!(!should_load_sample_assets(
+            app.sample_assets_mode,
+            app.benchmark.as_ref(),
+            app.gameplay_demo_mode
+        ));
+    }
+
+    #[test]
+    fn sample_assets_startup_excludes_benchmark_and_gameplay_modes() {
+        let gameplay_app = App::new().with_sample_assets().with_gameplay_demo();
+        assert!(!should_load_sample_assets(
+            gameplay_app.sample_assets_mode,
+            gameplay_app.benchmark.as_ref(),
+            gameplay_app.gameplay_demo_mode
+        ));
+
+        let benchmark = BenchmarkConfig::from_args(["--benchmark".to_owned()].into_iter())
+            .unwrap()
+            .unwrap();
+        let benchmark_app = App::with_benchmark(benchmark).with_sample_assets();
+        assert!(!should_load_sample_assets(
+            benchmark_app.sample_assets_mode,
+            benchmark_app.benchmark.as_ref(),
+            benchmark_app.gameplay_demo_mode
+        ));
+    }
+
+    #[test]
+    fn gameplay_demo_builder_selects_startup_without_an_existing_simulation() {
+        let app = App::new().with_gameplay_demo();
+
+        assert!(!app.engine.has_frame_simulation());
+        assert_eq!(
+            app.engine.simulation_mode(),
+            crate::engine::SimulationMode::Editing
+        );
+        assert!(should_load_gameplay_scene(
+            app.gameplay_demo_mode,
+            &app.engine
+        ));
+    }
+
+    #[test]
+    fn ordinary_editor_startup_does_not_select_gameplay_scene() {
+        let app = App::new();
+
+        assert!(!should_load_gameplay_scene(false, &app.engine));
+    }
+
+    #[test]
+    fn existing_gameplay_simulation_still_selects_gameplay_scene() {
+        let mut world = World::new();
+        let simulation = GameplayDemo::create(&mut world).unwrap();
+        let mut app = App::new();
+        app.engine.replace_world(world);
+        app.engine.set_frame_simulation(Box::new(simulation));
+        app.engine.enter_play_mode();
+
+        assert!(should_load_gameplay_scene(false, &app.engine));
+    }
+
+    #[test]
+    fn initializing_gameplay_scene_starts_simulation_and_enters_play_mode() {
+        let mut world = World::new();
+        let player_group = world.add_empty_node(
+            GAMEPLAY_PLAYER_GROUP_NAME,
+            Transform::from_translation(Vec3::new(1.5, 0.0, -0.75)),
+        );
+        world
+            .set_model_group_components(
+                player_group,
+                vec![ObjectComponent::CapsuleCollider {
+                    center: [0.0, 1.1, 0.0],
+                    radius: 0.45,
+                    half_height: 0.65,
+                }],
+            )
+            .unwrap();
+        let group = world.model_group_mut(player_group).unwrap();
+        group.animation_clips = vec![ModelAnimationClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+        }];
+        group.animation = Some(ModelAnimationPlayback::default());
+        let file = SceneFile {
+            version: 1,
+            groups: Vec::new(),
+            lights: Vec::new(),
+            objects: Vec::new(),
+            camera: None,
+            renderer_settings: None,
+            environment: None,
+        };
+        let mut app = App::new();
+
+        app.start_gameplay_demo(world, file, HashMap::new())
+            .unwrap();
+
+        assert!(app.engine.has_frame_simulation());
+        assert_eq!(
+            app.engine.simulation_mode(),
+            crate::engine::SimulationMode::Playing
+        );
+    }
 
     #[test]
     fn scene_commands_add_duplicate_and_delete_scene_objects() {

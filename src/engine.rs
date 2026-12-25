@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
@@ -156,18 +157,41 @@ impl Engine {
     }
 
     pub fn step_simulation(&mut self, input: &Input) {
+        let _ = self.step_simulation_with_clock(input, None);
+    }
+
+    pub(crate) fn step_simulation_timed(&mut self, input: &Input) -> Duration {
         if self.simulation_mode != SimulationMode::Paused {
-            return;
+            return Duration::ZERO;
         }
-        self.step_fixed_update(FIXED_UPDATE_STEP as f32, input);
+        let timer_started = Instant::now();
+        let mut now = || timer_started.elapsed();
+        self.step_simulation_with_clock(input, Some(&mut now))
+    }
+
+    fn step_simulation_with_clock(
+        &mut self,
+        input: &Input,
+        now: Option<&mut dyn FnMut() -> Duration>,
+    ) -> Duration {
+        if self.simulation_mode != SimulationMode::Paused {
+            return Duration::ZERO;
+        }
+        let animation_cpu_time = self.step_fixed_update(FIXED_UPDATE_STEP as f32, input, now);
         self.fixed_step_count = self.fixed_step_count.saturating_add(1);
+        animation_cpu_time
     }
 
     pub fn fixed_step_count(&self) -> u64 {
         self.fixed_step_count
     }
 
-    fn step_fixed_update(&mut self, dt: f32, input: &Input) {
+    fn step_fixed_update(
+        &mut self,
+        dt: f32,
+        input: &Input,
+        now: Option<&mut dyn FnMut() -> Duration>,
+    ) -> Duration {
         if let Err(error) = self.world.update(dt) {
             eprintln!("Не удалось обновить физическое тело сцены: {error}");
         }
@@ -175,8 +199,7 @@ impl Engine {
             .frame_simulation
             .as_mut()
             .and_then(|simulation| simulation.update(&mut self.world, input, dt));
-        self.advance_animations(dt);
-        self.update_gltf_animations();
+        self.update_animations_with_clock(1, now)
     }
 
     pub fn set_frame_simulation(&mut self, simulation: Box<dyn FrameSimulation>) {
@@ -583,8 +606,26 @@ impl Engine {
     }
 
     pub fn tick_with_input(&mut self, dt: f32, input: &Input) {
+        let _ = self.tick_with_input_with_clock(dt, input, None);
+    }
+
+    pub(crate) fn tick_with_input_timed(&mut self, dt: f32, input: &Input) -> Duration {
         if self.simulation_mode != SimulationMode::Playing {
-            return;
+            return Duration::ZERO;
+        }
+        let timer_started = Instant::now();
+        let mut now = || timer_started.elapsed();
+        self.tick_with_input_with_clock(dt, input, Some(&mut now))
+    }
+
+    fn tick_with_input_with_clock(
+        &mut self,
+        dt: f32,
+        input: &Input,
+        now: Option<&mut dyn FnMut() -> Duration>,
+    ) -> Duration {
+        if self.simulation_mode != SimulationMode::Playing {
+            return Duration::ZERO;
         }
         let mut fixed_updates = 0;
         if dt.is_finite() && dt > 0.0 {
@@ -601,11 +642,33 @@ impl Engine {
             .frame_simulation
             .as_mut()
             .and_then(|simulation| simulation.update(&mut self.world, input, dt));
+        self.update_animations_with_clock(fixed_updates, now)
+    }
+
+    fn update_animations_with_clock(
+        &mut self,
+        fixed_updates: u32,
+        mut now: Option<&mut dyn FnMut() -> Duration>,
+    ) -> Duration {
+        let mut animation_cpu_time = Duration::ZERO;
         // Advance clips only after the simulation has reacted to this frame's actions.
         for _ in 0..fixed_updates {
-            self.advance_animations(FIXED_UPDATE_STEP as f32);
+            if let Some(now) = now.as_deref_mut() {
+                let started = now();
+                self.advance_animations(FIXED_UPDATE_STEP as f32);
+                animation_cpu_time += now().saturating_sub(started);
+            } else {
+                self.advance_animations(FIXED_UPDATE_STEP as f32);
+            }
         }
-        self.update_gltf_animations();
+        if let Some(now) = now {
+            let started = now();
+            self.update_gltf_animations();
+            animation_cpu_time += now().saturating_sub(started);
+        } else {
+            self.update_gltf_animations();
+        }
+        animation_cpu_time
     }
 
     pub fn update_gltf_animations(&mut self) {
@@ -1223,6 +1286,103 @@ mod tests {
                 .rotation,
             glam::Quat::IDENTITY
         );
+    }
+
+    #[test]
+    fn engine_animation_timing_sums_each_fixed_step_and_gltf_sampling() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Animated", Transform::default());
+        world.model_group_mut(group_id).unwrap().animation_clips = vec![ModelAnimationClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+        }];
+        world.model_group_mut(group_id).unwrap().animation = Some(ModelAnimationPlayback {
+            playing: true,
+            looping: true,
+            ..ModelAnimationPlayback::default()
+        });
+        let mut engine = Engine::new(world, test_engine().camera);
+        engine.enter_play_mode();
+        let mut fake_time = Duration::ZERO;
+        let mut now = || {
+            let now = fake_time;
+            fake_time += Duration::from_millis(2);
+            now
+        };
+
+        let animation_cpu_time =
+            engine.tick_with_input_with_clock(0.1, &Input::new(), Some(&mut now));
+
+        assert_eq!(animation_cpu_time, Duration::from_millis(14));
+        let animation_time = engine
+            .world()
+            .model_group(group_id)
+            .unwrap()
+            .animation
+            .unwrap()
+            .time;
+        assert!((animation_time - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn engine_animation_timing_is_zero_when_simulation_does_not_run() {
+        let mut engine = Engine::default();
+        let clock_calls = std::cell::Cell::new(0);
+        let mut now = || {
+            clock_calls.set(clock_calls.get() + 1);
+            Duration::from_millis(clock_calls.get())
+        };
+
+        let animation_cpu_time =
+            engine.tick_with_input_with_clock(0.1, &Input::new(), Some(&mut now));
+
+        assert_eq!(animation_cpu_time, Duration::ZERO);
+        assert_eq!(clock_calls.get(), 0);
+
+        engine.enter_play_mode();
+        engine.pause();
+        let animation_cpu_time =
+            engine.tick_with_input_with_clock(0.1, &Input::new(), Some(&mut now));
+
+        assert_eq!(animation_cpu_time, Duration::ZERO);
+        assert_eq!(clock_calls.get(), 0);
+    }
+
+    #[test]
+    fn engine_animation_timing_includes_a_paused_single_step() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Animated", Transform::default());
+        world.model_group_mut(group_id).unwrap().animation_clips = vec![ModelAnimationClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+        }];
+        world.model_group_mut(group_id).unwrap().animation = Some(ModelAnimationPlayback {
+            playing: true,
+            looping: true,
+            ..ModelAnimationPlayback::default()
+        });
+        let mut engine = Engine::new(world, test_engine().camera);
+        engine.enter_play_mode();
+        engine.pause();
+        let mut fake_time = Duration::ZERO;
+        let mut now = || {
+            let now = fake_time;
+            fake_time += Duration::from_millis(2);
+            now
+        };
+
+        let animation_cpu_time = engine.step_simulation_with_clock(&Input::new(), Some(&mut now));
+
+        assert_eq!(animation_cpu_time, Duration::from_millis(4));
+        assert_eq!(engine.fixed_step_count(), 1);
+        let animation_time = engine
+            .world()
+            .model_group(group_id)
+            .unwrap()
+            .animation
+            .unwrap()
+            .time;
+        assert!((animation_time - FIXED_UPDATE_STEP as f32).abs() < 1e-6);
     }
 
     #[test]

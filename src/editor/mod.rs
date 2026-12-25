@@ -2491,4 +2491,47 @@ mod tests {
         assert_eq!(summary.median, Some(2.5));
         assert_eq!(summary.p95, Some(100.0));
     }
+
+    #[test]
+    fn profile_capture_preserves_animation_cpu_timing() {
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            up: Vec3::Y,
+            aspect: 1.0,
+        };
+        let renderer_snapshot = RendererProfileSnapshot {
+            adapter_name: "test".to_owned(),
+            settings: RendererSettings::default(),
+            environment_name: "test".to_owned(),
+            environment_path: None,
+            environment_mip_count: 0,
+            surface_width: 1,
+            surface_height: 1,
+            render_width: 1,
+            render_height: 1,
+            estimated_asset_bounds_screen_percent: 0.0,
+        };
+        let world = World::new();
+        let timings = RenderTimings {
+            animation_cpu_ms: 4.25,
+            ..RenderTimings::default()
+        };
+        let mut capture = ProfileCapture::new(
+            &camera,
+            renderer_snapshot,
+            &world,
+            "test".to_owned(),
+            timings,
+        );
+        capture.phase = ProfileCapturePhase::Recording;
+
+        assert!(!capture.tick(timings, 1.0, 60.0));
+
+        assert_eq!(capture.samples[0].cpu_animation_ms, 4.25);
+        let summary = ProfileSummary::from_samples(&capture.samples);
+        assert_eq!(summary.cpu_animation_ms.median, Some(4.25));
+        assert_eq!(summary.cpu_animation_ms.p95, Some(4.25));
+    }
 }

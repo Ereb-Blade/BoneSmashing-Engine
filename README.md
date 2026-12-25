@@ -236,6 +236,12 @@ CC0-1.0, сведения об источнике находятся в `assets/
 cargo run --release -- --benchmark-scene assets\scenes\evening_cafe.bse-scene --benchmark-size 1280x720
 ```
 
+Чтобы открыть эту сцену сразу в редакторе:
+
+```powershell
+cargo run --release -- --scene assets\scenes\evening_cafe.bse-scene
+```
+
 ## Импорт моделей и окружения
 
 ### Модели

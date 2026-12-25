@@ -279,6 +279,7 @@ pub struct App {
     benchmark: Option<BenchmarkConfig>,
     gameplay_demo_mode: bool,
     sample_assets_mode: bool,
+    startup_scene: Option<PathBuf>,
     play_mode_snapshot: Option<(World, Camera)>,
     pending_world_update_cpu_time: Duration,
     pending_animation_cpu_time: Duration,
@@ -564,6 +565,7 @@ impl App {
             benchmark: None,
             gameplay_demo_mode: false,
             sample_assets_mode: false,
+            startup_scene: None,
             play_mode_snapshot: None,
             pending_world_update_cpu_time: Duration::ZERO,
             pending_animation_cpu_time: Duration::ZERO,
@@ -607,6 +609,11 @@ impl App {
 
     pub fn with_sample_assets(mut self) -> Self {
         self.sample_assets_mode = true;
+        self
+    }
+
+    pub fn with_scene(mut self, path: impl Into<PathBuf>) -> Self {
+        self.startup_scene = Some(path.into());
         self
     }
 
@@ -788,6 +795,52 @@ impl ApplicationHandler for App {
                 self.debug_ui = None;
                 window.set_title("BoneSmashing Engine - Gameplay Demo");
                 eprintln!("Gameplay demo: WASD move, Shift run, Space jump, E spawn cube, G wave");
+            } else if let (Some(scene_path), Some(renderer), Some(debug_ui)) = (
+                self.startup_scene.clone(),
+                self.renderer.as_mut(),
+                self.debug_ui.as_mut(),
+            ) {
+                match crate::scene::load_scene(&scene_path)
+                    .and_then(|loaded| restore_scene(renderer, loaded))
+                {
+                    Ok((world, file, animation_models)) => {
+                        self.engine
+                            .apply_loaded_scene(world, &file, animation_models);
+                        self.keyboard_animation_controller = None;
+                        if let Some(settings) = file.renderer_settings {
+                            let mut settings: RendererSettings = settings.into();
+                            if !renderer
+                                .supported_msaa_samples()
+                                .contains(&settings.msaa_samples)
+                            {
+                                let requested = settings.msaa_samples;
+                                settings.msaa_samples = renderer
+                                    .supported_msaa_samples()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&samples| samples < requested)
+                                    .max()
+                                    .or_else(|| renderer.supported_msaa_samples().first().copied())
+                                    .unwrap_or(1);
+                            }
+                            renderer.set_settings(settings);
+                        }
+                        debug_ui.scene_loaded(scene_path.clone(), file.environment.clone());
+                        debug_ui.set_scene_status(Ok(format!(
+                            "Loaded startup scene {}",
+                            scene_path.display()
+                        )));
+                        eprintln!("Scene loaded: {}", scene_path.display());
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Could not load startup scene {}: {error}",
+                            scene_path.display()
+                        );
+                        event_loop.exit();
+                        return;
+                    }
+                }
             } else if let (Some(benchmark), Some(renderer), Some(debug_ui)) = (
                 self.benchmark.clone(),
                 self.renderer.as_mut(),

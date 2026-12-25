@@ -2158,6 +2158,64 @@ mod tests {
     }
 
     #[test]
+    fn evening_cafe_scene_loads_polyhaven_assets() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("evening_cafe.bse-scene");
+        let loaded = load_scene(&path).unwrap();
+
+        assert_eq!(loaded.file.version, SCENE_FORMAT_VERSION);
+        assert_eq!(loaded.file.groups.len(), 8);
+        assert_eq!(loaded.file.objects.len(), 21);
+        assert_eq!(loaded.file.lights.len(), 4);
+        assert_eq!(loaded.assets.len(), 8);
+        assert!(loaded.file.camera.is_some());
+        assert_eq!(
+            loaded.file.groups[7]
+                .animation
+                .as_ref()
+                .map(|animation| animation.clip_index),
+            Some(0)
+        );
+        assert_eq!(
+            loaded
+                .file
+                .groups
+                .iter()
+                .filter(|group| group
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.contains("PolyHaven")))
+                .count(),
+            7
+        );
+        let settings = loaded.file.renderer_settings.unwrap();
+        assert!(settings.shadows_enabled);
+        assert!(!settings.adaptive_render_scale);
+        let shadow_casters: Vec<_> = loaded
+            .file
+            .lights
+            .iter()
+            .filter(|light| light.casts_shadows)
+            .collect();
+        assert_eq!(shadow_casters.len(), 2);
+        assert!(
+            shadow_casters
+                .iter()
+                .all(|light| light.kind == crate::scene::LocalLightKind::Spot)
+        );
+        assert!(
+            loaded
+                .file
+                .environment
+                .as_ref()
+                .and_then(|environment| environment.path.as_deref())
+                .is_some_and(|path| path.ends_with("dikhololo_night_2k.hdr"))
+        );
+    }
+
+    #[test]
     fn city_at_sunset_scene_references_available_assets_and_valid_hdr() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")

@@ -218,15 +218,23 @@ CC0-1.0, сведения об источнике находятся в `assets/
 Ночная HDR-карта `Dikhololo Night` взята с [Poly Haven](https://polyhaven.com/a/dikhololo_night)
 и опубликована по лицензии CC0.
 
-### Городская сцена на закате
+### Вечернее кафе — тестовая сцена
 
-Откройте `assets/scenes/city_at_sunset.bse-scene`, чтобы загрузить городскую
-карту со Sketchfab, Porsche 992 GT3 R на асфальтовой площадке с разметкой, M4 на
-витрине с ящиком, цветными локальными источниками света и HDR-окружением
-`Industrial Sunset 02` с Poly Haven. Модели и HDRI включены в проект; авторство,
-источники и лицензии указаны в
-`assets/models/Sketchfab/ATTRIBUTION.txt` и
-`assets/environments/ATTRIBUTION.txt`.
+Откройте `assets/scenes/evening_cafe.bse-scene`: это компактная ночная сцена
+для проверки рендера и загрузки ассетов. В ней 21 объект, 8 модельных групп
+(кофейная тележка, уличный фонарь, стол, кресло, фонарь-лампа, суккулент,
+скамья и анимированный Fox), четыре источника света, два из которых —
+прожекторы с тенями, и ночное HDR-окружение Dikhololo Night. Сцена
+покрывает PBR-текстуры, прозрачные и transmission-материалы, скелетную
+анимацию и встроенный ряд material-сварок (glass, chrome, gold, red).
+Модели Poly Haven распространяются по CC0; сведения об авторах и ссылки —
+в `assets/models/PolyHaven/ATTRIBUTION.txt`.
+
+Для воспроизводимого профиля:
+
+```powershell
+cargo run --release -- --benchmark-scene assets\scenes\evening_cafe.bse-scene --benchmark-size 1280x720
+```
 
 ## Импорт моделей и окружения
 
@@ -456,12 +464,11 @@ cargo run -- --benchmark-scene assets\scenes\renderer_feature_test.bse-scene --b
 cargo run --release -- --benchmark-scene assets\scenes\renderer_feature_test.bse-scene --benchmark-size 1280x720
 ```
 
-Для демонстрации городской сцены откройте
-`assets/scenes/city_at_sunset.bse-scene`: в ней 758 объектов, три модельные
-группы (город, Porsche и M4), четыре источника света и HDR-окружение Industrial
-Sunset. Модели Sketchfab распространяются по CC BY 4.0, HDR Poly Haven — CC0;
-ссылки, авторы и лицензии указаны в `assets/models/Sketchfab/ATTRIBUTION.txt`
-и `assets/environments/ATTRIBUTION.txt`.
+Для витринной тестовой сцены откройте
+`assets/scenes/evening_cafe.bse-scene`: 21 объект, 8 модельных групп, 18 материалов
+и 145 750 треугольников; две теневые прожекторные карты и HDR-окружение
+Dikhololo Night. Модели Poly Haven — CC0, Fox — Khronos CC0; ссылки, авторы и
+лицензии указаны в `assets/models/PolyHaven/ATTRIBUTION.txt`.
 
 Для проверки теней от локального прожектора откройте
 `assets/scenes/spotlight_shadow_gallery.bse-scene`. В ней отдельная spotlight

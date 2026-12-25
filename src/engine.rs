@@ -600,6 +600,12 @@ impl Engine {
         }
     }
 
+    /// Advances playback for the editor preview without entering play mode.
+    pub fn advance_editor_animations(&mut self, dt: f32) {
+        self.advance_animations(dt);
+        self.update_gltf_animations();
+    }
+
     pub fn tick(&mut self, dt: f32) {
         let input = Input::new();
         self.tick_with_input(dt, &input);
@@ -1235,6 +1241,35 @@ mod tests {
             .unwrap();
         assert!(!playback.playing);
         assert_eq!(playback.time, 0.25);
+    }
+
+    #[test]
+    fn editor_animation_preview_advances_playback_without_play_mode() {
+        let mut world = World::new();
+        let group_id = world.add_empty_node("Animated", Transform::default());
+        world.model_group_mut(group_id).unwrap().animation_clips = vec![ModelAnimationClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+        }];
+        world.model_group_mut(group_id).unwrap().animation = Some(ModelAnimationPlayback {
+            playing: true,
+            looping: true,
+            ..ModelAnimationPlayback::default()
+        });
+        let mut engine = Engine::new(world, test_engine().camera);
+        assert_eq!(engine.simulation_mode(), SimulationMode::Editing);
+
+        engine.advance_editor_animations(0.25);
+
+        assert_eq!(engine.simulation_mode(), SimulationMode::Editing);
+        let playback = engine
+            .world()
+            .model_group(group_id)
+            .unwrap()
+            .animation
+            .unwrap();
+        assert!(playback.playing);
+        assert!((playback.time - 0.25).abs() < 1e-6);
     }
 
     #[test]

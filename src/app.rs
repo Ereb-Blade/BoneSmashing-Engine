@@ -1317,6 +1317,10 @@ impl ApplicationHandler for App {
                 let world_update_started = Instant::now();
                 let animation_cpu_time = if profile_capture_active {
                     Duration::ZERO
+                } else if self.engine.simulation_mode() == crate::engine::SimulationMode::Editing {
+                    let started = Instant::now();
+                    self.engine.advance_editor_animations(dt);
+                    started.elapsed()
                 } else {
                     self.engine.tick_with_input_timed(dt, &self.input)
                 };

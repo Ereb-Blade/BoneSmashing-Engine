@@ -1,5 +1,4 @@
 use glam::Vec3;
-use meshopt_pure::{simplify, simplify_sloppy};
 use wgpu::util::DeviceExt;
 
 #[cfg(test)]
@@ -13,14 +12,9 @@ pub use crate::asset::mesh::{
 pub(crate) use crate::asset::mesh::{
     calculate_tangents_with_uv, downscale_obj_texture, obj_texture_filename,
 };
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct MorphDelta {
-    pub(crate) position: [f32; 4],
-    pub(crate) normal: [f32; 4],
-    pub(crate) tangent: [f32; 4],
-}
+use crate::asset::prepared::CpuPreparedMesh;
+pub(crate) use crate::asset::prepared::MorphDelta;
+pub(crate) use crate::asset::prepared::pack_morph_targets;
 
 impl UvSetsVertex {
     const ATTRIBS: [wgpu::VertexAttribute; 2] =
@@ -93,127 +87,21 @@ pub struct Mesh {
     pub bounds_radius: f32,
     vertex_count: u32,
     morph_target_offset: u32,
+    morph_target_count: usize,
+    morph_deltas: Vec<MorphDelta>,
     morph_targets: Vec<MorphTargetData>,
-}
-
-pub(crate) fn pack_morph_targets(
-    targets: &[MorphTargetData],
-    vertex_count: usize,
-) -> Result<Vec<MorphDelta>, String> {
-    let record_count = targets
-        .len()
-        .checked_mul(vertex_count)
-        .ok_or_else(|| "morph target vertex count overflows address space".to_owned())?;
-    let mut deltas = Vec::with_capacity(record_count);
-    for (target_index, target) in targets.iter().enumerate() {
-        if target.positions.len() != vertex_count
-            || target
-                .normals
-                .as_ref()
-                .is_some_and(|values| values.len() != vertex_count)
-            || target
-                .tangents
-                .as_ref()
-                .is_some_and(|values| values.len() != vertex_count)
-        {
-            return Err(format!(
-                "morph target {target_index} does not match the mesh vertex count"
-            ));
-        }
-
-        for vertex_index in 0..vertex_count {
-            let position = target.positions[vertex_index];
-            let normal = target
-                .normals
-                .as_ref()
-                .map_or([0.0; 3], |values| values[vertex_index]);
-            let tangent = target
-                .tangents
-                .as_ref()
-                .map_or([0.0; 3], |values| values[vertex_index]);
-            deltas.push(MorphDelta {
-                position: [position[0], position[1], position[2], 0.0],
-                normal: [normal[0], normal[1], normal[2], 0.0],
-                tangent: [tangent[0], tangent[1], tangent[2], 0.0],
-            });
-        }
-    }
-    Ok(deltas)
-}
-
-fn generate_lod_index_data(vertices: &[Vertex], indices: &[u32]) -> Vec<Vec<u32>> {
-    let mut counts = vec![indices.len() as u32];
-    let mut lods = Vec::new();
-    let positions: Vec<f32> = vertices
-        .iter()
-        .flat_map(|vertex| [vertex.position[0], vertex.position[1], vertex.position[2]])
-        .collect();
-    for lod in 1..=2 {
-        let fraction = if lod == 1 { 0.5 } else { 0.25 };
-        let target_index_count = ((indices.len() as f32 * fraction).round() as usize / 3) * 3;
-        if target_index_count == 0 || target_index_count >= indices.len() {
-            continue;
-        }
-        let mut lod_indices = vec![0_u32; indices.len()];
-        let lod_result = simplify(
-            &mut lod_indices,
-            indices,
-            indices.len(),
-            &positions,
-            vertices.len(),
-            12,
-            target_index_count,
-            0.1 * lod as f32,
-            0,
-            None,
-        );
-        let mut lod_count = lod_result.unwrap_or_default();
-        if lod_count == 0 || lod_count > target_index_count.saturating_mul(11) / 10 {
-            lod_count = match simplify_sloppy(
-                &mut lod_indices,
-                indices,
-                indices.len(),
-                &positions,
-                vertices.len(),
-                12,
-                None,
-                target_index_count,
-                0.1 * lod as f32,
-                None,
-            ) {
-                Ok(lod_count) => lod_count,
-                Err(error) => {
-                    eprintln!("Could not simplify LOD {lod}: {error}");
-                    continue;
-                }
-            };
-        }
-        if lod_count == 0 {
-            continue;
-        }
-        let lod_count = (lod_count / 3) * 3;
-        if lod_count == 0 || lod_count >= counts.last().copied().unwrap_or(u32::MAX) as usize {
-            continue;
-        }
-        lod_indices.truncate(lod_count);
-        lods.push(lod_indices);
-        counts.push(lod_count as u32);
-    }
-    debug_assert_eq!(counts.len(), lods.len() + 1);
-    lods
 }
 
 fn generate_lod_indices(
     device: &wgpu::Device,
-    vertices: &[Vertex],
     indices: &[u32],
+    lods: &[Vec<u32>],
     label: Option<&str>,
 ) -> (Vec<wgpu::Buffer>, Vec<u32>) {
-    let lods = generate_lod_index_data(vertices, indices);
     let mut counts = Vec::with_capacity(lods.len() + 1);
     counts.push(indices.len() as u32);
     let buffers = lods
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, lod_indices)| {
             counts.push(lod_indices.len() as u32);
@@ -221,7 +109,7 @@ fn generate_lod_indices(
                 label: label
                     .map(|name| format!("{name} LOD {} index buffer", index + 1))
                     .as_deref(),
-                contents: bytemuck::cast_slice(&lod_indices),
+                contents: bytemuck::cast_slice(lod_indices),
                 usage: wgpu::BufferUsages::INDEX,
             })
         })
@@ -277,8 +165,73 @@ impl Mesh {
             &data.indices,
             label,
         );
+        mesh.morph_target_count = data.morph_targets.len();
         mesh.morph_targets = data.morph_targets.clone();
         mesh
+    }
+
+    pub(crate) fn from_prepared_data(
+        device: &wgpu::Device,
+        data: &MeshData,
+        prepared: &CpuPreparedMesh,
+        label: Option<&str>,
+    ) -> Self {
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: label.map(|name| format!("{name} vertex buffer")).as_deref(),
+            contents: bytemuck::cast_slice(&data.vertices),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let skin_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: label.map(|name| format!("{name} skin buffer")).as_deref(),
+            contents: bytemuck::cast_slice(&data.skin_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let uv_sets_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: label
+                .map(|name| format!("{name} UV sets buffer"))
+                .as_deref(),
+            contents: bytemuck::cast_slice(&data.uv_sets),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let tangent_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: label
+                .map(|name| format!("{name} tangent buffer"))
+                .as_deref(),
+            contents: bytemuck::cast_slice(&prepared.tangents),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: label.map(|name| format!("{name} index buffer")).as_deref(),
+            contents: bytemuck::cast_slice(&data.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let (lod_buffers, mut lod_index_counts) =
+            generate_lod_indices(device, &data.indices, &prepared.lod_indices, label);
+        let mut lod_index_buffers = vec![index_buffer.clone()];
+        lod_index_buffers.extend(lod_buffers);
+        if lod_index_counts.len() > lod_index_buffers.len() {
+            lod_index_counts.truncate(lod_index_buffers.len());
+        }
+
+        Self {
+            vertex_buffer,
+            skin_buffer,
+            tangent_buffer,
+            uv_sets_buffer,
+            index_buffer,
+            num_indices: data.indices.len() as u32,
+            lod_index_buffers,
+            lod_index_counts,
+            bounds_min: prepared.bounds_min,
+            bounds_max: prepared.bounds_max,
+            bounds_center: prepared.bounds_center,
+            bounds_radius: prepared.bounds_radius,
+            vertex_count: prepared.vertex_count,
+            morph_target_offset: 0,
+            morph_target_count: prepared.morph_target_count,
+            morph_deltas: prepared.morph_deltas.clone(),
+            morph_targets: Vec::new(),
+        }
     }
 
     fn from_slices_with_skin(
@@ -321,11 +274,9 @@ impl Mesh {
             generated_tangents = calculate_tangents(vertices, indices);
             &generated_tangents
         };
-        let tangent_vertices: Vec<TangentVertex> =
-            tangents.iter().copied().map(TangentVertex).collect();
         let tangent_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: label.map(|l| format!("{l} tangent buffer")).as_deref(),
-            contents: bytemuck::cast_slice(&tangent_vertices),
+            contents: bytemuck::cast_slice(tangents),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -334,8 +285,10 @@ impl Mesh {
             contents: bytemuck::cast_slice(indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let lods = crate::asset::prepared::generate_lod_index_data(vertices, indices, None)
+            .expect("built-in mesh LOD generation cannot be cancelled");
         let (lod_buffers, mut lod_index_counts) =
-            generate_lod_indices(device, vertices, indices, label);
+            generate_lod_indices(device, indices, &lods, label);
         let mut lod_index_buffers = vec![index_buffer.clone()];
         lod_index_buffers.extend(lod_buffers);
         if lod_index_counts.len() > lod_index_buffers.len() {
@@ -357,6 +310,8 @@ impl Mesh {
             bounds_radius,
             vertex_count: vertices.len() as u32,
             morph_target_offset: 0,
+            morph_target_count: 0,
+            morph_deltas: Vec::new(),
             morph_targets: Vec::new(),
         }
     }
@@ -380,12 +335,11 @@ impl Mesh {
     }
 
     pub(crate) fn morph_target_count(&self) -> usize {
-        self.morph_targets.len()
+        self.morph_target_count
     }
 
     pub(crate) fn morph_target_record_count(&self) -> Option<usize> {
-        self.morph_targets
-            .len()
+        self.morph_target_count
             .checked_mul(self.vertex_count as usize)
     }
 
@@ -398,10 +352,14 @@ impl Mesh {
     }
 
     pub(crate) fn append_morph_deltas(&self, output: &mut Vec<MorphDelta>) -> Result<(), String> {
-        output.extend(pack_morph_targets(
-            &self.morph_targets,
-            self.vertex_count as usize,
-        )?);
+        if self.morph_deltas.len() == self.morph_target_record_count().unwrap_or(usize::MAX) {
+            output.extend_from_slice(&self.morph_deltas);
+        } else {
+            output.extend(pack_morph_targets(
+                &self.morph_targets,
+                self.vertex_count as usize,
+            )?);
+        }
         Ok(())
     }
 
@@ -668,7 +626,12 @@ mod tests {
             panic!("SciFi Helmet must load as glTF");
         };
         let primitive = &model.primitives[0].mesh;
-        let lods = generate_lod_index_data(&primitive.vertices, &primitive.indices);
+        let lods = crate::asset::prepared::generate_lod_index_data(
+            &primitive.vertices,
+            &primitive.indices,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             lods.len(),

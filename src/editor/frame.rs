@@ -408,11 +408,15 @@ impl DebugUi {
         requests: &mut FrameRequests,
     ) {
         match engine.poll_io_job() {
-            IoJobPoll::Completed { id, result } => match *result {
+            IoJobPoll::Completed {
+                id,
+                result,
+                cpu_prepare_time,
+            } => match *result {
                 IoJobResult::AssetImport { path, result } => {
                     if self.active_asset_job == Some(id) {
                         self.active_asset_job = None;
-                        self.asset_request = Some((path, result));
+                        self.asset_request = Some((id, path, result, cpu_prepare_time));
                         self.asset_status =
                             Some(Ok("Preparing model for GPU upload...".to_owned()));
                     }
@@ -420,7 +424,7 @@ impl DebugUi {
                 IoJobResult::SceneLoad { path, result } => {
                     if self.active_scene_load_job == Some(id) {
                         self.active_scene_load_job = None;
-                        self.scene_load_request = Some((path, result));
+                        self.scene_load_request = Some((id, path, result, cpu_prepare_time));
                     }
                 }
             },

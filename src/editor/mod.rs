@@ -1,8 +1,9 @@
 use crate::asset::MaterialParams;
-use crate::asset::ParsedAsset;
+use crate::asset::prepared::CpuPreparedAsset;
 use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
 use crate::engine::{Engine, EngineIoJobStatus, SimulationMode};
+use crate::io_jobs::CpuPreparedScene;
 use crate::io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobResult};
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
@@ -10,8 +11,8 @@ use crate::renderer::state::{
     RenderTimings, RendererEditorSnapshot, RendererProfileSnapshot, RendererStateSnapshot,
 };
 use crate::scene::{
-    LoadedScene, LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectComponent,
-    ObjectId, RaycastEntity, RenderObject, SceneEnvironment, World, WorldEvent,
+    LocalLight, LocalLightKind, ModelAnimationPlayback, ModelGroupId, ObjectComponent, ObjectId,
+    RaycastEntity, RenderObject, SceneEnvironment, World, WorldEvent,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Serialize;
@@ -837,7 +838,12 @@ pub struct DebugUi {
     selected_material: usize,
     asset_path: String,
     asset_status: Option<Result<String, String>>,
-    asset_request: Option<(PathBuf, Result<ParsedAsset, String>)>,
+    asset_request: Option<(
+        IoJobId,
+        PathBuf,
+        Result<CpuPreparedAsset, String>,
+        std::time::Duration,
+    )>,
     active_asset_job: Option<IoJobId>,
     asset_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     scene_path: String,
@@ -850,7 +856,12 @@ pub struct DebugUi {
     scene_save_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     scene_load_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     scene_save_request: Option<PathBuf>,
-    scene_load_request: Option<(PathBuf, Result<LoadedScene, String>)>,
+    scene_load_request: Option<(
+        IoJobId,
+        PathBuf,
+        Result<CpuPreparedScene, String>,
+        std::time::Duration,
+    )>,
     active_scene_load_job: Option<IoJobId>,
     scene_environment_request: Option<Option<PathBuf>>,
     scene_environment_load_pending: bool,
@@ -1312,7 +1323,14 @@ impl DebugUi {
         }
     }
 
-    pub fn take_asset_request(&mut self) -> Option<(PathBuf, Result<ParsedAsset, String>)> {
+    pub fn take_asset_request(
+        &mut self,
+    ) -> Option<(
+        IoJobId,
+        PathBuf,
+        Result<CpuPreparedAsset, String>,
+        std::time::Duration,
+    )> {
         self.asset_request.take()
     }
 
@@ -1324,7 +1342,14 @@ impl DebugUi {
         self.scene_save_request.take()
     }
 
-    pub fn take_scene_load_request(&mut self) -> Option<(PathBuf, Result<LoadedScene, String>)> {
+    pub fn take_scene_load_request(
+        &mut self,
+    ) -> Option<(
+        IoJobId,
+        PathBuf,
+        Result<CpuPreparedScene, String>,
+        std::time::Duration,
+    )> {
         self.scene_load_request.take()
     }
 

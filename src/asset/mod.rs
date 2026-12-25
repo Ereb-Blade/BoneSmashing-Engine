@@ -3,6 +3,7 @@ pub mod gltf_types;
 pub mod image;
 pub mod material;
 pub mod mesh;
+pub(crate) mod prepared;
 
 use std::io::{self, Read};
 use std::path::Path;

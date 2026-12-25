@@ -1,10 +1,58 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::asset::{ParsedAsset, parse_asset_cancellable};
-use crate::scene::LoadedScene;
+use crate::asset::prepared::CpuPreparedAsset;
+use crate::asset::{check_cancelled, parse_asset_cancellable};
 use crate::scene::io::load_scene_cancellable;
+
+const IO_WORKER_COUNT: usize = 2;
+const IO_WORKER_QUEUE_CAPACITY: usize = 8;
+const MAX_ACTIVE_IO_JOBS: usize = IO_WORKER_COUNT + IO_WORKER_QUEUE_CAPACITY;
+
+type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct WorkerPool {
+    sender: mpsc::SyncSender<WorkerTask>,
+}
+
+impl WorkerPool {
+    fn new(worker_count: usize, queue_capacity: usize) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<WorkerTask>(queue_capacity);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..worker_count {
+            let receiver = Arc::clone(&receiver);
+            thread::Builder::new()
+                .name(format!("asset-cpu-worker-{index}"))
+                .spawn(move || {
+                    loop {
+                        let task = match receiver.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => return,
+                        };
+                        match task {
+                            Ok(task) => task(),
+                            Err(_) => return,
+                        }
+                    }
+                })?;
+        }
+        Ok(Self { sender })
+    }
+
+    fn try_submit(&self, task: WorkerTask) -> std::io::Result<()> {
+        self.sender.try_send(task).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => {
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, "CPU worker queue is full")
+            }
+            mpsc::TrySendError::Disconnected(_) => std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "CPU worker pool stopped unexpectedly",
+            ),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoJobKind {
@@ -18,12 +66,18 @@ pub struct IoJobId(u64);
 pub enum IoJobResult {
     AssetImport {
         path: std::path::PathBuf,
-        result: Result<ParsedAsset, String>,
+        result: Result<CpuPreparedAsset, String>,
     },
     SceneLoad {
         path: std::path::PathBuf,
-        result: Result<LoadedScene, String>,
+        result: Result<CpuPreparedScene, String>,
     },
+}
+
+#[derive(Debug)]
+pub struct CpuPreparedScene {
+    pub(crate) file: crate::scene::SceneFile,
+    pub(crate) assets: std::collections::BTreeMap<std::path::PathBuf, CpuPreparedAsset>,
 }
 
 pub enum IoJobPoll {
@@ -31,6 +85,7 @@ pub enum IoJobPoll {
     Completed {
         id: IoJobId,
         result: Box<IoJobResult>,
+        cpu_prepare_time: Duration,
     },
     Failed {
         id: IoJobId,
@@ -46,11 +101,12 @@ pub enum IoJobPoll {
 struct ActiveJob {
     id: IoJobId,
     kind: IoJobKind,
-    receiver: mpsc::Receiver<IoJobResult>,
+    receiver: mpsc::Receiver<(IoJobResult, Duration)>,
     cancellation: Arc<AtomicBool>,
 }
 
 pub struct IoJobQueue {
+    worker_pool: Option<WorkerPool>,
     active: Vec<ActiveJob>,
     cancelled: Vec<(IoJobId, IoJobKind)>,
     next_id: u64,
@@ -59,6 +115,7 @@ pub struct IoJobQueue {
 impl Default for IoJobQueue {
     fn default() -> Self {
         Self {
+            worker_pool: None,
             active: Vec::new(),
             cancelled: Vec::new(),
             next_id: 1,
@@ -71,52 +128,70 @@ impl IoJobQueue {
         &mut self,
         path: std::path::PathBuf,
     ) -> std::io::Result<IoJobId> {
-        self.start_job(
-            path,
-            IoJobKind::AssetImport,
-            "model-import",
-            |worker_path, cancellation| {
-                let result = parse_asset_cancellable(&worker_path, Some(&cancellation));
-                IoJobResult::AssetImport {
-                    path: worker_path,
-                    result,
-                }
-            },
-        )
+        self.start_job(path, IoJobKind::AssetImport, |worker_path, cancellation| {
+            let result = parse_asset_cancellable(&worker_path, Some(&cancellation))
+                .and_then(|parsed| CpuPreparedAsset::prepare(parsed, Some(&cancellation)));
+            IoJobResult::AssetImport {
+                path: worker_path,
+                result,
+            }
+        })
     }
 
     pub(crate) fn start_scene_load(
         &mut self,
         path: std::path::PathBuf,
     ) -> std::io::Result<IoJobId> {
-        self.start_job(
-            path,
-            IoJobKind::SceneLoad,
-            "scene-load",
-            |worker_path, cancellation| IoJobResult::SceneLoad {
-                result: load_scene_cancellable(&worker_path, Some(&cancellation)),
+        self.start_job(path, IoJobKind::SceneLoad, |worker_path, cancellation| {
+            let result =
+                load_scene_cancellable(&worker_path, Some(&cancellation)).and_then(|loaded| {
+                    let crate::scene::LoadedScene { file, assets } = loaded;
+                    let mut prepared_assets = std::collections::BTreeMap::new();
+                    for (path, parsed) in assets {
+                        check_job_cancelled(&cancellation)?;
+                        let prepared = CpuPreparedAsset::prepare(parsed, Some(&cancellation))?;
+                        prepared_assets.insert(path, prepared);
+                    }
+                    Ok(CpuPreparedScene {
+                        file,
+                        assets: prepared_assets,
+                    })
+                });
+            IoJobResult::SceneLoad {
+                result,
                 path: worker_path,
-            },
-        )
+            }
+        })
     }
 
     fn start_job(
         &mut self,
         path: std::path::PathBuf,
         kind: IoJobKind,
-        thread_name: &str,
         operation: impl FnOnce(std::path::PathBuf, Arc<AtomicBool>) -> IoJobResult + Send + 'static,
     ) -> std::io::Result<IoJobId> {
-        let (sender, receiver) = mpsc::channel();
+        if self.active.len() >= MAX_ACTIVE_IO_JOBS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "CPU asset job limit reached",
+            ));
+        }
+        if self.worker_pool.is_none() {
+            self.worker_pool = Some(WorkerPool::new(IO_WORKER_COUNT, IO_WORKER_QUEUE_CAPACITY)?);
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
         let cancellation = Arc::new(AtomicBool::new(false));
         let worker_cancellation = Arc::clone(&cancellation);
-        thread::Builder::new()
-            .name(thread_name.to_owned())
-            .spawn(move || {
-                let result = operation(path, worker_cancellation);
-                let _ = sender.send(result);
-            })?;
         let id = self.allocate_id();
+        let task = Box::new(move || {
+            let started = Instant::now();
+            let result = operation(path, worker_cancellation);
+            let _ = sender.send((result, started.elapsed()));
+        });
+        self.worker_pool
+            .as_ref()
+            .expect("worker pool was initialized")
+            .try_submit(task)?;
         self.active.push(ActiveJob {
             id,
             kind,
@@ -162,12 +237,13 @@ impl IoJobQueue {
         for index in 0..self.active.len() {
             let active = &self.active[index];
             match active.receiver.try_recv() {
-                Ok(result) => {
+                Ok((result, cpu_prepare_time)) => {
                     let id = active.id;
                     self.active.remove(index);
                     return IoJobPoll::Completed {
                         id,
                         result: Box::new(result),
+                        cpu_prepare_time,
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -183,6 +259,10 @@ impl IoJobQueue {
         }
         IoJobPoll::Pending
     }
+}
+
+fn check_job_cancelled(cancellation: &AtomicBool) -> Result<(), String> {
+    check_cancelled(Some(cancellation)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -249,7 +329,6 @@ mod tests {
             .start_job(
                 std::env::temp_dir().join("cooperative-cancel-test.obj"),
                 IoJobKind::AssetImport,
-                "test-cancellable-import",
                 move |path, cancellation| {
                     started_sender.send(()).unwrap();
                     let deadline = Instant::now() + Duration::from_secs(2);
@@ -290,15 +369,12 @@ mod tests {
         let mut jobs = IoJobQueue::default();
         let path = std::env::temp_dir().join("completed-cancel-race.obj");
         let id = jobs
-            .start_job(
-                path.clone(),
-                IoJobKind::AssetImport,
-                "test-completed-import",
-                move |path, _| IoJobResult::AssetImport {
+            .start_job(path.clone(), IoJobKind::AssetImport, move |path, _| {
+                IoJobResult::AssetImport {
                     path,
                     result: Err("test completion".to_owned()),
-                },
-            )
+                }
+            })
             .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);

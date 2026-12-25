@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rayon::prelude::*;
 
 #[cfg(test)]
@@ -19,10 +21,53 @@ pub(crate) fn generate_mip_levels_with_alpha(
     is_normal_map: bool,
     alpha_weighted: bool,
 ) -> Vec<Vec<u8>> {
-    let mut levels = vec![rgba.to_vec()];
+    generate_mip_levels_with_alpha_impl(
+        rgba.to_vec(),
+        width,
+        height,
+        is_srgb,
+        is_normal_map,
+        alpha_weighted,
+        None,
+    )
+    .expect("mipmap generation without cancellation cannot fail")
+}
+
+pub(crate) fn generate_mip_levels_with_alpha_owned_cancellable(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    is_srgb: bool,
+    is_normal_map: bool,
+    alpha_weighted: bool,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<Vec<u8>>, String> {
+    generate_mip_levels_with_alpha_impl(
+        rgba,
+        width,
+        height,
+        is_srgb,
+        is_normal_map,
+        alpha_weighted,
+        cancellation,
+    )
+}
+
+fn generate_mip_levels_with_alpha_impl(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    is_srgb: bool,
+    is_normal_map: bool,
+    alpha_weighted: bool,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<Vec<u8>>, String> {
+    check_mipmap_cancellation(cancellation)?;
+    let mut levels = vec![rgba];
     let (mut source_width, mut source_height) = (width, height);
 
     while source_width > 1 || source_height > 1 {
+        check_mipmap_cancellation(cancellation)?;
         let source = levels.last().expect("base mip level is always present");
         let target_width = (source_width / 2).max(1);
         let target_height = (source_height / 2).max(1);
@@ -32,6 +77,11 @@ pub(crate) fn generate_mip_levels_with_alpha(
             .par_chunks_mut(4)
             .enumerate()
             .for_each(|(target_index, target_pixel)| {
+                if target_index % 1024 == 0
+                    && cancellation.is_some_and(|token| token.load(Ordering::Acquire))
+                {
+                    return;
+                }
                 let x = (target_index as u32) % target_width;
                 let y = (target_index as u32) / target_width;
                 let mut alpha_sum = 0.0;
@@ -105,12 +155,21 @@ pub(crate) fn generate_mip_levels_with_alpha(
                 target_pixel[3] = (alpha * 255.0).round() as u8;
             });
 
+        check_mipmap_cancellation(cancellation)?;
         levels.push(target);
         source_width = target_width;
         source_height = target_height;
     }
 
-    levels
+    Ok(levels)
+}
+
+fn check_mipmap_cancellation(cancellation: Option<&AtomicBool>) -> Result<(), String> {
+    if cancellation.is_some_and(|token| token.load(Ordering::Acquire)) {
+        Err("Asset import cancelled".to_owned())
+    } else {
+        Ok(())
+    }
 }
 
 fn srgb_to_linear(value: f32) -> f32 {

@@ -19,14 +19,13 @@ use winit::window::Window;
 
 use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
 use crate::asset::material::{MATERIAL_TEXTURE_BASE_COLOR, MaterialParams};
-use crate::asset::mesh::{MeshData, ObjModelData};
+use crate::asset::mesh::MeshData;
+use crate::asset::prepared::CpuPreparedAsset;
 pub use crate::asset::{ParsedAsset, parse_asset};
 use crate::camera::{Camera, CameraUniform};
 use crate::config::Z_NEAR;
 use crate::core::{MaterialId, MeshId};
-use crate::renderer::assets::{
-    AssetUploadContext, LoadedAsset, LoadedObjModel, remap_retained_assets,
-};
+use crate::renderer::assets::{AssetUploadContext, LoadedAsset, remap_retained_assets};
 use crate::renderer::batching::{
     DrawBatch, InstanceRaw, ShadowBatch, TransparentObject, rebuild_draw_batches,
 };
@@ -1581,6 +1580,7 @@ impl Renderer {
             morph_delta_record_count: &mut self.morph_delta_record_count,
             mesh_id_base: 0,
             material_id_base: 0,
+            cancellation: None,
         }
         .upload_obj_mesh(mesh_data, path)
     }
@@ -1588,7 +1588,13 @@ impl Renderer {
     pub fn load_gltf(&mut self, path: impl AsRef<Path>) -> Result<LoadedGltfModel, String> {
         let path = path.as_ref();
         let model = GltfModelData::load(path)?;
-        self.upload_gltf(model, path)
+        let prepared = CpuPreparedAsset::prepare(ParsedAsset::Gltf(model), None)?;
+        match self.load_prepared_asset(prepared, path)? {
+            LoadedAsset::Gltf(model) => Ok(*model),
+            LoadedAsset::Obj(_) => {
+                Err("Internal error: glTF preparation produced an OBJ asset".to_owned())
+            }
+        }
     }
 
     pub fn load_parsed_asset(
@@ -1596,28 +1602,16 @@ impl Renderer {
         parsed: ParsedAsset,
         path: &Path,
     ) -> Result<LoadedAsset, String> {
-        match parsed {
-            ParsedAsset::Gltf(model) => self
-                .upload_gltf(model, path)
-                .map(|model| LoadedAsset::Gltf(Box::new(model))),
-            ParsedAsset::Obj(model) => self.upload_obj_model(model, path).map(LoadedAsset::Obj),
-        }
+        let prepared = CpuPreparedAsset::prepare(parsed, None)?;
+        self.load_prepared_asset(prepared, path)
     }
 
-    fn upload_obj_model(
+    pub fn load_prepared_asset(
         &mut self,
-        model: ObjModelData,
+        prepared: CpuPreparedAsset,
         path: &Path,
-    ) -> Result<LoadedObjModel, String> {
-        self.upload_asset_batch(|context| context.upload_obj_model(model, path))
-    }
-
-    fn upload_gltf(
-        &mut self,
-        model: GltfModelData,
-        path: &Path,
-    ) -> Result<LoadedGltfModel, String> {
-        self.upload_asset_batch(|context| context.upload_gltf(model, path))
+    ) -> Result<LoadedAsset, String> {
+        self.upload_asset_batch(|context| context.upload_prepared_asset(prepared, path))
     }
 
     fn upload_asset_batch<T>(
@@ -1641,6 +1635,7 @@ impl Renderer {
                 morph_delta_record_count: &mut staged_record_count,
                 mesh_id_base,
                 material_id_base,
+                cancellation: None,
             };
             upload(&mut context)
         };

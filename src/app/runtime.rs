@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::asset::gltf::LoadedGltfModel;
+use crate::asset::prepared::CpuPreparedAsset;
+use crate::io_jobs::CpuPreparedScene;
 use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
@@ -11,18 +13,32 @@ use crate::scene::{
 
 pub(crate) use crate::engine::{create_gltf_node_groups, ensure_gltf_node_groups};
 
+pub(crate) fn prepare_loaded_scene(
+    loaded: crate::scene::LoadedScene,
+) -> Result<CpuPreparedScene, String> {
+    let crate::scene::LoadedScene { file, assets } = loaded;
+    let mut prepared_assets = std::collections::BTreeMap::new();
+    for (path, parsed) in assets {
+        prepared_assets.insert(path, CpuPreparedAsset::prepare(parsed, None)?);
+    }
+    Ok(CpuPreparedScene {
+        file,
+        assets: prepared_assets,
+    })
+}
+
 pub(crate) fn restore_scene(
     renderer: &mut Renderer,
-    loaded: crate::scene::LoadedScene,
+    loaded: CpuPreparedScene,
 ) -> Result<(World, SceneFile, HashMap<PathBuf, LoadedGltfModel>), String> {
     let original_mesh_count = renderer.meshes.len();
     let original_material_count = renderer.materials.len();
-    let crate::scene::LoadedScene { file, assets } = loaded;
+    let CpuPreparedScene { file, assets } = loaded;
     let result = (|| {
         let mut asset_instances = std::collections::HashMap::with_capacity(assets.len());
         let mut animation_models = HashMap::new();
         for (path, parsed) in assets {
-            let instances = match renderer.load_parsed_asset(parsed, &path)? {
+            let instances = match renderer.load_prepared_asset(parsed, &path)? {
                 LoadedAsset::Gltf(model) => {
                     let instances = model
                         .instances

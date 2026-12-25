@@ -620,7 +620,8 @@ impl MeshData {
                 ])
             })
             .collect::<Vec<_>>();
-        let tangents = calculate_tangents(&vertices, &indices);
+        let tangents = calculate_tangents_cancellable(&vertices, &indices, cancellation)
+            .map_err(ObjImportError::Invalid)?;
         Ok(Self {
             vertices,
             uv_sets,
@@ -675,9 +676,33 @@ pub(crate) fn calculate_tangents_with_uv(
     uv_coords: &[[f32; 2]],
     indices: &[u32],
 ) -> Vec<[f32; 4]> {
+    calculate_tangents_with_uv_cancellable(vertices, uv_coords, indices, None)
+        .expect("tangent generation without cancellation cannot fail")
+}
+
+pub(crate) fn calculate_tangents_cancellable(
+    vertices: &[Vertex],
+    indices: &[u32],
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<[f32; 4]>, String> {
+    let uv_coords: Vec<_> = vertices.iter().map(|vertex| vertex.tex_coords).collect();
+    calculate_tangents_with_uv_cancellable(vertices, &uv_coords, indices, cancellation)
+}
+
+pub(crate) fn calculate_tangents_with_uv_cancellable(
+    vertices: &[Vertex],
+    uv_coords: &[[f32; 2]],
+    indices: &[u32],
+    cancellation: Option<&AtomicBool>,
+) -> Result<Vec<[f32; 4]>, String> {
     let mut tangent_sums = vec![glam::Vec3::ZERO; vertices.len()];
     let mut bitangent_sums = vec![glam::Vec3::ZERO; vertices.len()];
-    for triangle in indices.as_chunks::<3>().0 {
+    for (triangle_index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
+        if triangle_index % 4096 == 0
+            && cancellation.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("Asset import cancelled".to_owned());
+        }
         let [a, b, c] = triangle;
         let (a, b, c) = (*a as usize, *b as usize, *c as usize);
         let position_a = glam::Vec3::from_array(vertices[a].position);
@@ -705,30 +730,33 @@ pub(crate) fn calculate_tangents_with_uv(
         }
     }
 
-    vertices
-        .iter()
-        .enumerate()
-        .map(|(index, vertex)| {
-            let normal = glam::Vec3::from_array(vertex.normal).normalize_or_zero();
-            let accumulated = tangent_sums[index] - normal * normal.dot(tangent_sums[index]);
-            let tangent = if accumulated.is_finite() && accumulated.length_squared() > 1e-10 {
-                accumulated.normalize()
+    let mut tangents = Vec::with_capacity(vertices.len());
+    for (index, vertex) in vertices.iter().enumerate() {
+        if index % 4096 == 0
+            && cancellation.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("Asset import cancelled".to_owned());
+        }
+        let normal = glam::Vec3::from_array(vertex.normal).normalize_or_zero();
+        let accumulated = tangent_sums[index] - normal * normal.dot(tangent_sums[index]);
+        let tangent = if accumulated.is_finite() && accumulated.length_squared() > 1e-10 {
+            accumulated.normalize()
+        } else {
+            let helper = if normal.y.abs() < 0.999 {
+                glam::Vec3::Y
             } else {
-                let helper = if normal.y.abs() < 0.999 {
-                    glam::Vec3::Y
-                } else {
-                    glam::Vec3::X
-                };
-                normal.cross(helper).normalize_or_zero()
+                glam::Vec3::X
             };
-            let handedness = if normal.cross(tangent).dot(bitangent_sums[index]) < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            [tangent.x, tangent.y, tangent.z, handedness]
-        })
-        .collect()
+            normal.cross(helper).normalize_or_zero()
+        };
+        let handedness = if normal.cross(tangent).dot(bitangent_sums[index]) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        tangents.push([tangent.x, tangent.y, tangent.z, handedness]);
+    }
+    Ok(tangents)
 }
 
 #[repr(C)]

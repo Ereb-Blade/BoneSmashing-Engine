@@ -38,7 +38,9 @@ mod gameplay_demo;
 mod runtime;
 
 use gameplay_demo::{GAMEPLAY_PLAYER_GROUP_NAME, GameplayDemo};
-use runtime::{animation_controller_target_clip, create_gltf_node_groups, restore_scene};
+use runtime::{
+    animation_controller_target_clip, create_gltf_node_groups, prepare_loaded_scene, restore_scene,
+};
 
 #[derive(Clone, Debug)]
 pub struct BenchmarkConfig {
@@ -770,13 +772,15 @@ impl ApplicationHandler for App {
                     .join("assets")
                     .join("scenes")
                     .join("training_yard.bse-scene");
-                let gameplay_scene = crate::scene::load_scene(&scene_path).and_then(|loaded| {
-                    let renderer = self
-                        .renderer
-                        .as_mut()
-                        .ok_or_else(|| "Gameplay renderer is unavailable".to_owned())?;
-                    restore_scene(renderer, loaded)
-                });
+                let gameplay_scene = crate::scene::load_scene(&scene_path)
+                    .and_then(prepare_loaded_scene)
+                    .and_then(|loaded| {
+                        let renderer = self
+                            .renderer
+                            .as_mut()
+                            .ok_or_else(|| "Gameplay renderer is unavailable".to_owned())?;
+                        restore_scene(renderer, loaded)
+                    });
                 match gameplay_scene {
                     Ok((world, file, animation_models)) => {
                         if let Err(error) = self.start_gameplay_demo(world, file, animation_models)
@@ -801,6 +805,7 @@ impl ApplicationHandler for App {
                 self.debug_ui.as_mut(),
             ) {
                 match crate::scene::load_scene(&scene_path)
+                    .and_then(prepare_loaded_scene)
                     .and_then(|loaded| restore_scene(renderer, loaded))
                 {
                     Ok((world, file, animation_models)) => {
@@ -848,6 +853,7 @@ impl ApplicationHandler for App {
             ) && benchmark.object_count.is_none()
             {
                 match crate::scene::load_scene(&benchmark.scene_path)
+                    .and_then(prepare_loaded_scene)
                     .and_then(|loaded| restore_scene(renderer, loaded))
                 {
                     Ok((world, file, animation_models)) => {
@@ -1389,13 +1395,18 @@ impl ApplicationHandler for App {
                         })();
                         debug_ui.scene_save_finished(path, result);
                     }
-                    if let Some((path, loaded)) = debug_ui.take_scene_load_request() {
+                    if let Some((_job_id, path, loaded, cpu_prepare_time)) =
+                        debug_ui.take_scene_load_request()
+                    {
                         match loaded.and_then(|loaded| restore_scene(renderer, loaded)) {
                             Ok((world, file, animation_models)) => {
                                 self.engine
                                     .apply_loaded_scene(world, &file, animation_models);
                                 self.keyboard_animation_controller = None;
-                                let mut status = "Scene loaded".to_owned();
+                                let mut status = format!(
+                                    "Scene loaded (prepared in {:.0} ms)",
+                                    cpu_prepare_time.as_secs_f64() * 1000.0
+                                );
                                 if let Some(settings) = file.renderer_settings {
                                     let mut settings: RendererSettings = settings.into();
                                     if !renderer
@@ -1426,11 +1437,13 @@ impl ApplicationHandler for App {
                             Err(error) => debug_ui.set_scene_status(Err(error)),
                         }
                     }
-                    if let Some((path, parsed)) = debug_ui.take_asset_request() {
+                    if let Some((_job_id, path, parsed, cpu_prepare_time)) =
+                        debug_ui.take_asset_request()
+                    {
                         let result = match parsed {
-                            Ok(parsed) => {
+                            Ok(prepared) => {
                                 let snapshot = self.engine.world().clone();
-                                let result = match renderer.load_parsed_asset(parsed, &path) {
+                                let result = match renderer.load_prepared_asset(prepared, &path) {
                                     Ok(loaded) => self.engine.import_loaded_asset(&path, loaded),
                                     Err(error) => Err(error),
                                 };
@@ -1439,7 +1452,12 @@ impl ApplicationHandler for App {
                                         .record_undo_snapshot(snapshot, renderer.state_snapshot());
                                     debug_ui.mark_scene_dirty();
                                 }
-                                result.map(|(status, _)| status)
+                                result.map(|(status, _)| {
+                                    format!(
+                                        "{status} (prepared in {:.0} ms)",
+                                        cpu_prepare_time.as_secs_f64() * 1000.0
+                                    )
+                                })
                             }
                             Err(error) => Err(error),
                         };

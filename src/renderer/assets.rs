@@ -2,16 +2,19 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
-use crate::asset::image::generate_mip_levels_with_alpha;
 use crate::asset::material::{
     MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_OCCLUSION,
     MATERIAL_TEXTURE_SPECULAR, MATERIAL_TEXTURE_SPECULAR_COLOR, MaterialParams,
 };
 use crate::asset::mesh::{MeshData, ObjModelData};
+use crate::asset::prepared::{
+    CpuPreparedAsset, CpuPreparedMesh, PreparedObjMaterialMipmaps, PreparedTextureMipmaps,
+};
 use crate::core::{MATERIAL_DEFAULT, MaterialId, MeshId};
 use crate::renderer::material::Material;
 use crate::renderer::mesh::{Mesh, MorphDelta};
 use crate::scene::RenderObject;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) struct AssetUploadContext<'a> {
     pub(crate) device: &'a wgpu::Device,
@@ -22,9 +25,20 @@ pub(crate) struct AssetUploadContext<'a> {
     pub(crate) morph_delta_record_count: &'a mut usize,
     pub(crate) mesh_id_base: usize,
     pub(crate) material_id_base: usize,
+    pub(crate) cancellation: Option<&'a AtomicBool>,
 }
 
 impl AssetUploadContext<'_> {
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self
+            .cancellation
+            .is_some_and(|cancellation| cancellation.load(Ordering::Acquire))
+        {
+            return Err("Asset import cancelled".to_owned());
+        }
+        Ok(())
+    }
+
     fn push_mesh(&mut self, mut mesh: Mesh) -> Result<MeshId, String> {
         u32::try_from(mesh.morph_target_count())
             .map_err(|_| "mesh morph target count exceeds the GPU index range".to_owned())?;
@@ -74,17 +88,48 @@ impl AssetUploadContext<'_> {
         ))
     }
 
+    pub(crate) fn upload_prepared_asset(
+        &mut self,
+        prepared: CpuPreparedAsset,
+        path: &Path,
+    ) -> Result<LoadedAsset, String> {
+        match prepared {
+            CpuPreparedAsset::Gltf { model, meshes } => self
+                .upload_gltf(model, &meshes, path)
+                .map(|model| LoadedAsset::Gltf(Box::new(model))),
+            CpuPreparedAsset::Obj {
+                model,
+                meshes,
+                material_mipmaps,
+                texture_mipmaps,
+            } => self
+                .upload_obj_model(model, &meshes, &material_mipmaps, &texture_mipmaps, path)
+                .map(LoadedAsset::Obj),
+        }
+    }
+
     pub(crate) fn upload_obj_model(
         &mut self,
         model: ObjModelData,
+        prepared_meshes: &[CpuPreparedMesh],
+        prepared_materials: &[PreparedObjMaterialMipmaps],
+        prepared_textures: &[PreparedTextureMipmaps],
         path: &Path,
     ) -> Result<LoadedObjModel, String> {
         let limits = self.device.limits();
-        let max_buffer_size = limits.max_buffer_size;
+        if prepared_meshes.len() != model.primitives.len()
+            || prepared_materials.len() != model.materials.len()
+        {
+            return Err(format!(
+                "{}: prepared OBJ data is incomplete",
+                path.display()
+            ));
+        }
         validate_obj_model(
             &model,
+            prepared_meshes,
             path,
-            max_buffer_size,
+            limits.max_buffer_size,
             limits.max_texture_dimension_2d,
         )?;
 
@@ -94,58 +139,18 @@ impl AssetUploadContext<'_> {
             .material_id_base
             .checked_add(self.materials.len())
             .ok_or_else(|| "material ID exceeds address space".to_owned())?;
-        for material in &model.materials {
-            let diffuse = material.diffuse_texture.map(|index| &model.textures[index]);
-            let diffuse_mips = diffuse
-                .map(|texture| {
-                    generate_mip_levels_with_alpha(
-                        &texture.rgba,
-                        texture.width,
-                        texture.height,
-                        true,
-                        false,
-                        true,
-                    )
-                })
-                .unwrap_or_else(|| white_mips.to_vec());
-            let (diffuse_width, diffuse_height) = diffuse
-                .map(|texture| (texture.width, texture.height))
-                .unwrap_or((1, 1));
-
-            let normal = material.normal_texture.map(|index| &model.textures[index]);
-            let normal_mips = normal
-                .map(|texture| {
-                    generate_mip_levels_with_alpha(
-                        &texture.rgba,
-                        texture.width,
-                        texture.height,
-                        false,
-                        true,
-                        false,
-                    )
-                })
-                .unwrap_or_else(|| flat_normal_mips.to_vec());
-            let (normal_width, normal_height) = normal
-                .map(|texture| (texture.width, texture.height))
-                .unwrap_or((1, 1));
-
-            let occlusion = material.ambient_texture.map(|index| &model.textures[index]);
-            let occlusion_mips = occlusion
-                .map(|texture| {
-                    generate_mip_levels_with_alpha(
-                        &texture.rgba,
-                        texture.width,
-                        texture.height,
-                        false,
-                        false,
-                        false,
-                    )
-                })
-                .unwrap_or_else(|| white_mips.to_vec());
-            let (occlusion_width, occlusion_height) = occlusion
-                .map(|texture| (texture.width, texture.height))
-                .unwrap_or((1, 1));
-
+        for (index, material) in model.materials.iter().enumerate() {
+            self.check_cancelled()?;
+            let prepared = &prepared_materials[index];
+            let diffuse = prepared
+                .diffuse
+                .and_then(|mipmap| prepared_textures.get(mipmap));
+            let normal = prepared
+                .normal
+                .and_then(|mipmap| prepared_textures.get(mipmap));
+            let occlusion = prepared
+                .occlusion
+                .and_then(|mipmap| prepared_textures.get(mipmap));
             let label = format!(
                 "{} - {}",
                 path.file_stem()
@@ -158,10 +163,16 @@ impl AssetUploadContext<'_> {
                 self.device,
                 self.queue,
                 self.texture_bind_group_layout,
-                (&diffuse_mips, diffuse_width, diffuse_height),
+                diffuse.map_or((&white_mips[..], 1, 1), |texture| {
+                    (&texture.levels, texture.width, texture.height)
+                }),
                 (&white_mips, 1, 1),
-                (&normal_mips, normal_width, normal_height),
-                (&occlusion_mips, occlusion_width, occlusion_height),
+                normal.map_or((&flat_normal_mips[..], 1, 1), |texture| {
+                    (&texture.levels, texture.width, texture.height)
+                }),
+                occlusion.map_or((&white_mips[..], 1, 1), |texture| {
+                    (&texture.levels, texture.width, texture.height)
+                }),
                 (&white_mips, 1, 1),
                 (&white_mips, 1, 1),
                 (&white_mips, 1, 1),
@@ -180,7 +191,11 @@ impl AssetUploadContext<'_> {
                     roughness: (2.0 / (shininess + 2.0)).sqrt().clamp(0.045, 1.0),
                     metallic: 0.0,
                     alpha_mode: u32::from(material.dissolve < 1.0) * 2,
-                    normal_scale: if normal.is_some() { 1.0 } else { 0.0 },
+                    normal_scale: if material.normal_texture.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     specular_factor: (material.specular.iter().sum::<f32>() / 3.0).clamp(0.0, 1.0),
                     ..Default::default()
                 },
@@ -189,7 +204,8 @@ impl AssetUploadContext<'_> {
         }
 
         let mut instances = Vec::with_capacity(model.primitives.len());
-        for primitive in model.primitives {
+        for (index, primitive) in model.primitives.iter().enumerate() {
+            self.check_cancelled()?;
             let label = if primitive.name.is_empty() {
                 path.file_stem()
                     .and_then(|name| name.to_str())
@@ -204,11 +220,13 @@ impl AssetUploadContext<'_> {
                     primitive.name
                 )
             };
-            let mesh_id = self.push_mesh(Mesh::from_mesh_data(
+            let mesh = Mesh::from_prepared_data(
                 self.device,
                 &primitive.mesh,
+                &prepared_meshes[index],
                 Some(&label),
-            ))?;
+            );
+            let mesh_id = self.push_mesh(mesh)?;
             instances.push(LoadedObjInstance {
                 name: label,
                 mesh_id,
@@ -225,39 +243,22 @@ impl AssetUploadContext<'_> {
     pub(crate) fn upload_gltf(
         &mut self,
         mut model: GltfModelData,
+        prepared_meshes: &[CpuPreparedMesh],
         path: &Path,
     ) -> Result<LoadedGltfModel, String> {
+        if prepared_meshes.len() != model.primitives.len() {
+            return Err(format!(
+                "{}: prepared glTF data is incomplete",
+                path.display()
+            ));
+        }
         let limits = self.device.limits();
         let mut added_morph_records = 0_usize;
         for (index, primitive) in model.primitives.iter().enumerate() {
             let vertex_count = primitive.mesh.vertices.len();
-            u32::try_from(primitive.mesh.morph_targets.len()).map_err(|_| {
-                format!(
-                    "{}: primitive {index} morph target count exceeds the GPU index range",
-                    path.display()
-                )
-            })?;
-            for (target_index, target) in primitive.mesh.morph_targets.iter().enumerate() {
-                if target.positions.len() != vertex_count
-                    || target
-                        .normals
-                        .as_ref()
-                        .is_some_and(|values| values.len() != vertex_count)
-                    || target
-                        .tangents
-                        .as_ref()
-                        .is_some_and(|values| values.len() != vertex_count)
-                {
-                    return Err(format!(
-                        "{}: primitive {index} morph target {target_index} does not match the mesh vertex count",
-                        path.display()
-                    ));
-                }
-            }
-            let primitive_records = primitive
-                .mesh
-                .morph_targets
-                .len()
+            let prepared = &prepared_meshes[index];
+            let primitive_records = prepared
+                .morph_target_count
                 .checked_mul(vertex_count)
                 .ok_or_else(|| {
                     format!(
@@ -265,6 +266,21 @@ impl AssetUploadContext<'_> {
                         path.display()
                     )
                 })?;
+            u32::try_from(prepared.morph_target_count).map_err(|_| {
+                format!(
+                    "{}: primitive {index} morph target count exceeds the GPU index range",
+                    path.display()
+                )
+            })?;
+            if prepared.vertex_count as usize != vertex_count
+                || prepared.tangents.len() != vertex_count
+                || prepared.morph_deltas.len() != primitive_records
+            {
+                return Err(format!(
+                    "{}: primitive {index} prepared mesh data does not match the mesh",
+                    path.display()
+                ));
+            }
             added_morph_records = added_morph_records
                 .checked_add(primitive_records)
                 .ok_or_else(|| {
@@ -656,9 +672,10 @@ impl AssetUploadContext<'_> {
                     .and_then(|name| name.to_str())
                     .unwrap_or("gltf")
             );
-            self.push_mesh(Mesh::from_mesh_data(
+            self.push_mesh(Mesh::from_prepared_data(
                 self.device,
                 &primitive.mesh,
+                &prepared_meshes[index],
                 Some(&label),
             ))?;
         }
@@ -688,10 +705,17 @@ pub struct LoadedObjModel {
 
 pub(crate) fn validate_obj_model(
     model: &ObjModelData,
+    prepared_meshes: &[CpuPreparedMesh],
     path: &Path,
     max_buffer_size: u64,
     max_texture_dimension: u32,
 ) -> Result<(), String> {
+    if prepared_meshes.len() != model.primitives.len() {
+        return Err(format!(
+            "{}: prepared OBJ data is incomplete",
+            path.display()
+        ));
+    }
     for (index, texture) in model.textures.iter().enumerate() {
         if texture.width > max_texture_dimension || texture.height > max_texture_dimension {
             return Err(format!(
@@ -701,16 +725,24 @@ pub(crate) fn validate_obj_model(
         }
     }
     for (index, primitive) in model.primitives.iter().enumerate() {
+        let prepared = &prepared_meshes[index];
         let vertex_bytes = std::mem::size_of_val(primitive.mesh.vertices.as_slice()) as u64;
         let uv_bytes = std::mem::size_of_val(primitive.mesh.uv_sets.as_slice()) as u64;
         let skin_bytes = std::mem::size_of_val(primitive.mesh.skin_vertices.as_slice()) as u64;
-        let tangent_bytes = std::mem::size_of_val(primitive.mesh.tangents.as_slice()) as u64;
+        let tangent_bytes = std::mem::size_of_val(prepared.tangents.as_slice()) as u64;
         let index_bytes = std::mem::size_of_val(primitive.mesh.indices.as_slice()) as u64;
         if vertex_bytes > max_buffer_size
             || uv_bytes > max_buffer_size
             || skin_bytes > max_buffer_size
             || tangent_bytes > max_buffer_size
             || index_bytes > max_buffer_size
+            || prepared.vertex_count as usize != primitive.mesh.vertices.len()
+            || prepared.tangents.len() != primitive.mesh.vertices.len()
+            || prepared
+                .lod_indices
+                .iter()
+                .flatten()
+                .any(|index| *index as usize >= primitive.mesh.vertices.len())
             || primitive
                 .material_index
                 .is_some_and(|material| material >= model.materials.len())

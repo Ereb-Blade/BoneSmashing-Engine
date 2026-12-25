@@ -303,7 +303,6 @@ pub(crate) struct GpuAssetStager {
 }
 
 pub(crate) struct StagedGpuBatch {
-    pub(crate) loaded: LoadedAsset,
     pub(crate) meshes: Vec<Mesh>,
     pub(crate) materials: Vec<Material>,
     mesh_id_base: usize,
@@ -316,7 +315,7 @@ impl GpuAssetStager {
         &mut self,
         prepared: CpuPreparedAsset,
         path: &Path,
-    ) -> Result<StagedGpuBatch, String> {
+    ) -> Result<(LoadedAsset, StagedGpuBatch), String> {
         let mesh_id_base = self.mesh_id_base;
         let material_id_base = self.material_id_base;
         let mut staged_meshes = Vec::new();
@@ -372,14 +371,16 @@ impl GpuAssetStager {
 
         self.mesh_id_base += staged_meshes.len();
         self.material_id_base += staged_materials.len();
-        Ok(StagedGpuBatch {
+        Ok((
             loaded,
-            meshes: staged_meshes,
-            materials: staged_materials,
-            mesh_id_base,
-            material_id_base,
-            morph_delta_record_count: self.morph_delta_record_count,
-        })
+            StagedGpuBatch {
+                meshes: staged_meshes,
+                materials: staged_materials,
+                mesh_id_base,
+                material_id_base,
+                morph_delta_record_count: self.morph_delta_record_count,
+            },
+        ))
     }
 }
 
@@ -1715,10 +1716,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn commit_staged_gpu_batch(
-        &mut self,
-        batch: StagedGpuBatch,
-    ) -> Result<LoadedAsset, String> {
+    pub(crate) fn commit_staged_gpu_batch(&mut self, batch: StagedGpuBatch) -> Result<(), String> {
         if self.meshes.len() != batch.mesh_id_base
             || self.materials.len() != batch.material_id_base
             || self.morph_delta_record_count != batch.morph_delta_record_count
@@ -1727,7 +1725,7 @@ impl Renderer {
         }
         self.meshes.extend(batch.meshes);
         self.materials.extend(batch.materials);
-        Ok(batch.loaded)
+        Ok(())
     }
 
     fn upload_asset_batch<T>(

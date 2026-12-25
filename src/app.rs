@@ -39,8 +39,8 @@ mod runtime;
 
 use gameplay_demo::{GAMEPLAY_PLAYER_GROUP_NAME, GameplayDemo};
 use runtime::{
-    animation_controller_target_clip, create_gltf_node_groups, prepare_loaded_scene, restore_scene,
-    restore_scene_from_uploaded,
+    animation_controller_target_clip, build_restored_world, create_gltf_node_groups,
+    finalize_restored_scene, prepare_loaded_scene, restore_scene,
 };
 
 #[derive(Clone, Debug)]
@@ -321,17 +321,29 @@ enum SceneCommandOutcome {
 }
 
 struct PendingGpuAssetUpload {
-    receiver: std::sync::mpsc::Receiver<Result<crate::renderer::state::StagedGpuBatch, String>>,
+    receiver: std::sync::mpsc::Receiver<
+        Result<
+            (
+                crate::renderer::assets::LoadedAsset,
+                crate::renderer::state::StagedGpuBatch,
+            ),
+            String,
+        >,
+    >,
     path: PathBuf,
     cpu_prepare_time: Duration,
 }
 
-struct PendingGpuSceneUpload {
-    receiver: std::sync::mpsc::Receiver<
-        Result<Vec<(PathBuf, crate::renderer::state::StagedGpuBatch)>, String>,
-    >,
-    path: PathBuf,
+struct StagedSceneWorld {
+    world: World,
     file: SceneFile,
+    animation_models: HashMap<PathBuf, LoadedGltfModel>,
+    batches: Vec<crate::renderer::state::StagedGpuBatch>,
+}
+
+struct PendingGpuSceneUpload {
+    receiver: std::sync::mpsc::Receiver<Result<StagedSceneWorld, String>>,
+    path: PathBuf,
     cpu_prepare_time: Duration,
 }
 
@@ -347,23 +359,35 @@ fn start_gpu_scene_upload(
     std::thread::Builder::new()
         .name("scene-gpu-upload".to_owned())
         .spawn(move || {
+            let mut uploaded = std::collections::BTreeMap::new();
             let mut batches = Vec::with_capacity(assets.len());
             for (asset_path, prepared) in assets {
                 match stager.stage(prepared, &asset_path) {
-                    Ok(batch) => batches.push((asset_path, batch)),
+                    Ok((loaded, batch)) => {
+                        uploaded.insert(asset_path, loaded);
+                        batches.push(batch);
+                    }
                     Err(error) => {
                         let _ = sender.send(Err(format!("{}: {error}", asset_path.display())));
                         return;
                     }
                 }
             }
-            let _ = sender.send(Ok(batches));
+            let result =
+                build_restored_world(file, uploaded).map(|(world, file, animation_models)| {
+                    StagedSceneWorld {
+                        world,
+                        file,
+                        animation_models,
+                        batches,
+                    }
+                });
+            let _ = sender.send(result);
         })
         .map_err(|error| format!("Could not start GPU scene upload: {error}"))?;
     Ok(PendingGpuSceneUpload {
         receiver,
         path,
-        file,
         cpu_prepare_time,
     })
 }
@@ -1465,8 +1489,8 @@ impl ApplicationHandler for App {
                             .take()
                             .expect("pending GPU upload exists");
                         match result {
-                            Ok(batch) => match renderer.commit_staged_gpu_batch(batch) {
-                                Ok(loaded) => {
+                            Ok((loaded, batch)) => match renderer.commit_staged_gpu_batch(batch) {
+                                Ok(()) => {
                                     let snapshot = self.engine.world().clone();
                                     match self.engine.import_loaded_asset(&pending.path, loaded) {
                                         Ok((status, _)) => {
@@ -1504,29 +1528,27 @@ impl ApplicationHandler for App {
                             .take()
                             .expect("pending GPU scene upload exists");
                         match result {
-                            Ok(batches) => {
+                            Ok(staged_scene) => {
+                                let staged_apply_started = Instant::now();
+                                let StagedSceneWorld {
+                                    mut world,
+                                    file,
+                                    animation_models,
+                                    batches,
+                                } = staged_scene;
                                 let original_mesh_count = renderer.meshes.len();
                                 let original_material_count = renderer.materials.len();
-                                let mut uploaded = std::collections::BTreeMap::new();
                                 let mut commit_error = None;
-                                for (asset_path, batch) in batches {
-                                    match renderer.commit_staged_gpu_batch(batch) {
-                                        Ok(loaded) => {
-                                            uploaded.insert(asset_path, loaded);
-                                        }
-                                        Err(error) => {
-                                            commit_error = Some(error);
-                                            break;
-                                        }
+                                for batch in batches {
+                                    if let Err(error) = renderer.commit_staged_gpu_batch(batch) {
+                                        commit_error = Some(error);
+                                        break;
                                     }
                                 }
                                 let outcome = match commit_error {
                                     Some(error) => Err(error),
-                                    None => restore_scene_from_uploaded(
-                                        renderer,
-                                        pending.file,
-                                        uploaded,
-                                    ),
+                                    None => finalize_restored_scene(renderer, &mut world, &file)
+                                        .map(|()| (world, file, animation_models)),
                                 };
                                 if outcome.is_err() {
                                     renderer.discard_assets_after(
@@ -1542,8 +1564,9 @@ impl ApplicationHandler for App {
                                             animation_models,
                                         );
                                         eprintln!(
-                                            "Scene loaded from background GPU upload: {}",
-                                            pending.path.display()
+                                            "Scene loaded from background GPU upload: {} (UI publish {:.1} ms)",
+                                            pending.path.display(),
+                                            staged_apply_started.elapsed().as_secs_f64() * 1000.0
                                         );
                                         self.keyboard_animation_controller = None;
                                         let mut status = format!(
@@ -1674,37 +1697,14 @@ impl ApplicationHandler for App {
                                         Err(error) => debug_ui.set_scene_status(Err(error)),
                                     }
                                 } else {
-                                    let crate::io_jobs::CpuPreparedScene { file, assets } =
-                                        prepared_scene;
-                                    let mut stager = renderer.gpu_asset_stager();
-                                    let (sender, receiver) = std::sync::mpsc::channel();
-                                    let spawn_result = std::thread::Builder::new()
-                                        .name("scene-gpu-upload".to_owned())
-                                        .spawn(move || {
-                                            let mut batches = Vec::with_capacity(assets.len());
-                                            for (asset_path, prepared) in assets {
-                                                match stager.stage(prepared, &asset_path) {
-                                                    Ok(batch) => batches.push((asset_path, batch)),
-                                                    Err(error) => {
-                                                        let _ = sender.send(Err(format!(
-                                                            "{}: {error}",
-                                                            asset_path.display()
-                                                        )));
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                            let _ = sender.send(Ok(batches));
-                                        });
-                                    match spawn_result {
-                                        Ok(_) => {
-                                            self.pending_gpu_scene_upload =
-                                                Some(PendingGpuSceneUpload {
-                                                    receiver,
-                                                    path,
-                                                    file,
-                                                    cpu_prepare_time,
-                                                });
+                                    match start_gpu_scene_upload(
+                                        renderer,
+                                        prepared_scene,
+                                        path,
+                                        cpu_prepare_time,
+                                    ) {
+                                        Ok(pending) => {
+                                            self.pending_gpu_scene_upload = Some(pending);
                                             debug_ui.set_scene_status(Ok(
                                                 "Uploading scene to GPU in background..."
                                                     .to_owned(),

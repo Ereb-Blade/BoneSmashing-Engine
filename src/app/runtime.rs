@@ -45,12 +45,13 @@ pub(crate) fn restore_scene(
             {
                 let mut stager = renderer.gpu_asset_stager();
                 for (path, prepared) in assets {
-                    let batch = stager.stage(prepared, &path)?;
-                    batches.push((path, batch));
+                    let (loaded, batch) = stager.stage(prepared, &path)?;
+                    batches.push((path, loaded, batch));
                 }
             }
-            for (path, batch) in batches {
-                uploaded.insert(path, renderer.commit_staged_gpu_batch(batch)?);
+            for (path, loaded, batch) in batches {
+                renderer.commit_staged_gpu_batch(batch)?;
+                uploaded.insert(path, loaded);
             }
         }
         restore_scene_from_uploaded(renderer, file, uploaded)
@@ -63,6 +64,15 @@ pub(crate) fn restore_scene(
 
 pub(crate) fn restore_scene_from_uploaded(
     renderer: &mut Renderer,
+    file: SceneFile,
+    uploaded: std::collections::BTreeMap<PathBuf, LoadedAsset>,
+) -> Result<(World, SceneFile, HashMap<PathBuf, LoadedGltfModel>), String> {
+    let (mut world, file, animation_models) = build_restored_world(file, uploaded)?;
+    finalize_restored_scene(renderer, &mut world, &file)?;
+    Ok((world, file, animation_models))
+}
+
+pub(crate) fn build_restored_world(
     file: SceneFile,
     uploaded: std::collections::BTreeMap<PathBuf, LoadedAsset>,
 ) -> Result<(World, SceneFile, HashMap<PathBuf, LoadedGltfModel>), String> {
@@ -115,6 +125,14 @@ pub(crate) fn restore_scene_from_uploaded(
         asset_instances,
     )?;
     restore_gltf_hierarchy_and_animation(&mut world, &file, &animation_models)?;
+    Ok((world, file, animation_models))
+}
+
+pub(crate) fn finalize_restored_scene(
+    renderer: &mut Renderer,
+    world: &mut World,
+    file: &SceneFile,
+) -> Result<(), String> {
     renderer.retain_scene_assets(
         world.objects_mut(),
         crate::core::MESH_SPHERE.0 + 1,
@@ -135,7 +153,7 @@ pub(crate) fn restore_scene_from_uploaded(
             renderer.set_material_params(object.material_id.0, params);
         }
     }
-    Ok((world, file, animation_models))
+    Ok(())
 }
 
 fn restore_gltf_hierarchy_and_animation(

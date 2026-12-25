@@ -36,23 +36,17 @@ pub(crate) fn restore_scene(
     let CpuPreparedScene { file, assets } = loaded;
     let result = (|| {
         let mut uploaded = std::collections::BTreeMap::new();
-        if assets.values().any(|asset| asset.has_morph_targets()) {
+        let mut batches = Vec::with_capacity(assets.len());
+        {
+            let mut stager = renderer.gpu_asset_stager();
             for (path, prepared) in assets {
-                uploaded.insert(path.clone(), renderer.load_prepared_asset(prepared, &path)?);
+                let (loaded, batch) = stager.stage(prepared, &path)?;
+                batches.push((path, loaded, batch));
             }
-        } else {
-            let mut batches = Vec::with_capacity(assets.len());
-            {
-                let mut stager = renderer.gpu_asset_stager();
-                for (path, prepared) in assets {
-                    let (loaded, batch) = stager.stage(prepared, &path)?;
-                    batches.push((path, loaded, batch));
-                }
-            }
-            for (path, loaded, batch) in batches {
-                renderer.commit_staged_gpu_batch(batch)?;
-                uploaded.insert(path, loaded);
-            }
+        }
+        for (path, loaded, batch) in batches {
+            renderer.commit_staged_gpu_batch(batch)?;
+            uploaded.insert(path, loaded);
         }
         restore_scene_from_uploaded(renderer, file, uploaded)
     })();

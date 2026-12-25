@@ -60,13 +60,6 @@ pub enum CpuPreparedAsset {
 }
 
 impl CpuPreparedAsset {
-    pub(crate) fn has_morph_targets(&self) -> bool {
-        let meshes = match self {
-            Self::Gltf { meshes, .. } | Self::Obj { meshes, .. } => meshes,
-        };
-        meshes.iter().any(|mesh| mesh.morph_target_count > 0)
-    }
-
     pub(crate) fn prepare(
         parsed: ParsedAsset,
         cancellation: Option<&AtomicBool>,

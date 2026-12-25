@@ -307,6 +307,7 @@ pub(crate) struct StagedGpuBatch {
     pub(crate) materials: Vec<Material>,
     mesh_id_base: usize,
     material_id_base: usize,
+    morph_delta_record_count_base: usize,
     morph_delta_record_count: usize,
 }
 
@@ -363,12 +364,8 @@ impl GpuAssetStager {
             (Err(upload_error), Ok(())) => return Err(upload_error),
             (Ok(_), Err(gpu_error)) => return Err(gpu_error),
         };
-        if staged_record_count != self.morph_delta_record_count {
-            return Err(
-                "Morph-target uploads must use the synchronous asset upload path".to_owned(),
-            );
-        }
-
+        let morph_delta_record_count_base = self.morph_delta_record_count;
+        self.morph_delta_record_count = staged_record_count;
         self.mesh_id_base += staged_meshes.len();
         self.material_id_base += staged_materials.len();
         Ok((
@@ -378,7 +375,8 @@ impl GpuAssetStager {
                 materials: staged_materials,
                 mesh_id_base,
                 material_id_base,
-                morph_delta_record_count: self.morph_delta_record_count,
+                morph_delta_record_count_base,
+                morph_delta_record_count: staged_record_count,
             },
         ))
     }
@@ -1719,12 +1717,25 @@ impl Renderer {
     pub(crate) fn commit_staged_gpu_batch(&mut self, batch: StagedGpuBatch) -> Result<(), String> {
         if self.meshes.len() != batch.mesh_id_base
             || self.materials.len() != batch.material_id_base
-            || self.morph_delta_record_count != batch.morph_delta_record_count
+            || self.morph_delta_record_count != batch.morph_delta_record_count_base
         {
             return Err("Renderer assets changed while a GPU upload was in progress".to_owned());
         }
+        let prepared_morph = if batch.morph_delta_record_count != self.morph_delta_record_count {
+            self.prepare_morph_target_upload(&batch.meshes, batch.morph_delta_record_count)?
+        } else {
+            None
+        };
         self.meshes.extend(batch.meshes);
         self.materials.extend(batch.materials);
+        self.morph_delta_record_count = batch.morph_delta_record_count;
+        if let Some(prepared) = prepared_morph {
+            self.morph_delta_buffer = prepared.buffer;
+            self.morph_delta_capacity = prepared.capacity;
+            self.shared_bind_group = prepared.bind_groups.shared;
+            self.shadow_shared_bind_group = prepared.bind_groups.shadow;
+            self.spot_shadow_render_bind_groups = prepared.bind_groups.spot_shadows;
+        }
         Ok(())
     }
 

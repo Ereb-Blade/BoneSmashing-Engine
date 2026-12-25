@@ -626,31 +626,23 @@ fn distance_squared_capsule_capsule(left: &Collider, right: &Collider) -> Option
     else {
         return None;
     };
-    let left_bottom = left.center - Vec3::Y * left_height;
-    let left_top = left.center + Vec3::Y * left_height;
-    let right_bottom = right.center - Vec3::Y * right_height;
-    let right_top = right.center + Vec3::Y * right_height;
-    let left_segment = left_top - left_bottom;
-    let right_segment = right_top - right_bottom;
-    let right_to_left = left_bottom - right_bottom;
+    if !left.is_valid() || !right.is_valid() {
+        return None;
+    }
 
-    let a = left_segment.length_squared();
-    let e = right_segment.length_squared();
-    let f = right_segment.dot(right_to_left);
-    let c = left_segment.dot(right_to_left);
-    let b = left_segment.dot(right_segment);
-
-    let denominator = a * e - b * b;
-    let (s, t) = if denominator <= f32::EPSILON {
-        (0.0, f / e.clamp(f32::EPSILON, f32::MAX))
-    } else {
-        let s = ((b * f - c * e) / denominator).clamp(0.0, 1.0);
-        let t = ((b * s + f) / e).clamp(0.0, 1.0);
-        (s, t)
-    };
-    let left_point = left_bottom + left_segment * s;
-    let right_point = right_bottom + right_segment * t;
-    Some((left_point - right_point).length_squared())
+    // Both capsules are vertical, so their axis segments differ only in Y.
+    // The closest distance is the horizontal center distance combined with
+    // the gap between the two Y intervals (zero when the intervals overlap).
+    let left_top = left.center.y + left_height;
+    let left_bottom = left.center.y - left_height;
+    let right_top = right.center.y + right_height;
+    let right_bottom = right.center.y - right_height;
+    let vertical_gap = (right_bottom - left_top)
+        .max(left_bottom - right_top)
+        .max(0.0);
+    let dx = left.center.x - right.center.x;
+    let dz = left.center.z - right.center.z;
+    Some(dx * dx + vertical_gap * vertical_gap + dz * dz)
 }
 
 fn overlaps_aabb_xz(feet: Vec3, collider: &Collider, half_width: f32, half_depth: f32) -> bool {
@@ -1243,6 +1235,54 @@ mod tests {
             1.0,
             MATERIAL_DEFAULT
         )));
+    }
+
+    #[test]
+    fn capsule_capsule_overlap_uses_vertical_interval_gap() {
+        let lower = Collider::capsule(Vec3::ZERO, 0.15, 1.0, MATERIAL_DEFAULT);
+        let far_above = Collider::capsule(Vec3::new(0.0, 100.0, 0.0), 0.15, 0.2, MATERIAL_DEFAULT);
+        assert!(!lower.overlaps(&far_above));
+        assert!(!far_above.overlaps(&lower));
+
+        let overlapping = Collider::capsule(Vec3::new(0.0, 1.49, 0.0), 0.15, 0.2, MATERIAL_DEFAULT);
+        assert!(lower.overlaps(&overlapping));
+        assert!(overlapping.overlaps(&lower));
+
+        let separated = Collider::capsule(Vec3::new(0.0, 1.51, 0.0), 0.15, 0.2, MATERIAL_DEFAULT);
+        assert!(!lower.overlaps(&separated));
+        assert!(!separated.overlaps(&lower));
+    }
+
+    #[test]
+    fn capsule_capsule_overlap_handles_diagonal_distance() {
+        let lower = Collider::capsule(Vec3::ZERO, 0.15, 1.0, MATERIAL_DEFAULT);
+        let near = Collider::capsule(Vec3::new(0.1, 1.4, 0.0), 0.15, 0.2, MATERIAL_DEFAULT);
+        assert!(lower.overlaps(&near));
+        assert!(near.overlaps(&lower));
+
+        let outside = Collider::capsule(Vec3::new(0.25, 1.4, 0.0), 0.15, 0.2, MATERIAL_DEFAULT);
+        assert!(!lower.overlaps(&outside));
+        assert!(!outside.overlaps(&lower));
+    }
+
+    #[test]
+    fn zero_height_capsules_overlap_like_spheres() {
+        let origin = Collider::capsule(Vec3::ZERO, 0.5, 0.0, MATERIAL_DEFAULT);
+        let overlapping = Collider::capsule(Vec3::new(0.0, 0.99, 0.0), 0.5, 0.0, MATERIAL_DEFAULT);
+        assert!(origin.overlaps(&overlapping));
+        assert!(overlapping.overlaps(&origin));
+
+        let separated = Collider::capsule(Vec3::new(0.0, 1.01, 0.0), 0.5, 0.0, MATERIAL_DEFAULT);
+        assert!(!origin.overlaps(&separated));
+        assert!(!separated.overlaps(&origin));
+    }
+
+    #[test]
+    fn capsule_capsule_overlap_rejects_invalid_capsules() {
+        let valid = Collider::capsule(Vec3::ZERO, 0.5, 1.0, MATERIAL_DEFAULT);
+        let invalid = Collider::capsule(Vec3::new(0.0, 0.25, 0.0), -0.5, 1.0, MATERIAL_DEFAULT);
+        assert!(!valid.overlaps(&invalid));
+        assert!(!invalid.overlaps(&valid));
     }
 
     fn block(center: Vec3, half_extents: Vec3) -> Collider {

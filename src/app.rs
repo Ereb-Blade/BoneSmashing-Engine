@@ -283,6 +283,7 @@ pub struct App {
     gameplay_demo_mode: bool,
     sample_assets_mode: bool,
     startup_scene: Option<PathBuf>,
+    pending_startup_scene_load: Option<PendingStartupSceneLoad>,
     pending_gpu_asset_upload: Option<PendingGpuAssetUpload>,
     pending_gpu_scene_upload: Option<PendingGpuSceneUpload>,
     play_mode_snapshot: Option<(World, Camera)>,
@@ -345,6 +346,33 @@ struct PendingGpuSceneUpload {
     receiver: std::sync::mpsc::Receiver<Result<StagedSceneWorld, String>>,
     path: PathBuf,
     cpu_prepare_time: Duration,
+}
+
+struct PendingStartupSceneLoad {
+    receiver:
+        std::sync::mpsc::Receiver<Result<(crate::io_jobs::CpuPreparedScene, Duration), String>>,
+    path: PathBuf,
+}
+
+fn start_startup_scene_prepare(path: PathBuf) -> Result<PendingStartupSceneLoad, String> {
+    let worker_path = path.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("startup-scene-load".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = crate::scene::load_scene(&worker_path).and_then(prepare_loaded_scene);
+            if result.is_ok() {
+                eprintln!(
+                    "Startup scene prepared in {:.0} ms: {}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    worker_path.display()
+                );
+            }
+            let _ = sender.send(result.map(|scene| (scene, started.elapsed())));
+        })
+        .map_err(|error| format!("Could not start startup scene loading: {error}"))?;
+    Ok(PendingStartupSceneLoad { receiver, path })
 }
 
 fn start_gpu_scene_upload(
@@ -643,6 +671,7 @@ impl App {
             gameplay_demo_mode: false,
             sample_assets_mode: false,
             startup_scene: None,
+            pending_startup_scene_load: None,
             pending_gpu_asset_upload: None,
             pending_gpu_scene_upload: None,
             play_mode_snapshot: None,
@@ -876,39 +905,24 @@ impl ApplicationHandler for App {
                 self.debug_ui = None;
                 window.set_title("BoneSmashing Engine - Gameplay Demo");
                 eprintln!("Gameplay demo: WASD move, Shift run, Space jump, E spawn cube, G wave");
-            } else if let (Some(scene_path), Some(renderer), Some(debug_ui)) = (
-                self.startup_scene.clone(),
-                self.renderer.as_mut(),
-                self.debug_ui.as_mut(),
-            ) {
-                let prepared_scene =
-                    match crate::scene::load_scene(&scene_path).and_then(prepare_loaded_scene) {
-                        Ok(prepared_scene) => prepared_scene,
-                        Err(error) => {
-                            eprintln!(
-                                "Could not load startup scene {}: {error}",
-                                scene_path.display()
-                            );
-                            event_loop.exit();
-                            return;
-                        }
-                    };
-                match start_gpu_scene_upload(
-                    renderer,
-                    prepared_scene,
-                    scene_path.clone(),
-                    Duration::ZERO,
-                ) {
+            } else if let Some(scene_path) = self.startup_scene.clone() {
+                match start_startup_scene_prepare(scene_path.clone()) {
                     Ok(pending) => {
-                        self.pending_gpu_scene_upload = Some(pending);
-                        debug_ui.set_scene_status(Ok(
-                            "Uploading startup scene to GPU in background...".to_owned(),
-                        ));
+                        self.pending_startup_scene_load = Some(pending);
+                        if let Some(debug_ui) = self.debug_ui.as_mut() {
+                            debug_ui.set_scene_status(Ok(format!(
+                                "Loading startup scene {} in background...",
+                                scene_path.display()
+                            )));
+                        }
                         window.request_redraw();
                         return;
                     }
                     Err(error) => {
-                        eprintln!("Could not start startup scene GPU upload: {error}");
+                        eprintln!(
+                            "Could not start startup scene loading {}: {error}",
+                            scene_path.display()
+                        );
                         event_loop.exit();
                         return;
                     }
@@ -1435,6 +1449,48 @@ impl ApplicationHandler for App {
 
                 if let Some(debug_ui) = self.debug_ui.as_mut() {
                     if let Some(result) =
+                        self.pending_startup_scene_load
+                            .as_ref()
+                            .and_then(|pending| match pending.receiver.try_recv() {
+                                Ok(result) => Some(result),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                                    "Startup scene loader stopped unexpectedly".to_owned(),
+                                )),
+                            })
+                    {
+                        let pending = self
+                            .pending_startup_scene_load
+                            .take()
+                            .expect("pending startup scene load exists");
+                        match result {
+                            Ok((prepared_scene, cpu_prepare_time)) => {
+                                match start_gpu_scene_upload(
+                                    renderer,
+                                    prepared_scene,
+                                    pending.path,
+                                    cpu_prepare_time,
+                                ) {
+                                    Ok(pending_upload) => {
+                                        self.pending_gpu_scene_upload = Some(pending_upload);
+                                        debug_ui.set_scene_status(Ok(
+                                            "Uploading startup scene to GPU in background..."
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    Err(error) => debug_ui.set_scene_status(Err(error)),
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "Could not load startup scene {}: {error}",
+                                    pending.path.display()
+                                );
+                                debug_ui.set_scene_status(Err(error));
+                            }
+                        }
+                    }
+                    if let Some(result) =
                         self.pending_gpu_asset_upload.as_ref().and_then(|pending| {
                             match pending.receiver.try_recv() {
                                 Ok(result) => Some(result),
@@ -1600,7 +1656,8 @@ impl ApplicationHandler for App {
                         debug_ui.scene_save_finished(path, result);
                     }
                     let gpu_upload_in_flight = self.pending_gpu_asset_upload.is_some()
-                        || self.pending_gpu_scene_upload.is_some();
+                        || self.pending_gpu_scene_upload.is_some()
+                        || self.pending_startup_scene_load.is_some();
                     if !gpu_upload_in_flight
                         && let Some((_job_id, path, loaded, cpu_prepare_time)) =
                             debug_ui.take_scene_load_request()
@@ -1630,7 +1687,8 @@ impl ApplicationHandler for App {
                         }
                     }
                     let gpu_upload_in_flight = self.pending_gpu_asset_upload.is_some()
-                        || self.pending_gpu_scene_upload.is_some();
+                        || self.pending_gpu_scene_upload.is_some()
+                        || self.pending_startup_scene_load.is_some();
                     if !gpu_upload_in_flight
                         && let Some((_job_id, path, loaded, cpu_prepare_time)) =
                             debug_ui.take_asset_request()
@@ -2997,5 +3055,22 @@ mod tests {
                 .to_matrix()
                 .abs_diff_eq(edited_transform.to_matrix(), 1e-5)
         );
+    }
+
+    #[test]
+    fn startup_scene_prepare_loads_on_a_worker() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("scenes")
+            .join("benchmark.bse-scene");
+        let pending = start_startup_scene_prepare(path).unwrap();
+        let (prepared, elapsed) = pending
+            .receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("startup scene worker timed out")
+            .unwrap();
+
+        assert!(!prepared.file.objects.is_empty());
+        assert!(elapsed <= Duration::from_secs(30));
     }
 }

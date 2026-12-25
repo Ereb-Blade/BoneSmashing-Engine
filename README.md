@@ -246,6 +246,10 @@ cargo run --release -- --benchmark-scene assets\scenes\evening_cafe.bse-scene --
 cargo run --release -- --scene assets\scenes\evening_cafe.bse-scene
 ```
 
+Флаг `--scene` открывает сцену в обычном редакторе: разбор файла, подготовка
+ассетов, GPU-ресурсы и сборка мира идут в фоновых потоках, поэтому окно
+остаётся отзывчивым до публикации готовой сцены.
+
 ## Импорт моделей и окружения
 
 ### Модели

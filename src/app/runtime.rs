@@ -35,34 +35,45 @@ pub(crate) fn restore_scene(
     let original_material_count = renderer.materials.len();
     let CpuPreparedScene { file, assets } = loaded;
     let result = (|| {
-        let mut asset_instances = std::collections::HashMap::with_capacity(assets.len());
-        let mut animation_models = HashMap::new();
-        for (path, parsed) in assets {
-            let instances = match renderer.load_prepared_asset(parsed, &path)? {
-                LoadedAsset::Gltf(model) => {
-                    let instances = model
-                        .instances
-                        .iter()
-                        .enumerate()
-                        .map(|(index, instance)| {
-                            RenderObject::new(
-                                crate::math::Transform::default(),
-                                instance.mesh_id,
-                                instance.material_id,
-                            )
-                            .with_name(instance.name.clone())
-                            .with_skin_matrices(instance.skin_matrices.clone())
-                            .with_morph_weights(instance.morph_weights.clone())
-                            .with_morph_target_names(instance.morph_target_names.clone())
-                            .with_asset_source(path.clone(), index)
-                        })
-                        .collect();
-                    animation_models.insert(path.clone(), *model);
-                    instances
+        let mut uploaded = std::collections::BTreeMap::new();
+        if assets.values().any(|asset| asset.has_morph_targets()) {
+            for (path, prepared) in assets {
+                uploaded.insert(path.clone(), renderer.load_prepared_asset(prepared, &path)?);
+            }
+        } else {
+            let mut batches = Vec::with_capacity(assets.len());
+            {
+                let mut stager = renderer.gpu_asset_stager();
+                for (path, prepared) in assets {
+                    let batch = stager.stage(prepared, &path)?;
+                    batches.push((path, batch));
                 }
-                LoadedAsset::Obj(model) => model
+            }
+            for (path, batch) in batches {
+                uploaded.insert(path, renderer.commit_staged_gpu_batch(batch)?);
+            }
+        }
+        restore_scene_from_uploaded(renderer, file, uploaded)
+    })();
+    if result.is_err() {
+        renderer.discard_assets_after(original_mesh_count, original_material_count);
+    }
+    result
+}
+
+pub(crate) fn restore_scene_from_uploaded(
+    renderer: &mut Renderer,
+    file: SceneFile,
+    uploaded: std::collections::BTreeMap<PathBuf, LoadedAsset>,
+) -> Result<(World, SceneFile, HashMap<PathBuf, LoadedGltfModel>), String> {
+    let mut asset_instances = std::collections::HashMap::with_capacity(uploaded.len());
+    let mut animation_models = HashMap::new();
+    for (path, loaded) in uploaded {
+        let instances = match loaded {
+            LoadedAsset::Gltf(model) => {
+                let instances = model
                     .instances
-                    .into_iter()
+                    .iter()
                     .enumerate()
                     .map(|(index, instance)| {
                         RenderObject::new(
@@ -70,47 +81,61 @@ pub(crate) fn restore_scene(
                             instance.mesh_id,
                             instance.material_id,
                         )
-                        .with_name(instance.name)
+                        .with_name(instance.name.clone())
+                        .with_skin_matrices(instance.skin_matrices.clone())
+                        .with_morph_weights(instance.morph_weights.clone())
+                        .with_morph_target_names(instance.morph_target_names.clone())
                         .with_asset_source(path.clone(), index)
                     })
-                    .collect(),
-            };
-            asset_instances.insert(path, instances);
-        }
-        let mut world = build_world(
-            &file,
-            crate::core::MESH_SPHERE.0 + 1,
-            crate::core::MATERIAL_GLASS.0 + 1,
-            asset_instances,
-        )?;
-        restore_gltf_hierarchy_and_animation(&mut world, &file, &animation_models)?;
-        renderer.retain_scene_assets(
-            world.objects_mut(),
-            crate::core::MESH_SPHERE.0 + 1,
-            crate::core::MATERIAL_GLASS.0 + 1,
-        )?;
-        for (saved_object, object) in file.objects.iter().zip(world.objects()) {
-            if let Some(material_override) = saved_object.material_override {
-                let mut params =
-                    renderer
-                        .material_params(object.material_id.0)
-                        .ok_or_else(|| {
-                            format!(
-                                "Scene object '{}' references a missing material",
-                                saved_object.name
-                            )
-                        })?;
-                params.roughness = material_override.roughness;
-                params.metallic = material_override.metallic;
-                renderer.set_material_params(object.material_id.0, params);
+                    .collect();
+                animation_models.insert(path.clone(), *model);
+                instances
             }
-        }
-        Ok((world, file, animation_models))
-    })();
-    if result.is_err() {
-        renderer.discard_assets_after(original_mesh_count, original_material_count);
+            LoadedAsset::Obj(model) => model
+                .instances
+                .into_iter()
+                .enumerate()
+                .map(|(index, instance)| {
+                    RenderObject::new(
+                        crate::math::Transform::default(),
+                        instance.mesh_id,
+                        instance.material_id,
+                    )
+                    .with_name(instance.name)
+                    .with_asset_source(path.clone(), index)
+                })
+                .collect(),
+        };
+        asset_instances.insert(path, instances);
     }
-    result
+    let mut world = build_world(
+        &file,
+        crate::core::MESH_SPHERE.0 + 1,
+        crate::core::MATERIAL_GLASS.0 + 1,
+        asset_instances,
+    )?;
+    restore_gltf_hierarchy_and_animation(&mut world, &file, &animation_models)?;
+    renderer.retain_scene_assets(
+        world.objects_mut(),
+        crate::core::MESH_SPHERE.0 + 1,
+        crate::core::MATERIAL_GLASS.0 + 1,
+    )?;
+    for (saved_object, object) in file.objects.iter().zip(world.objects()) {
+        if let Some(material_override) = saved_object.material_override {
+            let mut params = renderer
+                .material_params(object.material_id.0)
+                .ok_or_else(|| {
+                    format!(
+                        "Scene object '{}' references a missing material",
+                        saved_object.name
+                    )
+                })?;
+            params.roughness = material_override.roughness;
+            params.metallic = material_override.metallic;
+            renderer.set_material_params(object.material_id.0, params);
+        }
+    }
+    Ok((world, file, animation_models))
 }
 
 fn restore_gltf_hierarchy_and_animation(

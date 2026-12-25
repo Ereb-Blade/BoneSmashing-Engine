@@ -293,6 +293,96 @@ fn commit_staged_asset_batch<T, M, A, P>(
     Ok((loaded, prepared))
 }
 
+pub(crate) struct GpuAssetStager {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    mesh_id_base: usize,
+    material_id_base: usize,
+    morph_delta_record_count: usize,
+}
+
+pub(crate) struct StagedGpuBatch {
+    pub(crate) loaded: LoadedAsset,
+    pub(crate) meshes: Vec<Mesh>,
+    pub(crate) materials: Vec<Material>,
+    mesh_id_base: usize,
+    material_id_base: usize,
+    morph_delta_record_count: usize,
+}
+
+impl GpuAssetStager {
+    pub(crate) fn stage(
+        &mut self,
+        prepared: CpuPreparedAsset,
+        path: &Path,
+    ) -> Result<StagedGpuBatch, String> {
+        let mesh_id_base = self.mesh_id_base;
+        let material_id_base = self.material_id_base;
+        let mut staged_meshes = Vec::new();
+        let mut staged_materials = Vec::new();
+        let mut staged_record_count = self.morph_delta_record_count;
+
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let upload_result = {
+            let mut context = AssetUploadContext {
+                device: &self.device,
+                queue: &self.queue,
+                texture_bind_group_layout: &self.texture_bind_group_layout,
+                meshes: &mut staged_meshes,
+                materials: &mut staged_materials,
+                morph_delta_record_count: &mut staged_record_count,
+                mesh_id_base,
+                material_id_base,
+                cancellation: None,
+            };
+            context.upload_prepared_asset(prepared, path)
+        };
+        let internal_error = pollster::block_on(self.device.pop_error_scope());
+        let out_of_memory_error = pollster::block_on(self.device.pop_error_scope());
+        let validation_error = pollster::block_on(self.device.pop_error_scope());
+        let errors = [
+            internal_error.map(|error| format!("internal GPU error: {error}")),
+            out_of_memory_error.map(|error| format!("GPU out-of-memory error: {error}")),
+            validation_error.map(|error| format!("GPU validation error: {error}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let gpu_result = if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
+        let loaded = match (upload_result, gpu_result) {
+            (Ok(staged), Ok(())) => staged,
+            (Err(upload_error), Err(gpu_error)) => {
+                return Err(format!("{upload_error}; {gpu_error}"));
+            }
+            (Err(upload_error), Ok(())) => return Err(upload_error),
+            (Ok(_), Err(gpu_error)) => return Err(gpu_error),
+        };
+        if staged_record_count != self.morph_delta_record_count {
+            return Err(
+                "Morph-target uploads must use the synchronous asset upload path".to_owned(),
+            );
+        }
+
+        self.mesh_id_base += staged_meshes.len();
+        self.material_id_base += staged_materials.len();
+        Ok(StagedGpuBatch {
+            loaded,
+            meshes: staged_meshes,
+            materials: staged_materials,
+            mesh_id_base,
+            material_id_base,
+            morph_delta_record_count: self.morph_delta_record_count,
+        })
+    }
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
@@ -1612,6 +1702,32 @@ impl Renderer {
         path: &Path,
     ) -> Result<LoadedAsset, String> {
         self.upload_asset_batch(|context| context.upload_prepared_asset(prepared, path))
+    }
+
+    pub(crate) fn gpu_asset_stager(&self) -> GpuAssetStager {
+        GpuAssetStager {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            texture_bind_group_layout: self.texture_bind_group_layout.clone(),
+            mesh_id_base: self.meshes.len(),
+            material_id_base: self.materials.len(),
+            morph_delta_record_count: self.morph_delta_record_count,
+        }
+    }
+
+    pub(crate) fn commit_staged_gpu_batch(
+        &mut self,
+        batch: StagedGpuBatch,
+    ) -> Result<LoadedAsset, String> {
+        if self.meshes.len() != batch.mesh_id_base
+            || self.materials.len() != batch.material_id_base
+            || self.morph_delta_record_count != batch.morph_delta_record_count
+        {
+            return Err("Renderer assets changed while a GPU upload was in progress".to_owned());
+        }
+        self.meshes.extend(batch.meshes);
+        self.materials.extend(batch.materials);
+        Ok(batch.loaded)
     }
 
     fn upload_asset_batch<T>(

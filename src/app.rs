@@ -40,6 +40,7 @@ mod runtime;
 use gameplay_demo::{GAMEPLAY_PLAYER_GROUP_NAME, GameplayDemo};
 use runtime::{
     animation_controller_target_clip, create_gltf_node_groups, prepare_loaded_scene, restore_scene,
+    restore_scene_from_uploaded,
 };
 
 #[derive(Clone, Debug)]
@@ -282,6 +283,8 @@ pub struct App {
     gameplay_demo_mode: bool,
     sample_assets_mode: bool,
     startup_scene: Option<PathBuf>,
+    pending_gpu_asset_upload: Option<PendingGpuAssetUpload>,
+    pending_gpu_scene_upload: Option<PendingGpuSceneUpload>,
     play_mode_snapshot: Option<(World, Camera)>,
     pending_world_update_cpu_time: Duration,
     pending_animation_cpu_time: Duration,
@@ -315,6 +318,54 @@ enum SceneCommandOutcome {
     AppliedRuntimeOnly,
     AppliedWithoutUndo,
     NoChange,
+}
+
+struct PendingGpuAssetUpload {
+    receiver: std::sync::mpsc::Receiver<Result<crate::renderer::state::StagedGpuBatch, String>>,
+    path: PathBuf,
+    cpu_prepare_time: Duration,
+}
+
+struct PendingGpuSceneUpload {
+    receiver: std::sync::mpsc::Receiver<
+        Result<Vec<(PathBuf, crate::renderer::state::StagedGpuBatch)>, String>,
+    >,
+    path: PathBuf,
+    file: SceneFile,
+    cpu_prepare_time: Duration,
+}
+
+fn start_gpu_scene_upload(
+    renderer: &Renderer,
+    loaded: crate::io_jobs::CpuPreparedScene,
+    path: PathBuf,
+    cpu_prepare_time: Duration,
+) -> Result<PendingGpuSceneUpload, String> {
+    let crate::io_jobs::CpuPreparedScene { file, assets } = loaded;
+    let mut stager = renderer.gpu_asset_stager();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("scene-gpu-upload".to_owned())
+        .spawn(move || {
+            let mut batches = Vec::with_capacity(assets.len());
+            for (asset_path, prepared) in assets {
+                match stager.stage(prepared, &asset_path) {
+                    Ok(batch) => batches.push((asset_path, batch)),
+                    Err(error) => {
+                        let _ = sender.send(Err(format!("{}: {error}", asset_path.display())));
+                        return;
+                    }
+                }
+            }
+            let _ = sender.send(Ok(batches));
+        })
+        .map_err(|error| format!("Could not start GPU scene upload: {error}"))?;
+    Ok(PendingGpuSceneUpload {
+        receiver,
+        path,
+        file,
+        cpu_prepare_time,
+    })
 }
 
 fn model_group_is_in_subtree(world: &World, root: ModelGroupId, group_id: ModelGroupId) -> bool {
@@ -568,6 +619,8 @@ impl App {
             gameplay_demo_mode: false,
             sample_assets_mode: false,
             startup_scene: None,
+            pending_gpu_asset_upload: None,
+            pending_gpu_scene_upload: None,
             play_mode_snapshot: None,
             pending_world_update_cpu_time: Duration::ZERO,
             pending_animation_cpu_time: Duration::ZERO,
@@ -804,10 +857,39 @@ impl ApplicationHandler for App {
                 self.renderer.as_mut(),
                 self.debug_ui.as_mut(),
             ) {
-                match crate::scene::load_scene(&scene_path)
+                let startup_scene = match crate::scene::load_scene(&scene_path)
                     .and_then(prepare_loaded_scene)
-                    .and_then(|loaded| restore_scene(renderer, loaded))
                 {
+                    Ok(prepared_scene)
+                        if !prepared_scene
+                            .assets
+                            .values()
+                            .any(|asset| asset.has_morph_targets()) =>
+                    {
+                        match start_gpu_scene_upload(
+                            renderer,
+                            prepared_scene,
+                            scene_path.clone(),
+                            Duration::ZERO,
+                        ) {
+                            Ok(pending) => {
+                                self.pending_gpu_scene_upload = Some(pending);
+                                debug_ui.set_scene_status(Ok(
+                                    "Uploading startup scene to GPU in background...".to_owned(),
+                                ));
+                                window.request_redraw();
+                                return;
+                            }
+                            Err(error) => {
+                                eprintln!("Could not start startup scene GPU upload: {error}");
+                                event_loop.exit();
+                                return;
+                            }
+                        }
+                    }
+                    loaded => loaded.and_then(|loaded| restore_scene(renderer, loaded)),
+                };
+                match startup_scene {
                     Ok((world, file, animation_models)) => {
                         self.engine
                             .apply_loaded_scene(world, &file, animation_models);
@@ -1367,6 +1449,144 @@ impl ApplicationHandler for App {
                 renderer.record_update_timings(world_update_cpu_ms, animation_cpu_ms);
 
                 if let Some(debug_ui) = self.debug_ui.as_mut() {
+                    if let Some(result) =
+                        self.pending_gpu_asset_upload.as_ref().and_then(|pending| {
+                            match pending.receiver.try_recv() {
+                                Ok(result) => Some(result),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    Some(Err("GPU upload worker stopped unexpectedly".to_owned()))
+                                }
+                            }
+                        })
+                    {
+                        let pending = self
+                            .pending_gpu_asset_upload
+                            .take()
+                            .expect("pending GPU upload exists");
+                        match result {
+                            Ok(batch) => match renderer.commit_staged_gpu_batch(batch) {
+                                Ok(loaded) => {
+                                    let snapshot = self.engine.world().clone();
+                                    match self.engine.import_loaded_asset(&pending.path, loaded) {
+                                        Ok((status, _)) => {
+                                            debug_ui.record_undo_snapshot(
+                                                snapshot,
+                                                renderer.state_snapshot(),
+                                            );
+                                            debug_ui.mark_scene_dirty();
+                                            debug_ui.set_asset_status(Ok(format!(
+                                                "{status} (prepared in {:.0} ms)",
+                                                pending.cpu_prepare_time.as_secs_f64() * 1000.0
+                                            )));
+                                        }
+                                        Err(error) => debug_ui.set_asset_status(Err(error)),
+                                    }
+                                }
+                                Err(error) => debug_ui.set_asset_status(Err(error)),
+                            },
+                            Err(error) => debug_ui.set_asset_status(Err(error)),
+                        }
+                    }
+                    if let Some(result) =
+                        self.pending_gpu_scene_upload.as_ref().and_then(|pending| {
+                            match pending.receiver.try_recv() {
+                                Ok(result) => Some(result),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                                    "GPU scene upload worker stopped unexpectedly".to_owned(),
+                                )),
+                            }
+                        })
+                    {
+                        let pending = self
+                            .pending_gpu_scene_upload
+                            .take()
+                            .expect("pending GPU scene upload exists");
+                        match result {
+                            Ok(batches) => {
+                                let original_mesh_count = renderer.meshes.len();
+                                let original_material_count = renderer.materials.len();
+                                let mut uploaded = std::collections::BTreeMap::new();
+                                let mut commit_error = None;
+                                for (asset_path, batch) in batches {
+                                    match renderer.commit_staged_gpu_batch(batch) {
+                                        Ok(loaded) => {
+                                            uploaded.insert(asset_path, loaded);
+                                        }
+                                        Err(error) => {
+                                            commit_error = Some(error);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let outcome = match commit_error {
+                                    Some(error) => Err(error),
+                                    None => restore_scene_from_uploaded(
+                                        renderer,
+                                        pending.file,
+                                        uploaded,
+                                    ),
+                                };
+                                if outcome.is_err() {
+                                    renderer.discard_assets_after(
+                                        original_mesh_count,
+                                        original_material_count,
+                                    );
+                                }
+                                match outcome {
+                                    Ok((world, file, animation_models)) => {
+                                        self.engine.apply_loaded_scene(
+                                            world,
+                                            &file,
+                                            animation_models,
+                                        );
+                                        eprintln!(
+                                            "Scene loaded from background GPU upload: {}",
+                                            pending.path.display()
+                                        );
+                                        self.keyboard_animation_controller = None;
+                                        let mut status = format!(
+                                            "Scene loaded (prepared in {:.0} ms)",
+                                            pending.cpu_prepare_time.as_secs_f64() * 1000.0
+                                        );
+                                        if let Some(settings) = file.renderer_settings {
+                                            let mut settings: RendererSettings = settings.into();
+                                            if !renderer
+                                                .supported_msaa_samples()
+                                                .contains(&settings.msaa_samples)
+                                            {
+                                                let requested = settings.msaa_samples;
+                                                settings.msaa_samples = renderer
+                                                    .supported_msaa_samples()
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|&samples| samples < requested)
+                                                    .max()
+                                                    .or_else(|| {
+                                                        renderer
+                                                            .supported_msaa_samples()
+                                                            .first()
+                                                            .copied()
+                                                    })
+                                                    .unwrap_or(1);
+                                                status = format!(
+                                                    "Scene loaded; MSAA {requested}x unavailable, using {}x",
+                                                    settings.msaa_samples
+                                                );
+                                            }
+                                            renderer.set_settings(settings);
+                                        }
+                                        debug_ui
+                                            .scene_loaded(pending.path, file.environment.clone());
+                                        debug_ui.set_scene_status(Ok(status));
+                                    }
+                                    Err(error) => debug_ui.set_scene_status(Err(error)),
+                                }
+                            }
+                            Err(error) => debug_ui.set_scene_status(Err(error)),
+                        }
+                    }
                     if let Some(path) = debug_ui.take_scene_save_request() {
                         let result = (|| {
                             let material_params = self
@@ -1395,73 +1615,173 @@ impl ApplicationHandler for App {
                         })();
                         debug_ui.scene_save_finished(path, result);
                     }
-                    if let Some((_job_id, path, loaded, cpu_prepare_time)) =
-                        debug_ui.take_scene_load_request()
+                    let gpu_upload_in_flight = self.pending_gpu_asset_upload.is_some()
+                        || self.pending_gpu_scene_upload.is_some();
+                    if !gpu_upload_in_flight
+                        && let Some((_job_id, path, loaded, cpu_prepare_time)) =
+                            debug_ui.take_scene_load_request()
                     {
-                        match loaded.and_then(|loaded| restore_scene(renderer, loaded)) {
-                            Ok((world, file, animation_models)) => {
-                                self.engine
-                                    .apply_loaded_scene(world, &file, animation_models);
-                                self.keyboard_animation_controller = None;
-                                let mut status = format!(
-                                    "Scene loaded (prepared in {:.0} ms)",
-                                    cpu_prepare_time.as_secs_f64() * 1000.0
-                                );
-                                if let Some(settings) = file.renderer_settings {
-                                    let mut settings: RendererSettings = settings.into();
-                                    if !renderer
-                                        .supported_msaa_samples()
-                                        .contains(&settings.msaa_samples)
-                                    {
-                                        let requested = settings.msaa_samples;
-                                        settings.msaa_samples = renderer
-                                            .supported_msaa_samples()
-                                            .iter()
-                                            .copied()
-                                            .filter(|&samples| samples < requested)
-                                            .max()
-                                            .or_else(|| {
-                                                renderer.supported_msaa_samples().first().copied()
-                                            })
-                                            .unwrap_or(1);
-                                        status = format!(
-                                            "Scene loaded; MSAA {requested}x unavailable, using {}x",
-                                            settings.msaa_samples
-                                        );
+                        match loaded {
+                            Ok(prepared_scene) => {
+                                if prepared_scene
+                                    .assets
+                                    .values()
+                                    .any(|asset| asset.has_morph_targets())
+                                {
+                                    match restore_scene(renderer, prepared_scene) {
+                                        Ok((world, file, animation_models)) => {
+                                            self.engine.apply_loaded_scene(
+                                                world,
+                                                &file,
+                                                animation_models,
+                                            );
+                                            self.keyboard_animation_controller = None;
+                                            let mut status = format!(
+                                                "Scene loaded (prepared in {:.0} ms)",
+                                                cpu_prepare_time.as_secs_f64() * 1000.0
+                                            );
+                                            if let Some(settings) = file.renderer_settings {
+                                                let mut settings: RendererSettings =
+                                                    settings.into();
+                                                if !renderer
+                                                    .supported_msaa_samples()
+                                                    .contains(&settings.msaa_samples)
+                                                {
+                                                    let requested = settings.msaa_samples;
+                                                    settings.msaa_samples = renderer
+                                                        .supported_msaa_samples()
+                                                        .iter()
+                                                        .copied()
+                                                        .filter(|&samples| samples < requested)
+                                                        .max()
+                                                        .or_else(|| {
+                                                            renderer
+                                                                .supported_msaa_samples()
+                                                                .first()
+                                                                .copied()
+                                                        })
+                                                        .unwrap_or(1);
+                                                    status = format!(
+                                                        "Scene loaded; MSAA {requested}x unavailable, using {}x",
+                                                        settings.msaa_samples
+                                                    );
+                                                }
+                                                renderer.set_settings(settings);
+                                            }
+                                            debug_ui.scene_loaded(path, file.environment.clone());
+                                            debug_ui.set_scene_status(Ok(status));
+                                        }
+                                        Err(error) => debug_ui.set_scene_status(Err(error)),
                                     }
-                                    renderer.set_settings(settings);
+                                } else {
+                                    let crate::io_jobs::CpuPreparedScene { file, assets } =
+                                        prepared_scene;
+                                    let mut stager = renderer.gpu_asset_stager();
+                                    let (sender, receiver) = std::sync::mpsc::channel();
+                                    let spawn_result = std::thread::Builder::new()
+                                        .name("scene-gpu-upload".to_owned())
+                                        .spawn(move || {
+                                            let mut batches = Vec::with_capacity(assets.len());
+                                            for (asset_path, prepared) in assets {
+                                                match stager.stage(prepared, &asset_path) {
+                                                    Ok(batch) => batches.push((asset_path, batch)),
+                                                    Err(error) => {
+                                                        let _ = sender.send(Err(format!(
+                                                            "{}: {error}",
+                                                            asset_path.display()
+                                                        )));
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            let _ = sender.send(Ok(batches));
+                                        });
+                                    match spawn_result {
+                                        Ok(_) => {
+                                            self.pending_gpu_scene_upload =
+                                                Some(PendingGpuSceneUpload {
+                                                    receiver,
+                                                    path,
+                                                    file,
+                                                    cpu_prepare_time,
+                                                });
+                                            debug_ui.set_scene_status(Ok(
+                                                "Uploading scene to GPU in background..."
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            debug_ui.set_scene_status(Err(format!(
+                                                "Could not start GPU scene upload: {error}"
+                                            )));
+                                        }
+                                    }
                                 }
-                                debug_ui.scene_loaded(path, file.environment.clone());
-                                debug_ui.set_scene_status(Ok(status));
                             }
                             Err(error) => debug_ui.set_scene_status(Err(error)),
                         }
                     }
-                    if let Some((_job_id, path, parsed, cpu_prepare_time)) =
-                        debug_ui.take_asset_request()
+                    let gpu_upload_in_flight = self.pending_gpu_asset_upload.is_some()
+                        || self.pending_gpu_scene_upload.is_some();
+                    if !gpu_upload_in_flight
+                        && let Some((_job_id, path, loaded, cpu_prepare_time)) =
+                            debug_ui.take_asset_request()
                     {
-                        let result = match parsed {
+                        match loaded {
                             Ok(prepared) => {
-                                let snapshot = self.engine.world().clone();
-                                let result = match renderer.load_prepared_asset(prepared, &path) {
-                                    Ok(loaded) => self.engine.import_loaded_asset(&path, loaded),
-                                    Err(error) => Err(error),
-                                };
-                                if result.is_ok() {
-                                    debug_ui
-                                        .record_undo_snapshot(snapshot, renderer.state_snapshot());
-                                    debug_ui.mark_scene_dirty();
+                                if prepared.has_morph_targets() {
+                                    let snapshot = self.engine.world().clone();
+                                    let result = match renderer.load_prepared_asset(prepared, &path)
+                                    {
+                                        Ok(loaded) => {
+                                            self.engine.import_loaded_asset(&path, loaded)
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+                                    if result.is_ok() {
+                                        debug_ui.record_undo_snapshot(
+                                            snapshot,
+                                            renderer.state_snapshot(),
+                                        );
+                                        debug_ui.mark_scene_dirty();
+                                    }
+                                    debug_ui.set_asset_status(result.map(|(status, _)| {
+                                        format!(
+                                            "{status} (prepared in {:.0} ms)",
+                                            cpu_prepare_time.as_secs_f64() * 1000.0
+                                        )
+                                    }));
+                                } else {
+                                    let mut stager = renderer.gpu_asset_stager();
+                                    let (sender, receiver) = std::sync::mpsc::channel();
+                                    let worker_path = path.clone();
+                                    let spawn_result = std::thread::Builder::new()
+                                        .name("asset-gpu-upload".to_owned())
+                                        .spawn(move || {
+                                            let result = stager.stage(prepared, &worker_path);
+                                            let _ = sender.send(result);
+                                        });
+                                    match spawn_result {
+                                        Ok(_) => {
+                                            self.pending_gpu_asset_upload =
+                                                Some(PendingGpuAssetUpload {
+                                                    receiver,
+                                                    path,
+                                                    cpu_prepare_time,
+                                                });
+                                            debug_ui.set_asset_status(Ok(
+                                                "Uploading model to GPU in background..."
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        Err(error) => debug_ui.set_asset_status(Err(format!(
+                                            "Could not start GPU asset upload: {error}"
+                                        ))),
+                                    }
                                 }
-                                result.map(|(status, _)| {
-                                    format!(
-                                        "{status} (prepared in {:.0} ms)",
-                                        cpu_prepare_time.as_secs_f64() * 1000.0
-                                    )
-                                })
                             }
-                            Err(error) => Err(error),
-                        };
-                        debug_ui.set_asset_status(result);
+                            Err(error) => debug_ui.set_asset_status(Err(error)),
+                        }
                     }
                     let render_started = Instant::now();
                     let timings = renderer.poll_gpu_timings();

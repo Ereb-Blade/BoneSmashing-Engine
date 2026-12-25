@@ -325,7 +325,7 @@ struct PendingGpuAssetUpload {
     receiver: std::sync::mpsc::Receiver<
         Result<
             (
-                crate::renderer::assets::LoadedAsset,
+                crate::asset::LoadedAsset,
                 crate::renderer::state::StagedGpuBatch,
             ),
             String,

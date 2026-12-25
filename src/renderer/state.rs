@@ -17,6 +17,7 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::asset::LoadedAsset;
 use crate::asset::gltf::{GltfModelData, LoadedGltfModel};
 use crate::asset::material::{MATERIAL_TEXTURE_BASE_COLOR, MaterialParams};
 use crate::asset::mesh::MeshData;
@@ -25,7 +26,7 @@ pub use crate::asset::{ParsedAsset, parse_asset};
 use crate::camera::{Camera, CameraUniform};
 use crate::config::Z_NEAR;
 use crate::core::{MaterialId, MeshId};
-use crate::renderer::assets::{AssetUploadContext, LoadedAsset, remap_retained_assets};
+use crate::renderer::assets::{AssetUploadContext, remap_retained_assets};
 use crate::renderer::batching::{
     DrawBatch, InstanceRaw, ShadowBatch, TransparentObject, rebuild_draw_batches,
 };

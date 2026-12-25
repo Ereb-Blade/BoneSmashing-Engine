@@ -10,6 +10,7 @@ use crate::asset::mesh::{MeshData, ObjModelData};
 use crate::asset::prepared::{
     CpuPreparedAsset, CpuPreparedMesh, PreparedObjMaterialMipmaps, PreparedTextureMipmaps,
 };
+use crate::asset::{LoadedAsset, LoadedObjInstance, LoadedObjModel};
 use crate::core::{MATERIAL_DEFAULT, MaterialId, MeshId};
 use crate::renderer::material::Material;
 use crate::renderer::mesh::{Mesh, MorphDelta};
@@ -684,23 +685,6 @@ impl AssetUploadContext<'_> {
             .into_loaded(first_mesh_id, first_material_id)
             .map_err(|error| format!("{}: {error}", path.display()))
     }
-}
-
-pub enum LoadedAsset {
-    Gltf(Box<LoadedGltfModel>),
-    Obj(LoadedObjModel),
-}
-
-#[derive(Debug)]
-pub struct LoadedObjInstance {
-    pub name: String,
-    pub mesh_id: MeshId,
-    pub material_id: MaterialId,
-}
-
-#[derive(Debug)]
-pub struct LoadedObjModel {
-    pub instances: Vec<LoadedObjInstance>,
 }
 
 pub(crate) fn validate_obj_model(

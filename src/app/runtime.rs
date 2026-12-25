@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::asset::LoadedAsset;
 use crate::asset::gltf::LoadedGltfModel;
 use crate::asset::prepared::CpuPreparedAsset;
 use crate::io_jobs::CpuPreparedScene;
-use crate::renderer::assets::LoadedAsset;
 use crate::renderer::state::Renderer;
 use crate::scene::{
     AnimationKeyboardControl, ModelAnimationClip, ModelAnimationPlayback, RenderObject, SceneFile,

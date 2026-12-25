@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
+use crate::asset::LoadedAsset;
 use crate::asset::gltf::{
     AnimationClipSample, GltfNodeInfo, GltfPrimitiveInstance, LoadedGltfModel,
 };
@@ -13,7 +14,6 @@ use crate::input::{GameplayAction, Input};
 use crate::io_jobs::{IoJobId, IoJobKind, IoJobPoll, IoJobQueue};
 use crate::math::Transform;
 use crate::render_settings::RendererSettings;
-use crate::renderer::assets::LoadedAsset;
 use crate::scene::{
     AnimationKeyboardControl, LoadedScene, ModelAnimationClip, ModelAnimationPlayback,
     ModelAnimationTransition, ModelGroupId, ObjectId, RenderObject, SceneFile, World, load_scene,
@@ -953,8 +953,8 @@ impl Default for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asset::{LoadedObjInstance, LoadedObjModel};
     use crate::core::{MATERIAL_DEFAULT, MESH_CUBE};
-    use crate::renderer::assets::{LoadedObjInstance, LoadedObjModel};
     use glam::Quat;
 
     #[derive(Default)]

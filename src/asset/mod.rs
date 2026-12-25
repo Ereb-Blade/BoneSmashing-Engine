@@ -1,9 +1,12 @@
 pub mod gltf;
 pub mod gltf_types;
 pub mod image;
+pub mod loaded;
 pub mod material;
 pub mod mesh;
 pub(crate) mod prepared;
+
+pub use loaded::{LoadedAsset, LoadedObjInstance, LoadedObjModel};
 
 use std::io::{self, Read};
 use std::path::Path;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::gameplay_demo::GAMEPLAY_PLAYER_GROUP_NAME;
+use crate::editor::{SceneCommand, SceneEdit, SceneSelection};
 use crate::scene::{LocalLight, ModelAnimationClip, ModelAnimationPlayback, ObjectId};
 
 #[test]

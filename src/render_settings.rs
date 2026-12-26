@@ -17,6 +17,13 @@ pub struct RendererSettings {
     pub occlusion_culling: bool,
     pub temporal_upscaling: bool,
     pub msaa_samples: u32,
+    pub bloom_enabled: bool,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub ssao_enabled: bool,
+    pub ssao_radius: f32,
+    pub ssao_strength: f32,
+    pub auto_exposure_enabled: bool,
 }
 
 impl Default for RendererSettings {
@@ -37,6 +44,13 @@ impl Default for RendererSettings {
             occlusion_culling: true,
             temporal_upscaling: true,
             msaa_samples: 1,
+            bloom_enabled: true,
+            bloom_intensity: 0.12,
+            bloom_threshold: 1.0,
+            ssao_enabled: true,
+            ssao_radius: 0.75,
+            ssao_strength: 0.85,
+            auto_exposure_enabled: true,
         }
     }
 }

@@ -14,8 +14,6 @@ pub(crate) struct SceneColorTargets {
     pub(crate) scene_color_bind_group: wgpu::BindGroup,
     pub(crate) hdr_output_texture: wgpu::Texture,
     pub(crate) hdr_output_view: wgpu::TextureView,
-    pub(crate) postprocess_sampler: wgpu::Sampler,
-    pub(crate) postprocess_bind_group: wgpu::BindGroup,
     pub(crate) temporal_history_texture: wgpu::Texture,
     pub(crate) temporal_history_view: wgpu::TextureView,
 }
@@ -55,8 +53,6 @@ impl SceneColorTargets {
             format,
             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         );
-        let (postprocess_sampler, postprocess_bind_group) =
-            create_scene_color_bind_group(device, layout, &hdr_output_view, &temporal_history_view);
 
         Self {
             scene_color_texture,
@@ -65,8 +61,6 @@ impl SceneColorTargets {
             scene_color_bind_group,
             hdr_output_texture,
             hdr_output_view,
-            postprocess_sampler,
-            postprocess_bind_group,
             temporal_history_texture,
             temporal_history_view,
         }
@@ -152,7 +146,7 @@ pub(crate) fn create_depth_view(
         sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     texture.create_view(&Default::default())

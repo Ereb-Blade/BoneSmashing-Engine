@@ -184,6 +184,30 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             egui::Slider::new(&mut settings.environment_intensity, 0.0..=2.0).text("Environment"),
         );
         ui.add(egui::Slider::new(&mut settings.exposure_ev, -10.0..=3.0).text("Exposure (EV)"));
+        ui.checkbox(&mut settings.bloom_enabled, "Bloom");
+        ui.add_enabled(
+            settings.bloom_enabled,
+            egui::Slider::new(&mut settings.bloom_intensity, 0.0..=1.0).text("Bloom intensity"),
+        );
+        ui.add_enabled(
+            settings.bloom_enabled,
+            egui::Slider::new(&mut settings.bloom_threshold, 0.0..=10.0).text("Bloom threshold"),
+        );
+        ui.checkbox(&mut settings.ssao_enabled, "SSAO");
+        ui.add_enabled(
+            settings.ssao_enabled,
+            egui::Slider::new(&mut settings.ssao_radius, 0.05..=3.0)
+                .step_by(0.05)
+                .text("SSAO radius"),
+        );
+        ui.add_enabled(
+            settings.ssao_enabled,
+            egui::Slider::new(&mut settings.ssao_strength, 0.0..=1.0).text("SSAO strength"),
+        );
+        if settings.ssao_enabled && settings.msaa_samples > 1 {
+            ui.small("SSAO is skipped while MSAA is enabled");
+        }
+        ui.checkbox(&mut settings.auto_exposure_enabled, "Auto exposure");
         ui.checkbox(&mut settings.shadows_enabled, "Directional shadows");
         egui::ComboBox::from_label("Shadow filtering")
             .selected_text(match settings.shadow_pcf_samples {
@@ -242,6 +266,13 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             settings.adaptive_render_scale = defaults.adaptive_render_scale;
             settings.occlusion_culling = defaults.occlusion_culling;
             settings.temporal_upscaling = defaults.temporal_upscaling;
+            settings.bloom_enabled = defaults.bloom_enabled;
+            settings.bloom_intensity = defaults.bloom_intensity;
+            settings.bloom_threshold = defaults.bloom_threshold;
+            settings.ssao_enabled = defaults.ssao_enabled;
+            settings.ssao_radius = defaults.ssao_radius;
+            settings.ssao_strength = defaults.ssao_strength;
+            settings.auto_exposure_enabled = defaults.auto_exposure_enabled;
             if supported_msaa_samples.contains(&defaults.msaa_samples) {
                 settings.msaa_samples = defaults.msaa_samples;
             }

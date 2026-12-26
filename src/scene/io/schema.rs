@@ -189,6 +189,20 @@ pub struct SceneRendererSettings {
     #[serde(default = "default_temporal_upscaling")]
     pub temporal_upscaling: bool,
     pub msaa_samples: u32,
+    #[serde(default = "default_bloom_enabled")]
+    pub bloom_enabled: bool,
+    #[serde(default = "default_bloom_intensity")]
+    pub bloom_intensity: f32,
+    #[serde(default = "default_bloom_threshold")]
+    pub bloom_threshold: f32,
+    #[serde(default = "default_ssao_enabled")]
+    pub ssao_enabled: bool,
+    #[serde(default = "default_ssao_radius")]
+    pub ssao_radius: f32,
+    #[serde(default = "default_ssao_strength")]
+    pub ssao_strength: f32,
+    #[serde(default = "default_auto_exposure_enabled")]
+    pub auto_exposure_enabled: bool,
 }
 
 fn default_shadow_pcf_samples() -> u32 {
@@ -205,6 +219,34 @@ fn default_occlusion_culling() -> bool {
 
 fn default_temporal_upscaling() -> bool {
     RendererSettings::default().temporal_upscaling
+}
+
+fn default_bloom_enabled() -> bool {
+    RendererSettings::default().bloom_enabled
+}
+
+fn default_bloom_intensity() -> f32 {
+    RendererSettings::default().bloom_intensity
+}
+
+fn default_bloom_threshold() -> f32 {
+    RendererSettings::default().bloom_threshold
+}
+
+fn default_ssao_enabled() -> bool {
+    RendererSettings::default().ssao_enabled
+}
+
+fn default_ssao_radius() -> f32 {
+    RendererSettings::default().ssao_radius
+}
+
+fn default_ssao_strength() -> f32 {
+    RendererSettings::default().ssao_strength
+}
+
+fn default_auto_exposure_enabled() -> bool {
+    RendererSettings::default().auto_exposure_enabled
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,6 +280,13 @@ impl From<RendererSettings> for SceneRendererSettings {
             occlusion_culling: settings.occlusion_culling,
             temporal_upscaling: settings.temporal_upscaling,
             msaa_samples: settings.msaa_samples,
+            bloom_enabled: settings.bloom_enabled,
+            bloom_intensity: settings.bloom_intensity,
+            bloom_threshold: settings.bloom_threshold,
+            ssao_enabled: settings.ssao_enabled,
+            ssao_radius: settings.ssao_radius,
+            ssao_strength: settings.ssao_strength,
+            auto_exposure_enabled: settings.auto_exposure_enabled,
         }
     }
 }
@@ -260,6 +309,13 @@ impl From<SceneRendererSettings> for RendererSettings {
             occlusion_culling: settings.occlusion_culling,
             temporal_upscaling: settings.temporal_upscaling,
             msaa_samples: settings.msaa_samples,
+            bloom_enabled: settings.bloom_enabled,
+            bloom_intensity: settings.bloom_intensity,
+            bloom_threshold: settings.bloom_threshold,
+            ssao_enabled: settings.ssao_enabled,
+            ssao_radius: settings.ssao_radius,
+            ssao_strength: settings.ssao_strength,
+            auto_exposure_enabled: settings.auto_exposure_enabled,
         }
     }
 }
@@ -281,6 +337,10 @@ impl SceneRendererSettings {
             self.environment_intensity,
             self.exposure_ev,
             self.render_scale,
+            self.bloom_intensity,
+            self.bloom_threshold,
+            self.ssao_radius,
+            self.ssao_strength,
         ]
         .iter()
         .all(|value| value.is_finite())
@@ -294,6 +354,10 @@ impl SceneRendererSettings {
             && [2, 4, 8, 16].contains(&self.shadow_pcf_samples)
             && self.debug_view <= 5
             && [1, 2, 4, 8].contains(&self.msaa_samples)
+            && (0.0..=2.0).contains(&self.bloom_intensity)
+            && (0.0..=20.0).contains(&self.bloom_threshold)
+            && (0.05..=5.0).contains(&self.ssao_radius)
+            && (0.0..=2.0).contains(&self.ssao_strength)
     }
 }
 

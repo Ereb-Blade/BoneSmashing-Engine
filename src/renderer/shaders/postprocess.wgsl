@@ -39,11 +39,25 @@ fn vs_postprocess(@builtin(vertex_index) vertex_index: u32) -> PostProcessOut {
 
 @fragment
 fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
-    let current = sanitize_hdr_color(textureSample(t_postprocess, s_postprocess, input.uv).rgb);
+    var current = sanitize_hdr_color(textureSample(t_postprocess, s_postprocess, input.uv).rgb);
     let debug_view = u32(light.fill_color.a + 0.5);
     if debug_view >= 1u && debug_view <= 3u {
         return vec4<f32>(clamp(current, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
+
+    if post_fx.flags.y != 0u {
+        current *= textureSample(t_post_ssao, s_post_fx, input.uv).r;
+    }
+    if post_fx.flags.x != 0u {
+        current += textureSample(t_post_bloom, s_post_fx, input.uv).rgb
+            * post_fx.arguments.y;
+    }
+    let auto_exposure = select(
+        1.0,
+        textureLoad(t_post_exposure, vec2<i32>(0, 0), 0).x,
+        post_fx.flags.z != 0u,
+    );
+    let exposure = auto_exposure * exp2(light.render_options.a);
 
     let history_valid = camera.view_pos.w > 0.5
         && all(abs(camera.view_proj[0] - camera.previous_view_proj[0]) <= vec4<f32>(1e-5))
@@ -52,7 +66,7 @@ fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
         && all(abs(camera.view_proj[3] - camera.previous_view_proj[3]) <= vec4<f32>(1e-5));
     if !history_valid {
         return vec4<f32>(
-            tonemap_aces(sanitize_hdr_color(current * exp2(light.render_options.a))),
+            tonemap_aces(sanitize_hdr_color(current * exposure)),
             1.0,
         );
     }
@@ -76,6 +90,5 @@ fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
     let neighborhood_max = max(max(max(current, left), max(right, top)), bottom);
     let clamped_history = clamp(history, neighborhood_min, neighborhood_max);
     let hdr = mix(current, clamped_history, 0.35);
-    return vec4<f32>(tonemap_aces(sanitize_hdr_color(hdr * exp2(light.render_options.a))), 1.0);
+    return vec4<f32>(tonemap_aces(sanitize_hdr_color(hdr * exposure)), 1.0);
 }
-

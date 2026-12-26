@@ -3,12 +3,48 @@ use crate::renderer::mesh::{UvSetsVertex, Vertex};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+fn create_post_fx_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    label: &'static str,
+    entry_point: &'static str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_postprocess"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry_point),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
 pub const SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
     include_str!("shaders/brdf.wgsl"),
     include_str!("shaders/environment.wgsl"),
     include_str!("shaders/skybox.wgsl"),
     include_str!("shaders/postprocess.wgsl"),
+    include_str!("shaders/post_effects.wgsl"),
     include_str!("shaders/vertex_helpers.wgsl"),
     include_str!("shaders/shadow_visibility.wgsl"),
     include_str!("shaders/vertex.wgsl"),
@@ -34,7 +70,13 @@ pub struct RenderPipelineBundle {
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub environment_bind_group_layout: wgpu::BindGroupLayout,
     pub scene_color_bind_group_layout: wgpu::BindGroupLayout,
+    pub postprocess_bind_group_layout: wgpu::BindGroupLayout,
     pub postprocess_pipeline: wgpu::RenderPipeline,
+    pub bloom_extract_pipeline: wgpu::RenderPipeline,
+    pub bloom_blur_horizontal_pipeline: wgpu::RenderPipeline,
+    pub bloom_blur_vertical_pipeline: wgpu::RenderPipeline,
+    pub ssao_pipeline: wgpu::RenderPipeline,
+    pub auto_exposure_pipeline: wgpu::RenderPipeline,
 }
 
 impl RenderPipelineBundle {
@@ -456,6 +498,57 @@ impl RenderPipelineBundle {
                     },
                 ],
             });
+        let float_texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                multisampled: false,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            },
+            count: None,
+        };
+        let filtering_sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let postprocess_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("postprocess bind group layout"),
+                entries: &[
+                    float_texture_entry(0),
+                    filtering_sampler_entry(1),
+                    float_texture_entry(2),
+                    filtering_sampler_entry(3),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    float_texture_entry(5),
+                    float_texture_entry(6),
+                    float_texture_entry(7),
+                    float_texture_entry(8),
+                    filtering_sampler_entry(9),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Depth,
+                        },
+                        count: None,
+                    },
+                ],
+            });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -486,7 +579,7 @@ impl RenderPipelineBundle {
                 &shared_bind_group_layout,
                 &texture_bind_group_layout,
                 &environment_bind_group_layout,
-                &scene_color_bind_group_layout,
+                &postprocess_bind_group_layout,
             ],
             push_constant_ranges: &[],
         });
@@ -533,6 +626,46 @@ impl RenderPipelineBundle {
             multiview: None,
             cache: None,
         });
+        let bloom_extract_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "bloom extract pipeline",
+            "fs_bloom_extract",
+            HDR_FORMAT,
+        );
+        let bloom_blur_horizontal_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "bloom horizontal blur pipeline",
+            "fs_bloom_blur_horizontal",
+            HDR_FORMAT,
+        );
+        let bloom_blur_vertical_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "bloom vertical blur pipeline",
+            "fs_bloom_blur_vertical",
+            HDR_FORMAT,
+        );
+        let ssao_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "SSAO pipeline",
+            "fs_ssao",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let auto_exposure_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "auto exposure pipeline",
+            "fs_auto_exposure",
+            HDR_FORMAT,
+        );
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow pipeline"),
             layout: Some(&shadow_layout),
@@ -590,7 +723,13 @@ impl RenderPipelineBundle {
             texture_bind_group_layout,
             environment_bind_group_layout,
             scene_color_bind_group_layout,
+            postprocess_bind_group_layout,
             postprocess_pipeline,
+            bloom_extract_pipeline,
+            bloom_blur_horizontal_pipeline,
+            bloom_blur_vertical_pipeline,
+            ssao_pipeline,
+            auto_exposure_pipeline,
         }
     }
 

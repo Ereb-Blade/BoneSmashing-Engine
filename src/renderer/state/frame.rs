@@ -22,6 +22,15 @@ impl Renderer {
         let light_uniform = build_light_uniform(self.settings, world);
         self.queue
             .write_buffer(&self._light_buffer, 0, bytemuck::bytes_of(&light_uniform));
+        let post_fx_uniform = post_effects::PostFxUniform::from_settings(
+            self.settings,
+            self.settings.msaa_samples == 1,
+        );
+        self.queue.write_buffer(
+            &self.post_fx_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&post_fx_uniform),
+        );
         let mut camera_uniform = CameraUniform::new();
         let current_view_projection = camera.build_view_projection_matrix();
         camera_uniform.update_view_proj_with_previous(

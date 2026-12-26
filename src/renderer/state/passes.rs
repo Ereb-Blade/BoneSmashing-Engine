@@ -449,54 +449,7 @@ impl Renderer {
         }
         if capture_gpu_frame && let Some(profiler) = self.gpu_timestamp_profiler.as_ref() {
             profiler.write_timestamp(encoder, GPU_TIMESTAMP_GLASS_END);
-            profiler.write_timestamp(encoder, GPU_TIMESTAMP_POSTPROCESS_START);
         }
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("HDR tone mapping pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.postprocess_pipeline);
-            pass.set_bind_group(0, &self.shared_bind_group, &[]);
-            pass.set_bind_group(1, &self.materials[0].bind_group, &[]);
-            pass.set_bind_group(2, &self.environment_bind_group, &[]);
-            pass.set_bind_group(3, &self.postprocess_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        if self.settings.temporal_upscaling {
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self._hdr_output_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self._temporal_history_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: scaled_render_dimension(self.config.width, self.settings.render_scale),
-                    height: scaled_render_dimension(self.config.height, self.settings.render_scale),
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        if capture_gpu_frame && let Some(profiler) = self.gpu_timestamp_profiler.as_ref() {
-            profiler.write_timestamp(encoder, GPU_TIMESTAMP_POSTPROCESS_END);
-        }
+        self.encode_post_process(encoder, view, capture_gpu_frame);
     }
 }

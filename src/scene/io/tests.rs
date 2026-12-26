@@ -1,11 +1,21 @@
+use super::save::{collect_canonical_model_paths, write_scene_atomically};
 use super::*;
+use crate::asset::{MaterialParams, ParsedAsset};
+use crate::camera::Camera;
 use crate::core::{MATERIAL_DEFAULT, MESH_CUBE, MaterialId, MeshId};
 use crate::math::Transform;
+use crate::render_settings::RendererSettings;
 use crate::scene::build_world;
 use crate::scene::{
     AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,
-    ModelAnimationPlayback, ModelGroupId, RenderObject, World,
+    MAX_ANIMATION_CROSSFADE_SECONDS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SPOTLIGHTS,
+    ModelAnimationPlayback, ModelGroupId, ObjectComponent, RenderObject, World,
 };
+use glam::{Quat, Vec3};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 fn test_scene_with_asset_paths(paths: impl IntoIterator<Item = String>) -> SceneFile {
     SceneFile {

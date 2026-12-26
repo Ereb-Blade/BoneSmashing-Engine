@@ -21,8 +21,7 @@ use crate::core::{
     MATERIAL_SILVER, MESH_CUBE, MESH_PLANE, MESH_SPHERE,
 };
 use crate::editor::{
-    CameraControlMode, CameraLookButton, DebugUi, EditorCommand, SceneCommand, SceneEdit,
-    SceneSelection,
+    CameraControlMode, CameraLookButton, DebugUi, SceneCommand, SceneEdit, SceneSelection,
 };
 use crate::engine::Engine;
 use crate::input::Input;
@@ -34,11 +33,12 @@ use crate::scene::{
     ObjectComponent, ObjectId, RenderObject, SceneFile, World,
 };
 
+mod commands;
 mod gameplay_demo;
 mod runtime;
 mod upload;
 
-use gameplay_demo::{GAMEPLAY_PLAYER_GROUP_NAME, GameplayDemo};
+use gameplay_demo::GameplayDemo;
 use runtime::{
     animation_controller_target_clip, create_gltf_node_groups, prepare_loaded_scene, restore_scene,
 };
@@ -1354,34 +1354,7 @@ impl ApplicationHandler for App {
                     {
                         self.keyboard_animation_controller = None;
                     }
-                    if let Some(path) = debug_ui.take_scene_save_request() {
-                        let result = (|| {
-                            let material_params = self
-                                .engine
-                                .world()
-                                .objects()
-                                .iter()
-                                .map(|object| {
-                                    renderer.material_params(object.material_id.0).ok_or_else(
-                                        || {
-                                            format!(
-                                                "Object '{}' references a missing material",
-                                                object.name
-                                            )
-                                        },
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            self.engine.save_world_scene(
-                                &path,
-                                renderer.settings(),
-                                renderer.environment_path(),
-                                &material_params,
-                            )?;
-                            Ok(format!("Saved scene to {}", path.display()))
-                        })();
-                        debug_ui.scene_save_finished(path, result);
-                    }
+                    commands::handle_scene_save_request(&mut self.engine, renderer, debug_ui);
                     if !self.pending_uploads.is_in_flight()
                         && let Some((_job_id, path, loaded, cpu_prepare_time)) =
                             debug_ui.take_scene_load_request()
@@ -1435,134 +1408,17 @@ impl ApplicationHandler for App {
                             &renderer_view,
                         )
                     };
-                    for command in editor_commands {
-                        match command {
-                            EditorCommand::ApplyState(state) => {
-                                renderer.apply_state_snapshot(state);
-                            }
-                            EditorCommand::LoadEnvironment(path) => {
-                                let result = match path {
-                                    Some(path) => renderer.begin_environment_load(path),
-                                    None => renderer.begin_default_environment_load(),
-                                };
-                                debug_ui.environment_load_started(result);
-                            }
-                            EditorCommand::StartProfileCapture => {
-                                let profile_snapshot = renderer
-                                    .profile_snapshot(self.engine.camera(), self.engine.world());
-                                debug_ui.start_profile_capture(
-                                    self.engine.camera(),
-                                    profile_snapshot,
-                                    self.engine.world(),
-                                    timings,
-                                );
-                            }
-                            EditorCommand::EnterPlayMode => {
-                                self.play_mode_snapshot =
-                                    Some((self.engine.world().clone(), *self.engine.camera()));
-                                debug_ui.clear_editor_selection();
-                                debug_ui.clear_trigger_event_log();
-                                let has_gameplay_group = self
-                                    .engine
-                                    .world()
-                                    .model_group_ids()
-                                    .iter()
-                                    .any(|group_id| {
-                                        self.engine.world().model_group(*group_id).is_some_and(
-                                            |group| group.name == GAMEPLAY_PLAYER_GROUP_NAME,
-                                        )
-                                    });
-
-                                if has_gameplay_group {
-                                    match GameplayDemo::from_loaded_scene(self.engine.world_mut()) {
-                                        Ok(gameplay_demo) => {
-                                            self.engine
-                                                .set_frame_simulation(Box::new(gameplay_demo));
-                                        }
-                                        Err(error) => {
-                                            self.play_mode_snapshot = None;
-                                            debug_ui.set_scene_status(Err(error));
-                                            continue;
-                                        }
-                                    }
-                                }
-                                self.engine.world_mut().initialize_trigger_actions();
-                                self.engine.enter_play_mode();
-                                debug_ui.set_scene_status(Ok("Play mode started".to_owned()));
-                            }
-                            EditorCommand::PausePlayMode => {
-                                self.engine.pause();
-                            }
-                            EditorCommand::ResumePlayMode => {
-                                self.engine.resume();
-                            }
-                            EditorCommand::StepPlayMode => {
-                                if self.engine.simulation_mode()
-                                    == crate::engine::SimulationMode::Paused
-                                {
-                                    let step_started = Instant::now();
-                                    let animation_cpu_time =
-                                        self.engine.step_simulation_timed(&self.input);
-                                    self.pending_animation_cpu_time += animation_cpu_time;
-                                    self.pending_world_update_cpu_time +=
-                                        step_started.elapsed().saturating_sub(animation_cpu_time);
-                                }
-                            }
-                            EditorCommand::StopPlayMode => {
-                                if let Some((world, camera)) = self.play_mode_snapshot.take() {
-                                    self.engine.replace_world(world);
-                                    self.engine.set_camera(camera);
-                                }
-                                debug_ui.clear_editor_selection();
-                                debug_ui.clear_trigger_event_log();
-                                self.engine.clear_frame_simulation();
-                                self.engine.stop_play_mode();
-                            }
-                            EditorCommand::Scene(command) => {
-                                let previous_world = if matches!(
-                                    &command,
-                                    SceneCommand::SetLocalLights(_)
-                                        | SceneCommand::SetTransform(_, _)
-                                        | SceneCommand::SetAnimationTime(_, _)
-                                        | SceneCommand::RestoreWorld(_)
-                                ) {
-                                    None
-                                } else {
-                                    Some(self.engine.world().clone())
-                                };
-                                match apply_scene_command(self.engine.world_mut(), command) {
-                                    Ok(SceneCommandOutcome::Applied(selection)) => {
-                                        debug_ui.scene_command_applied(
-                                            previous_world.expect(
-                                                "undoable scene commands must capture prior world",
-                                            ),
-                                            renderer.state_snapshot(),
-                                            selection,
-                                        );
-                                    }
-                                    Ok(SceneCommandOutcome::AppliedPreservingSelection) => {
-                                        debug_ui.scene_edit_applied(
-                                            previous_world.expect(
-                                                "undoable scene edits must capture prior world",
-                                            ),
-                                            renderer.state_snapshot(),
-                                        );
-                                    }
-                                    Ok(
-                                        SceneCommandOutcome::AppliedPreservingSelectionWithoutUndo,
-                                    ) => {
-                                        debug_ui.scene_transform_applied();
-                                    }
-                                    Ok(SceneCommandOutcome::AppliedRuntimeOnly) => {}
-                                    Ok(SceneCommandOutcome::AppliedWithoutUndo) => {
-                                        debug_ui.mark_scene_dirty();
-                                    }
-                                    Ok(SceneCommandOutcome::NoChange) => {}
-                                    Err(error) => debug_ui.set_scene_status(Err(error)),
-                                }
-                            }
-                        }
-                    }
+                    commands::apply_editor_commands(
+                        editor_commands,
+                        renderer,
+                        &mut self.engine,
+                        debug_ui,
+                        &self.input,
+                        &mut self.play_mode_snapshot,
+                        &mut self.pending_animation_cpu_time,
+                        &mut self.pending_world_update_cpu_time,
+                        timings,
+                    );
                     let ui_cpu_ms = if benchmark_capture_ready {
                         0.0
                     } else {
@@ -1684,6 +1540,7 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::gameplay_demo::GAMEPLAY_PLAYER_GROUP_NAME;
     use crate::scene::{LocalLight, ModelAnimationClip, ModelAnimationPlayback, ObjectId};
 
     #[test]

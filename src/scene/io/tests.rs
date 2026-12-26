@@ -3,7 +3,8 @@ use crate::core::{MATERIAL_DEFAULT, MESH_CUBE, MaterialId, MeshId};
 use crate::math::Transform;
 use crate::scene::build_world;
 use crate::scene::{
-    AnimationKeyboardControl, ModelAnimationPlayback, ModelGroupId, RenderObject, World,
+    AnimationKeyboardControl, DEFAULT_ANIMATION_CROSSFADE_SECONDS, LocalLight, LocalLightKind,
+    ModelAnimationPlayback, ModelGroupId, RenderObject, World,
 };
 
 fn test_scene_with_asset_paths(paths: impl IntoIterator<Item = String>) -> SceneFile {

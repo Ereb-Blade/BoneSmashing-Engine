@@ -100,11 +100,13 @@ pub struct Renderer {
     bloom_blur_horizontal_pipeline: wgpu::RenderPipeline,
     bloom_blur_vertical_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
+    ssao_blur_pipeline: wgpu::RenderPipeline,
     auto_exposure_pipeline: wgpu::RenderPipeline,
     postprocess_bind_group_layout: wgpu::BindGroupLayout,
     post_fx_targets: PostFxTargets,
     post_fx_uniform_buffer: wgpu::Buffer,
     post_fx_sampler: wgpu::Sampler,
+    last_post_fx_instant: Instant,
     pipeline_layout: wgpu::PipelineLayout,
     glass_pipeline_layout: wgpu::PipelineLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -306,7 +308,7 @@ impl Renderer {
             HDR_FORMAT,
         );
         let post_fx_targets = PostFxTargets::new(&device, config.width, config.height);
-        let post_fx_uniform = PostFxUniform::from_settings(settings, true);
+        let post_fx_uniform = PostFxUniform::from_settings(settings, true, 0.0);
         let post_fx_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post effect uniform buffer"),
             contents: bytemuck::bytes_of(&post_fx_uniform),
@@ -558,11 +560,13 @@ impl Renderer {
             bloom_blur_horizontal_pipeline: pipeline_bundle.bloom_blur_horizontal_pipeline,
             bloom_blur_vertical_pipeline: pipeline_bundle.bloom_blur_vertical_pipeline,
             ssao_pipeline: pipeline_bundle.ssao_pipeline,
+            ssao_blur_pipeline: pipeline_bundle.ssao_blur_pipeline,
             auto_exposure_pipeline: pipeline_bundle.auto_exposure_pipeline,
             postprocess_bind_group_layout: pipeline_bundle.postprocess_bind_group_layout,
             post_fx_targets,
             post_fx_uniform_buffer,
             post_fx_sampler,
+            last_post_fx_instant: Instant::now(),
             texture_bind_group_layout: pipeline_bundle.texture_bind_group_layout,
             shared_bind_group_layout: pipeline_bundle.shared_bind_group_layout,
             shadow_bind_group_layout: pipeline_bundle.shadow_bind_group_layout,

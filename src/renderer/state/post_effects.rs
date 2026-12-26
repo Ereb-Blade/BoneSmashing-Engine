@@ -6,10 +6,15 @@ pub(super) struct PostFxUniform {
     pub(super) arguments: [f32; 4],
     pub(super) flags: [u32; 4],
     pub(super) exposure: [f32; 4],
+    pub(super) timing: [f32; 4],
 }
 
 impl PostFxUniform {
-    pub(super) fn from_settings(settings: RendererSettings, ssao_available: bool) -> Self {
+    pub(super) fn from_settings(
+        settings: RendererSettings,
+        ssao_available: bool,
+        delta_seconds: f32,
+    ) -> Self {
         Self {
             arguments: [
                 settings.bloom_threshold,
@@ -23,7 +28,8 @@ impl PostFxUniform {
                 u32::from(settings.auto_exposure_enabled),
                 0,
             ],
-            exposure: [0.18, 0.08, 0.25, 8.0],
+            exposure: [0.18, 5.0, 0.25, 8.0],
+            timing: [delta_seconds.clamp(0.0, 0.1), 0.0, 0.0, 0.0],
         }
     }
 }
@@ -35,6 +41,8 @@ pub(super) struct PostFxTargets {
     pub(super) bloom_b_view: wgpu::TextureView,
     _ssao_texture: wgpu::Texture,
     pub(super) ssao_view: wgpu::TextureView,
+    _ssao_blur_texture: wgpu::Texture,
+    pub(super) ssao_blur_view: wgpu::TextureView,
     _exposure_textures: [wgpu::Texture; 2],
     pub(super) exposure_views: [wgpu::TextureView; 2],
     pub(super) exposure_index: usize,
@@ -65,6 +73,13 @@ impl PostFxTargets {
             bloom_height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let (ssao_blur_texture, ssao_blur_view) = create_post_effect_texture(
+            device,
+            "filtered screen-space ambient occlusion",
+            bloom_width,
+            bloom_height,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
         let (exposure_a_texture, exposure_a_view) =
             create_post_effect_texture(device, "exposure history", 1, 1, HDR_FORMAT);
         let (exposure_b_texture, exposure_b_view) =
@@ -76,6 +91,8 @@ impl PostFxTargets {
             bloom_b_view,
             _ssao_texture: ssao_texture,
             ssao_view,
+            _ssao_blur_texture: ssao_blur_texture,
+            ssao_blur_view,
             _exposure_textures: [exposure_a_texture, exposure_b_texture],
             exposure_views: [exposure_a_view, exposure_b_view],
             exposure_index: 0,
@@ -263,6 +280,23 @@ impl Renderer {
                 environment,
                 &bind_group,
             );
+            let blur_bind_group = self.post_fx_bind_group(
+                &self.hdr_output_view,
+                &self.post_fx_targets.bloom_a_view,
+                &self.post_fx_targets.ssao_view,
+                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
+                depth,
+            );
+            Self::encode_fullscreen_pass(
+                encoder,
+                "SSAO depth-aware blur pass",
+                &self.ssao_blur_pipeline,
+                &self.post_fx_targets.ssao_blur_view,
+                shared,
+                texture,
+                environment,
+                &blur_bind_group,
+            );
         }
 
         if self.settings.bloom_enabled {
@@ -347,7 +381,7 @@ impl Renderer {
         let final_bind_group = self.post_fx_bind_group(
             &self.hdr_output_view,
             &self.post_fx_targets.bloom_a_view,
-            &self.post_fx_targets.ssao_view,
+            &self.post_fx_targets.ssao_blur_view,
             &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
             self.depth_for_post_fx(),
         );
@@ -406,12 +440,13 @@ mod tests {
             ..RendererSettings::default()
         };
 
-        let uniform = PostFxUniform::from_settings(settings, false);
+        let uniform = PostFxUniform::from_settings(settings, false, 0.016);
 
         assert_eq!(uniform.arguments, [1.5, 0.25, 1.25, 0.5]);
         assert_eq!(uniform.flags, [0, 0, 0, 0]);
+        assert_eq!(uniform.timing[0], 0.016);
 
-        let uniform = PostFxUniform::from_settings(settings, true);
+        let uniform = PostFxUniform::from_settings(settings, true, 0.016);
         assert_eq!(uniform.flags[1], 1);
     }
 
@@ -424,7 +459,7 @@ mod tests {
             ..RendererSettings::default()
         };
 
-        let uniform = PostFxUniform::from_settings(settings, true);
+        let uniform = PostFxUniform::from_settings(settings, true, 0.016);
 
         assert_eq!(uniform.flags, [1, 0, 1, 0]);
         assert_eq!(uniform.exposure[0], 0.18);

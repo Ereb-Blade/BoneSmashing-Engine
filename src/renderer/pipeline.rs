@@ -76,6 +76,7 @@ pub struct RenderPipelineBundle {
     pub bloom_blur_horizontal_pipeline: wgpu::RenderPipeline,
     pub bloom_blur_vertical_pipeline: wgpu::RenderPipeline,
     pub ssao_pipeline: wgpu::RenderPipeline,
+    pub ssao_blur_pipeline: wgpu::RenderPipeline,
     pub auto_exposure_pipeline: wgpu::RenderPipeline,
 }
 
@@ -658,6 +659,14 @@ impl RenderPipelineBundle {
             "fs_ssao",
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let ssao_blur_pipeline = create_post_fx_pipeline(
+            device,
+            &shader,
+            &postprocess_layout,
+            "SSAO depth-aware blur pipeline",
+            "fs_ssao_blur",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
         let auto_exposure_pipeline = create_post_fx_pipeline(
             device,
             &shader,
@@ -729,6 +738,7 @@ impl RenderPipelineBundle {
             bloom_blur_horizontal_pipeline,
             bloom_blur_vertical_pipeline,
             ssao_pipeline,
+            ssao_blur_pipeline,
             auto_exposure_pipeline,
         }
     }

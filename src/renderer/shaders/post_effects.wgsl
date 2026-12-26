@@ -6,6 +6,7 @@ struct PostFx {
     arguments: vec4<f32>, // x=bloom threshold, y=bloom intensity, z=SSAO radius, w=SSAO strength
     flags: vec4<u32>, // x=bloom enabled, y=SSAO enabled, z=auto exposure enabled
     exposure: vec4<f32>, // x=target luminance, y=adaptation speed, z=min exposure, w=max exposure
+    timing: vec4<f32>, // x=frame delta seconds
 };
 
 @group(3) @binding(4) var<uniform> post_fx: PostFx;
@@ -82,11 +83,15 @@ fn fs_ssao(input: PostProcessOut) -> @location(0) vec4<f32> {
         normal = -normal;
     }
 
+    let pixel = vec2<i32>(
+        i32(input.uv.x * f32(textureDimensions(t_post_depth).x)),
+        i32(input.uv.y * f32(textureDimensions(t_post_depth).y)),
+    );
     let noise = fract(
         52.9829189
             * fract(
                 dot(
-                    input.uv * vec2<f32>(textureDimensions(t_post_depth)),
+                    vec2<f32>(f32(pixel.x % 4), f32(pixel.y % 4)),
                     vec2<f32>(0.06711056, 0.00583715),
                 ),
             ),
@@ -151,6 +156,56 @@ fn fs_ssao(input: PostProcessOut) -> @location(0) vec4<f32> {
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 
+fn post_view_depth_at(uv: vec2<f32>) -> f32 {
+    let depth = post_depth_at(uv);
+    if depth >= 0.99999 {
+        return 0.0;
+    }
+    let world = post_world_from_depth(uv, depth);
+    return (camera.view_proj * vec4<f32>(world, 1.0)).w;
+}
+
+@fragment
+fn fs_ssao_blur(input: PostProcessOut) -> @location(0) vec4<f32> {
+    if post_fx.flags.y == 0u {
+        return vec4<f32>(1.0);
+    }
+    let dimensions = vec2<i32>(textureDimensions(t_post_ssao));
+    let center_pixel = vec2<i32>(
+        i32(input.uv.x * f32(dimensions.x)),
+        i32(input.uv.y * f32(dimensions.y)),
+    );
+    let center_depth = post_view_depth_at(input.uv);
+    var total = 0.0;
+    var weight_sum = 0.0;
+    for (var y = -2; y < 2; y = y + 1) {
+        for (var x = -2; x < 2; x = x + 1) {
+            let coordinate = clamp(
+                center_pixel + vec2<i32>(x, y),
+                vec2<i32>(0),
+                dimensions - vec2<i32>(1),
+            );
+            let sample_uv = (vec2<f32>(f32(coordinate.x), f32(coordinate.y)) + vec2<f32>(0.5))
+                / vec2<f32>(f32(dimensions.x), f32(dimensions.y));
+            let sample_depth = post_view_depth_at(sample_uv);
+            var weight = 1.0;
+            if center_depth > 0.0 && sample_depth > 0.0 {
+                let depth_difference = abs(sample_depth - center_depth);
+                let depth_scale = max(center_depth * 0.02, 0.01);
+                weight = exp(
+                    -(depth_difference * depth_difference) / (depth_scale * depth_scale),
+                );
+            } else if center_depth > 0.0 || sample_depth > 0.0 {
+                weight = 0.0;
+            }
+            total += textureLoad(t_post_ssao, coordinate, 0).r * weight;
+            weight_sum += weight;
+        }
+    }
+    let ao = total / max(weight_sum, 0.0001);
+    return vec4<f32>(ao, ao, ao, 1.0);
+}
+
 @fragment
 fn fs_auto_exposure(_input: PostProcessOut) -> @location(0) vec4<f32> {
     if post_fx.flags.z == 0u {
@@ -176,8 +231,9 @@ fn fs_auto_exposure(_input: PostProcessOut) -> @location(0) vec4<f32> {
     );
     var adapted = target_exposure;
     if previous > 0.0001 {
+        let blend = 1.0 - exp(-post_fx.timing.x * post_fx.exposure.y);
         adapted = exp2(
-            mix(log2(previous), log2(target_exposure), post_fx.exposure.y),
+            mix(log2(previous), log2(target_exposure), blend),
         );
     }
     return vec4<f32>(adapted, 0.0, 0.0, 1.0);

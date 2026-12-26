@@ -1,3 +1,4 @@
+use super::physics::{append_colliders, has_collider_component};
 use super::*;
 
 impl World {

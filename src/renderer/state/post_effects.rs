@@ -59,7 +59,7 @@ pub(super) struct PostFxBindGroups {
 }
 
 impl PostFxTargets {
-    pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let half_width = (width / 2).max(1);
         let half_height = (height / 2).max(1);
         let mut bloom_textures = Vec::with_capacity(BLOOM_MIP_COUNT);
@@ -92,6 +92,26 @@ impl PostFxTargets {
             create_post_effect_texture(device, "exposure history", 1, 1, HDR_FORMAT);
         let (exposure_b_texture, exposure_b_view) =
             create_post_effect_texture(device, "exposure result", 1, 1, HDR_FORMAT);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("initialize exposure textures"),
+        });
+        for view in [&exposure_a_view, &exposure_b_view] {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("initialize exposure texture"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        queue.submit(Some(encoder.finish()));
         Self {
             _bloom_textures: bloom_textures,
             bloom_views,
@@ -387,7 +407,9 @@ impl Renderer {
         }
 
         let ssao_active = self.settings.ssao_enabled;
-        if ssao_active && self.settings.msaa_samples > 1 {
+        let needs_depth_prepass =
+            self.settings.msaa_samples > 1 && (ssao_active || self.settings.temporal_upscaling);
+        if needs_depth_prepass {
             self.encode_ssao_depth_prepass(encoder);
         }
         self.ensure_post_fx_bind_groups();

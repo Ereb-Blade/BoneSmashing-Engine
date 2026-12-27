@@ -309,7 +309,7 @@ impl Renderer {
             config.height,
             HDR_FORMAT,
         );
-        let post_fx_targets = PostFxTargets::new(&device, config.width, config.height);
+        let post_fx_targets = PostFxTargets::new(&device, &queue, config.width, config.height);
         let post_fx_uniform = PostFxUniform::from_settings(settings, 0.0);
         let post_fx_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post effect uniform buffer"),
@@ -929,7 +929,7 @@ impl Renderer {
         self.hdr_output_view = targets.hdr_output_view;
         self._temporal_history_texture = targets.temporal_history_texture;
         self._temporal_history_view = targets.temporal_history_view;
-        self.post_fx_targets = PostFxTargets::new(&self.device, w, h);
+        self.post_fx_targets = PostFxTargets::new(&self.device, &self.queue, w, h);
         self.post_fx_bind_groups = None;
     }
 

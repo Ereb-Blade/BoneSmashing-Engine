@@ -193,15 +193,14 @@ fn fs_ssao(input: PostProcessOut) -> @location(0) vec4<f32> {
         normal = -normal;
     }
 
-    let pixel = vec2<i32>(
-        i32(input.uv.x * f32(textureDimensions(t_post_depth).x)),
-        i32(input.uv.y * f32(textureDimensions(t_post_depth).y)),
-    );
+    // Rotate the kernel per pixel instead of using a repeating screen tile:
+    // a tile can leave visible square cells after a finite blur kernel.
+    let pixel = input.uv * vec2<f32>(textureDimensions(t_post_depth));
     let noise = fract(
         52.9829189
             * fract(
                 dot(
-                    vec2<f32>(f32(pixel.x % 4), f32(pixel.y % 4)),
+                    pixel,
                     vec2<f32>(0.06711056, 0.00583715),
                 ),
             ),
@@ -217,21 +216,25 @@ fn fs_ssao(input: PostProcessOut) -> @location(0) vec4<f32> {
     let rotated_tangent = tangent * cos(angle) + bitangent * sin(angle);
     let rotated_bitangent = cross(normal, rotated_tangent);
 
-    let kernel = array<vec3<f32>, 8>(
-        vec3<f32>(0.064, 0.024, 0.10),
-        vec3<f32>(-0.12, 0.08, 0.15),
-        vec3<f32>(0.15, -0.10, 0.20),
-        vec3<f32>(-0.08, -0.18, 0.25),
-        vec3<f32>(0.27, 0.10, 0.28),
-        vec3<f32>(-0.30, 0.20, 0.35),
-        vec3<f32>(0.18, -0.32, 0.40),
-        vec3<f32>(-0.20, -0.12, 0.50),
+    let kernel = array<vec3<f32>, 12>(
+        vec3<f32>(0.098, 0.082, 0.020),
+        vec3<f32>(-0.151, 0.006, 0.035),
+        vec3<f32>(0.126, -0.125, 0.054),
+        vec3<f32>(-0.009, 0.203, 0.078),
+        vec3<f32>(-0.146, -0.175, 0.108),
+        vec3<f32>(0.248, 0.033, 0.143),
+        vec3<f32>(-0.221, 0.154, 0.184),
+        vec3<f32>(0.062, -0.276, 0.231),
+        vec3<f32>(0.143, 0.250, 0.283),
+        vec3<f32>(-0.271, -0.086, 0.342),
+        vec3<f32>(0.241, -0.112, 0.407),
+        vec3<f32>(-0.086, 0.207, 0.479),
     );
     let radius = post_fx.arguments.z;
     let center_w = (camera.view_proj * vec4<f32>(world, 1.0)).w;
     let bias = max(0.015, center_w * 0.0025);
     var occlusion = 0.0;
-    for (var index = 0; index < 8; index = index + 1) {
+    for (var index = 0; index < 12; index = index + 1) {
         let sample_view = view
             + (rotated_tangent * kernel[index].x
                 + rotated_bitangent * kernel[index].y
@@ -262,17 +265,8 @@ fn fs_ssao(input: PostProcessOut) -> @location(0) vec4<f32> {
         let blocked = select(0.0, 1.0, actual_w + bias < projected.w);
         occlusion += blocked * range_check;
     }
-    let ao = clamp(1.0 - (occlusion / 8.0) * post_fx.arguments.w, 0.0, 1.0);
+    let ao = clamp(1.0 - (occlusion / 12.0) * post_fx.arguments.w, 0.0, 1.0);
     return vec4<f32>(ao, ao, ao, 1.0);
-}
-
-fn post_view_depth_at(uv: vec2<f32>) -> f32 {
-    let depth = post_depth_at(uv);
-    if depth >= 0.99999 {
-        return 0.0;
-    }
-    let world = post_world_from_depth(uv, depth);
-    return (camera.view_proj * vec4<f32>(world, 1.0)).w;
 }
 
 @fragment
@@ -285,11 +279,15 @@ fn fs_ssao_blur(input: PostProcessOut) -> @location(0) vec4<f32> {
         i32(input.uv.x * f32(dimensions.x)),
         i32(input.uv.y * f32(dimensions.y)),
     );
-    let center_depth = post_view_depth_at(input.uv);
+    let center_raw_depth = post_depth_at(input.uv);
+    let center_is_sky = center_raw_depth >= 0.99999;
+    let center_world = post_world_from_depth(input.uv, center_raw_depth);
+    let center_distance = length(center_world - camera.view_pos.xyz);
+    let depth_scale = max(center_distance * 0.02, 0.01);
     var total = 0.0;
     var weight_sum = 0.0;
-    for (var y = -2; y < 2; y = y + 1) {
-        for (var x = -2; x < 2; x = x + 1) {
+    for (var y = -2; y <= 2; y = y + 1) {
+        for (var x = -2; x <= 2; x = x + 1) {
             let coordinate = clamp(
                 center_pixel + vec2<i32>(x, y),
                 vec2<i32>(0),
@@ -297,16 +295,19 @@ fn fs_ssao_blur(input: PostProcessOut) -> @location(0) vec4<f32> {
             );
             let sample_uv = (vec2<f32>(f32(coordinate.x), f32(coordinate.y)) + vec2<f32>(0.5))
                 / vec2<f32>(f32(dimensions.x), f32(dimensions.y));
-            let sample_depth = post_view_depth_at(sample_uv);
+            let sample_raw_depth = post_depth_at(sample_uv);
+            let sample_is_sky = sample_raw_depth >= 0.99999;
             var weight = 1.0;
-            if center_depth > 0.0 && sample_depth > 0.0 {
-                let depth_difference = abs(sample_depth - center_depth);
-                let depth_scale = max(center_depth * 0.02, 0.01);
-                weight = exp(
-                    -(depth_difference * depth_difference) / (depth_scale * depth_scale),
-                );
-            } else if center_depth > 0.0 || sample_depth > 0.0 {
+            if center_is_sky && sample_is_sky {
+                weight = 1.0;
+            } else if center_is_sky || sample_is_sky {
                 weight = 0.0;
+            } else {
+                let sample_world = post_world_from_depth(sample_uv, sample_raw_depth);
+                let world_difference = length(sample_world - center_world);
+                weight = exp(
+                    -(world_difference * world_difference) / (depth_scale * depth_scale),
+                );
             }
             total += textureLoad(t_post_ssao, coordinate, 0).r * weight;
             weight_sum += weight;

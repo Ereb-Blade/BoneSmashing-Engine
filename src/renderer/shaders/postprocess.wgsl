@@ -49,14 +49,33 @@ fn fs_postprocess(input: PostProcessOut) -> @location(0) vec4<f32> {
     // spatial post effects. Mixing raw history into AO/bloom would soften and
     // even brighten occluded pixels from neighbouring pixels.
     var hdr = current;
-    let history_valid = camera.view_pos.w > 0.5
-        && all(abs(camera.view_proj[0] - camera.previous_view_proj[0]) <= vec4<f32>(1e-5))
-        && all(abs(camera.view_proj[1] - camera.previous_view_proj[1]) <= vec4<f32>(1e-5))
-        && all(abs(camera.view_proj[2] - camera.previous_view_proj[2]) <= vec4<f32>(1e-5))
-        && all(abs(camera.view_proj[3] - camera.previous_view_proj[3]) <= vec4<f32>(1e-5));
-    if history_valid {
+    var history_available = camera.view_pos.w > 0.5;
+    var history_uv = input.uv;
+    if history_available {
+        let depth = post_depth_at(input.uv);
+        if depth >= 0.99999 {
+            history_available = false;
+        } else {
+            let world = post_world_from_depth(input.uv, depth);
+            let previous_clip = camera.previous_view_proj * vec4<f32>(world, 1.0);
+            if previous_clip.w <= 0.001 {
+                history_available = false;
+            } else {
+                let previous_uv = vec2<f32>(
+                    previous_clip.x / previous_clip.w * 0.5 + 0.5,
+                    0.5 - previous_clip.y / previous_clip.w * 0.5,
+                );
+                if any(previous_uv < vec2<f32>(0.0)) || any(previous_uv > vec2<f32>(1.0)) {
+                    history_available = false;
+                } else {
+                    history_uv = previous_uv;
+                }
+            }
+        }
+    }
+    if history_available {
         let history = sanitize_hdr_color(
-            textureSample(t_temporal_history, s_temporal_history, input.uv).rgb,
+            textureSampleLevel(t_temporal_history, s_temporal_history, history_uv, 0.0).rgb,
         );
         let texel = 1.0 / vec2<f32>(textureDimensions(t_postprocess));
         let left = sanitize_hdr_color(

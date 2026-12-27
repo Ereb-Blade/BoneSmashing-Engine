@@ -10,6 +10,7 @@ fn create_post_fx_pipeline(
     label: &'static str,
     entry_point: &'static str,
     format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -25,7 +26,7 @@ fn create_post_fx_pipeline(
             entry_point: Some(entry_point),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -72,11 +73,12 @@ pub struct RenderPipelineBundle {
     pub scene_color_bind_group_layout: wgpu::BindGroupLayout,
     pub postprocess_bind_group_layout: wgpu::BindGroupLayout,
     pub postprocess_pipeline: wgpu::RenderPipeline,
-    pub bloom_extract_pipeline: wgpu::RenderPipeline,
-    pub bloom_blur_horizontal_pipeline: wgpu::RenderPipeline,
-    pub bloom_blur_vertical_pipeline: wgpu::RenderPipeline,
+    pub bloom_prefilter_pipeline: wgpu::RenderPipeline,
+    pub bloom_downsample_pipeline: wgpu::RenderPipeline,
+    pub bloom_upsample_pipeline: wgpu::RenderPipeline,
     pub ssao_pipeline: wgpu::RenderPipeline,
     pub ssao_blur_pipeline: wgpu::RenderPipeline,
+    pub ssao_depth_pipeline: wgpu::RenderPipeline,
     pub auto_exposure_pipeline: wgpu::RenderPipeline,
 }
 
@@ -627,29 +629,43 @@ impl RenderPipelineBundle {
             multiview: None,
             cache: None,
         });
-        let bloom_extract_pipeline = create_post_fx_pipeline(
+        let bloom_prefilter_pipeline = create_post_fx_pipeline(
             device,
             &shader,
             &postprocess_layout,
-            "bloom extract pipeline",
-            "fs_bloom_extract",
+            "bloom prefilter pipeline",
+            "fs_bloom_prefilter",
             HDR_FORMAT,
+            None,
         );
-        let bloom_blur_horizontal_pipeline = create_post_fx_pipeline(
+        let bloom_downsample_pipeline = create_post_fx_pipeline(
             device,
             &shader,
             &postprocess_layout,
-            "bloom horizontal blur pipeline",
-            "fs_bloom_blur_horizontal",
+            "bloom downsample pipeline",
+            "fs_bloom_downsample",
             HDR_FORMAT,
+            None,
         );
-        let bloom_blur_vertical_pipeline = create_post_fx_pipeline(
+        let bloom_upsample_pipeline = create_post_fx_pipeline(
             device,
             &shader,
             &postprocess_layout,
-            "bloom vertical blur pipeline",
-            "fs_bloom_blur_vertical",
+            "bloom upsample pipeline",
+            "fs_bloom_upsample",
             HDR_FORMAT,
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
         );
         let ssao_pipeline = create_post_fx_pipeline(
             device,
@@ -658,6 +674,7 @@ impl RenderPipelineBundle {
             "SSAO pipeline",
             "fs_ssao",
             wgpu::TextureFormat::Rgba8Unorm,
+            None,
         );
         let ssao_blur_pipeline = create_post_fx_pipeline(
             device,
@@ -666,7 +683,9 @@ impl RenderPipelineBundle {
             "SSAO depth-aware blur pipeline",
             "fs_ssao_blur",
             wgpu::TextureFormat::Rgba8Unorm,
+            None,
         );
+        let ssao_depth_pipeline = Self::create_ssao_depth_pipeline(device, &shader, &layout);
         let auto_exposure_pipeline = create_post_fx_pipeline(
             device,
             &shader,
@@ -674,6 +693,7 @@ impl RenderPipelineBundle {
             "auto exposure pipeline",
             "fs_auto_exposure",
             HDR_FORMAT,
+            None,
         );
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow pipeline"),
@@ -734,13 +754,55 @@ impl RenderPipelineBundle {
             scene_color_bind_group_layout,
             postprocess_bind_group_layout,
             postprocess_pipeline,
-            bloom_extract_pipeline,
-            bloom_blur_horizontal_pipeline,
-            bloom_blur_vertical_pipeline,
+            bloom_prefilter_pipeline,
+            bloom_downsample_pipeline,
+            bloom_upsample_pipeline,
             ssao_pipeline,
             ssao_blur_pipeline,
+            ssao_depth_pipeline,
             auto_exposure_pipeline,
         }
+    }
+
+    fn create_ssao_depth_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+    ) -> wgpu::RenderPipeline {
+        use crate::renderer::batching::InstanceRaw;
+        use crate::renderer::mesh::TangentVertex;
+
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("SSAO depth prepass pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[
+                    Vertex::layout(),
+                    InstanceRaw::layout(),
+                    crate::renderer::mesh::SkinVertex::layout(),
+                    TangentVertex::layout(),
+                    UvSetsVertex::layout(),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
     }
 
     pub fn create_multisample_pipelines(

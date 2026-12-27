@@ -7,6 +7,7 @@ struct PostFx {
     flags: vec4<u32>, // x=bloom enabled, y=SSAO enabled, z=auto exposure enabled
     exposure: vec4<f32>, // x=target luminance, y=adaptation speed, z=min exposure, w=max exposure
     timing: vec4<f32>, // x=frame delta seconds
+    bloom: vec4<f32>, // x=soft-knee width
 };
 
 @group(3) @binding(4) var<uniform> post_fx: PostFx;
@@ -18,34 +19,143 @@ struct PostFx {
 @group(3) @binding(10) var t_post_depth: texture_depth_2d;
 
 @fragment
-fn fs_bloom_extract(input: PostProcessOut) -> @location(0) vec4<f32> {
-    let color = sanitize_hdr_color(textureSample(t_post_scene, s_post_fx, input.uv).rgb);
-    let brightness = max(color.r, max(color.g, color.b));
-    let contribution =
-        max(brightness - post_fx.arguments.x, 0.0) / max(brightness, 0.0001);
+fn fs_bloom_prefilter(input: PostProcessOut) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    let texel = 1.0 / vec2<f32>(textureDimensions(t_post_scene));
+    let a = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(-2.0, 2.0) * texel).rgb,
+    );
+    let b = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(0.0, 2.0) * texel).rgb,
+    );
+    let c = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(2.0, 2.0) * texel).rgb,
+    );
+    let d = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(-2.0, 0.0) * texel).rgb,
+    );
+    let e = sanitize_hdr_color(textureSample(t_post_scene, s_post_fx, uv).rgb);
+    let f = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(2.0, 0.0) * texel).rgb,
+    );
+    let g = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(-2.0, -2.0) * texel).rgb,
+    );
+    let h = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(0.0, -2.0) * texel).rgb,
+    );
+    let i = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(2.0, -2.0) * texel).rgb,
+    );
+    let j = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(-1.0, 1.0) * texel).rgb,
+    );
+    let k = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(1.0, 1.0) * texel).rgb,
+    );
+    let l = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(-1.0, -1.0) * texel).rgb,
+    );
+    let m = sanitize_hdr_color(
+        textureSample(t_post_scene, s_post_fx, uv + vec2<f32>(1.0, -1.0) * texel).rgb,
+    );
+    var color = e * 0.125
+        + (a + c + g + i) * 0.03125
+        + (b + d + f + h) * 0.0625
+        + (j + k + l + m) * 0.125;
+    // Clamp fireflies before thresholding so a single HDR pixel cannot
+    // dominate a whole blurred mip level.
+    color = min(color, vec3<f32>(64.0));
+    let brightness = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let threshold = post_fx.arguments.x;
+    let knee = max(post_fx.bloom.x, 0.0001);
+    let soft = clamp(brightness - threshold + knee, 0.0, 2.0 * knee);
+    let soft_value = soft * soft / (4.0 * knee);
+    let contribution = max(soft_value, brightness - threshold) / max(brightness, 0.0001);
     return vec4<f32>(color * contribution, 1.0);
 }
 
-fn bloom_blur(input: PostProcessOut, direction: vec2<f32>) -> vec4<f32> {
-    let texel = direction / vec2<f32>(textureDimensions(t_post_bloom));
-    let weights = array<f32, 5>(0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
-    var color = textureSample(t_post_bloom, s_post_fx, input.uv).rgb * weights[0];
-    for (var index = 1; index < 5; index = index + 1) {
-        let offset = texel * f32(index);
-        color += textureSample(t_post_bloom, s_post_fx, input.uv + offset).rgb * weights[index];
-        color += textureSample(t_post_bloom, s_post_fx, input.uv - offset).rgb * weights[index];
-    }
+@fragment
+fn fs_bloom_downsample(input: PostProcessOut) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    let texel = 1.0 / vec2<f32>(textureDimensions(t_post_bloom));
+    let a = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(-2.0, 2.0) * texel).rgb,
+    );
+    let b = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(0.0, 2.0) * texel).rgb,
+    );
+    let c = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(2.0, 2.0) * texel).rgb,
+    );
+    let d = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(-2.0, 0.0) * texel).rgb,
+    );
+    let e = sanitize_hdr_color(textureSample(t_post_bloom, s_post_fx, uv).rgb);
+    let f = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(2.0, 0.0) * texel).rgb,
+    );
+    let g = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(-2.0, -2.0) * texel).rgb,
+    );
+    let h = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(0.0, -2.0) * texel).rgb,
+    );
+    let i = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(2.0, -2.0) * texel).rgb,
+    );
+    let j = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(-1.0, 1.0) * texel).rgb,
+    );
+    let k = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(1.0, 1.0) * texel).rgb,
+    );
+    let l = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(-1.0, -1.0) * texel).rgb,
+    );
+    let m = sanitize_hdr_color(
+        textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(1.0, -1.0) * texel).rgb,
+    );
+    let color = e * 0.125
+        + (a + c + g + i) * 0.03125
+        + (b + d + f + h) * 0.0625
+        + (j + k + l + m) * 0.125;
     return vec4<f32>(color, 1.0);
 }
 
 @fragment
-fn fs_bloom_blur_horizontal(input: PostProcessOut) -> @location(0) vec4<f32> {
-    return bloom_blur(input, vec2<f32>(1.0, 0.0));
-}
-
-@fragment
-fn fs_bloom_blur_vertical(input: PostProcessOut) -> @location(0) vec4<f32> {
-    return bloom_blur(input, vec2<f32>(0.0, 1.0));
+fn fs_bloom_upsample(input: PostProcessOut) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    let texel = 1.0 / vec2<f32>(textureDimensions(t_post_bloom));
+    let center = textureSample(t_post_bloom, s_post_fx, uv).rgb;
+    let left = textureSample(t_post_bloom, s_post_fx, uv - vec2<f32>(texel.x, 0.0)).rgb;
+    let right = textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(texel.x, 0.0)).rgb;
+    let top = textureSample(t_post_bloom, s_post_fx, uv - vec2<f32>(0.0, texel.y)).rgb;
+    let bottom = textureSample(t_post_bloom, s_post_fx, uv + vec2<f32>(0.0, texel.y)).rgb;
+    let top_left = textureSample(
+        t_post_bloom,
+        s_post_fx,
+        uv + vec2<f32>(-texel.x, -texel.y),
+    ).rgb;
+    let top_right = textureSample(
+        t_post_bloom,
+        s_post_fx,
+        uv + vec2<f32>(texel.x, -texel.y),
+    ).rgb;
+    let bottom_left = textureSample(
+        t_post_bloom,
+        s_post_fx,
+        uv + vec2<f32>(-texel.x, texel.y),
+    ).rgb;
+    let bottom_right = textureSample(
+        t_post_bloom,
+        s_post_fx,
+        uv + vec2<f32>(texel.x, texel.y),
+    ).rgb;
+    let color = center * 4.0
+        + (left + right + top + bottom) * 2.0
+        + (top_left + top_right + bottom_left + bottom_right);
+    return vec4<f32>(color / 16.0, 1.0);
 }
 
 fn post_depth_at(uv: vec2<f32>) -> f32 {

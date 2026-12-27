@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const BLOOM_MIP_COUNT: usize = 5;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct PostFxUniform {
@@ -7,14 +9,11 @@ pub(super) struct PostFxUniform {
     pub(super) flags: [u32; 4],
     pub(super) exposure: [f32; 4],
     pub(super) timing: [f32; 4],
+    pub(super) bloom: [f32; 4],
 }
 
 impl PostFxUniform {
-    pub(super) fn from_settings(
-        settings: RendererSettings,
-        ssao_available: bool,
-        delta_seconds: f32,
-    ) -> Self {
+    pub(super) fn from_settings(settings: RendererSettings, delta_seconds: f32) -> Self {
         Self {
             arguments: [
                 settings.bloom_threshold,
@@ -24,80 +23,112 @@ impl PostFxUniform {
             ],
             flags: [
                 u32::from(settings.bloom_enabled),
-                u32::from(settings.ssao_enabled && ssao_available),
+                u32::from(settings.ssao_enabled),
                 u32::from(settings.auto_exposure_enabled),
                 0,
             ],
             exposure: [0.18, 5.0, 0.25, 8.0],
             timing: [delta_seconds.clamp(0.0, 0.1), 0.0, 0.0, 0.0],
+            bloom: [settings.bloom_knee, 0.0, 0.0, 0.0],
         }
     }
 }
 
 pub(super) struct PostFxTargets {
-    _bloom_a_texture: wgpu::Texture,
-    pub(super) bloom_a_view: wgpu::TextureView,
-    _bloom_b_texture: wgpu::Texture,
-    pub(super) bloom_b_view: wgpu::TextureView,
+    _bloom_textures: Vec<wgpu::Texture>,
+    pub(super) bloom_views: Vec<wgpu::TextureView>,
     _ssao_texture: wgpu::Texture,
     pub(super) ssao_view: wgpu::TextureView,
     _ssao_blur_texture: wgpu::Texture,
     pub(super) ssao_blur_view: wgpu::TextureView,
+    _ssao_depth_texture: wgpu::Texture,
+    pub(super) ssao_depth_view: wgpu::TextureView,
     _exposure_textures: [wgpu::Texture; 2],
     pub(super) exposure_views: [wgpu::TextureView; 2],
     pub(super) exposure_index: usize,
 }
 
+pub(super) struct PostFxBindGroups {
+    pub(super) ssao: wgpu::BindGroup,
+    pub(super) ssao_blur: wgpu::BindGroup,
+    pub(super) bloom_prefilter: wgpu::BindGroup,
+    pub(super) bloom_downsample: Vec<wgpu::BindGroup>,
+    pub(super) bloom_upsample: Vec<wgpu::BindGroup>,
+    pub(super) auto_exposure: [wgpu::BindGroup; 2],
+    pub(super) final_composite: [wgpu::BindGroup; 2],
+}
+
 impl PostFxTargets {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let bloom_width = (width / 2).max(1);
-        let bloom_height = (height / 2).max(1);
-        let (bloom_a_texture, bloom_a_view) = create_post_effect_texture(
-            device,
-            "bloom extract and vertical blur",
-            bloom_width,
-            bloom_height,
-            HDR_FORMAT,
-        );
-        let (bloom_b_texture, bloom_b_view) = create_post_effect_texture(
-            device,
-            "bloom horizontal blur",
-            bloom_width,
-            bloom_height,
-            HDR_FORMAT,
-        );
+        let half_width = (width / 2).max(1);
+        let half_height = (height / 2).max(1);
+        let mut bloom_textures = Vec::with_capacity(BLOOM_MIP_COUNT);
+        let mut bloom_views = Vec::with_capacity(BLOOM_MIP_COUNT);
+        for index in 0..BLOOM_MIP_COUNT {
+            let mip_width = (width >> (index + 1)).max(1);
+            let mip_height = (height >> (index + 1)).max(1);
+            let (texture, view) =
+                create_post_effect_texture(device, "bloom mip", mip_width, mip_height, HDR_FORMAT);
+            bloom_textures.push(texture);
+            bloom_views.push(view);
+        }
         let (ssao_texture, ssao_view) = create_post_effect_texture(
             device,
             "screen-space ambient occlusion",
-            bloom_width,
-            bloom_height,
+            half_width,
+            half_height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let (ssao_blur_texture, ssao_blur_view) = create_post_effect_texture(
             device,
             "filtered screen-space ambient occlusion",
-            bloom_width,
-            bloom_height,
+            half_width,
+            half_height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let (ssao_depth_texture, ssao_depth_view) =
+            create_ssao_depth_texture(device, width, height);
         let (exposure_a_texture, exposure_a_view) =
             create_post_effect_texture(device, "exposure history", 1, 1, HDR_FORMAT);
         let (exposure_b_texture, exposure_b_view) =
             create_post_effect_texture(device, "exposure result", 1, 1, HDR_FORMAT);
         Self {
-            _bloom_a_texture: bloom_a_texture,
-            bloom_a_view,
-            _bloom_b_texture: bloom_b_texture,
-            bloom_b_view,
+            _bloom_textures: bloom_textures,
+            bloom_views,
             _ssao_texture: ssao_texture,
             ssao_view,
             _ssao_blur_texture: ssao_blur_texture,
             ssao_blur_view,
+            _ssao_depth_texture: ssao_depth_texture,
+            ssao_depth_view,
             _exposure_textures: [exposure_a_texture, exposure_b_texture],
             exposure_views: [exposure_a_view, exposure_b_view],
             exposure_index: 0,
         }
     }
+}
+
+fn create_ssao_depth_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSAO single-sample scene depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 fn create_post_effect_texture(
@@ -199,13 +230,111 @@ impl Renderer {
         })
     }
 
-    fn depth_for_post_fx(&self) -> &wgpu::TextureView {
-        if self.settings.msaa_samples == 1 {
+    fn build_post_fx_bind_groups(&self) -> PostFxBindGroups {
+        let scene = &self.hdr_output_view;
+        let bloom = &self.post_fx_targets.bloom_views;
+        let ssao_blur_view = &self.post_fx_targets.ssao_blur_view;
+        let exposure = &self.post_fx_targets.exposure_views;
+        let depth = if self.settings.msaa_samples == 1 {
             &self.depth_view
         } else {
-            // The final composite only needs a valid non-multisampled depth
-            // binding (SSAO is skipped while MSAA is enabled).
-            &self.shadow_view
+            &self.post_fx_targets.ssao_depth_view
+        };
+        let ssao = self.post_fx_bind_group(scene, &bloom[0], ssao_blur_view, &exposure[0], depth);
+        let ssao_blur_group = self.post_fx_bind_group(
+            scene,
+            &bloom[0],
+            &self.post_fx_targets.ssao_view,
+            &exposure[0],
+            depth,
+        );
+        let bloom_prefilter =
+            self.post_fx_bind_group(scene, &bloom[1], ssao_blur_view, &exposure[0], depth);
+        let bloom_downsample = (1..BLOOM_MIP_COUNT)
+            .map(|index| {
+                self.post_fx_bind_group(
+                    scene,
+                    &bloom[index - 1],
+                    ssao_blur_view,
+                    &exposure[0],
+                    depth,
+                )
+            })
+            .collect();
+        let bloom_upsample = (0..BLOOM_MIP_COUNT - 1)
+            .map(|index| {
+                self.post_fx_bind_group(
+                    scene,
+                    &bloom[index + 1],
+                    ssao_blur_view,
+                    &exposure[0],
+                    depth,
+                )
+            })
+            .collect();
+        let auto_exposure = std::array::from_fn(|index| {
+            self.post_fx_bind_group(scene, &bloom[0], ssao_blur_view, &exposure[index], depth)
+        });
+        let final_composite = std::array::from_fn(|index| {
+            self.post_fx_bind_group(scene, &bloom[0], ssao_blur_view, &exposure[index], depth)
+        });
+        PostFxBindGroups {
+            ssao,
+            ssao_blur: ssao_blur_group,
+            bloom_prefilter,
+            bloom_downsample,
+            bloom_upsample,
+            auto_exposure,
+            final_composite,
+        }
+    }
+
+    fn ensure_post_fx_bind_groups(&mut self) {
+        if self.post_fx_bind_groups.is_none() {
+            let groups = self.build_post_fx_bind_groups();
+            self.post_fx_bind_groups = Some(groups);
+        }
+    }
+
+    fn encode_ssao_depth_prepass(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("SSAO depth prepass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.post_fx_targets.ssao_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.ssao_depth_pipeline);
+        pass.set_bind_group(0, &self.shared_bind_group, &[]);
+        pass.set_bind_group(2, &self.environment_bind_group, &[]);
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        for (mesh_id, material_id, range, transparent, lod) in &self.draw_batches {
+            if *transparent {
+                continue;
+            }
+            let (Some(mesh), Some(material)) = (
+                self.meshes.get(mesh_id.0),
+                self.materials.get(material_id.0),
+            ) else {
+                continue;
+            };
+            pass.set_bind_group(1, &material.bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(2, mesh.skin_buffer.slice(..));
+            pass.set_vertex_buffer(3, mesh.tangent_buffer.slice(..));
+            pass.set_vertex_buffer(4, mesh.uv_sets_buffer.slice(..));
+            pass.set_index_buffer(
+                mesh.lod_index_buffer(*lod).slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..mesh.lod_index_count(*lod), 0, range.clone());
         }
     }
 
@@ -219,6 +348,7 @@ impl Renderer {
         texture: &wgpu::BindGroup,
         environment: &wgpu::BindGroup,
         scene_color: &wgpu::BindGroup,
+        preserve_target: bool,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -226,7 +356,11 @@ impl Renderer {
                 view: target,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: if preserve_target {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -252,24 +386,27 @@ impl Renderer {
             profiler.write_timestamp(encoder, GPU_TIMESTAMP_POSTPROCESS_START);
         }
 
-        let ssao_active = self.settings.ssao_enabled && self.settings.msaa_samples == 1;
+        let ssao_active = self.settings.ssao_enabled;
+        if ssao_active && self.settings.msaa_samples > 1 {
+            self.encode_ssao_depth_prepass(encoder);
+        }
+        self.ensure_post_fx_bind_groups();
+        let groups = self
+            .post_fx_bind_groups
+            .as_ref()
+            .expect("post effect bind groups were just ensured");
+
+        let previous_exposure_index = self.post_fx_targets.exposure_index;
+        let final_exposure_index = if self.settings.auto_exposure_enabled {
+            1 - previous_exposure_index
+        } else {
+            previous_exposure_index
+        };
         let shared = &self.shared_bind_group;
         let texture = &self.materials[0].bind_group;
         let environment = &self.environment_bind_group;
-        let depth = if ssao_active {
-            &self.depth_view
-        } else {
-            &self.shadow_view
-        };
 
         if ssao_active {
-            let bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_a_view,
-                &self.post_fx_targets.bloom_b_view,
-                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-                depth,
-            );
             Self::encode_fullscreen_pass(
                 encoder,
                 "SSAO pass",
@@ -278,14 +415,8 @@ impl Renderer {
                 shared,
                 texture,
                 environment,
-                &bind_group,
-            );
-            let blur_bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_a_view,
-                &self.post_fx_targets.ssao_view,
-                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-                depth,
+                &groups.ssao,
+                false,
             );
             Self::encode_fullscreen_pass(
                 encoder,
@@ -295,96 +426,65 @@ impl Renderer {
                 shared,
                 texture,
                 environment,
-                &blur_bind_group,
+                &groups.ssao_blur,
+                false,
             );
         }
 
         if self.settings.bloom_enabled {
-            let extract_bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_b_view,
-                &self.post_fx_targets.ssao_view,
-                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-                depth,
-            );
             Self::encode_fullscreen_pass(
                 encoder,
-                "bloom extract pass",
-                &self.bloom_extract_pipeline,
-                &self.post_fx_targets.bloom_a_view,
+                "bloom prefilter pass",
+                &self.bloom_prefilter_pipeline,
+                &self.post_fx_targets.bloom_views[0],
                 shared,
                 texture,
                 environment,
-                &extract_bind_group,
+                &groups.bloom_prefilter,
+                false,
             );
-
-            let horizontal_bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_a_view,
-                &self.post_fx_targets.ssao_view,
-                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-                depth,
-            );
-            Self::encode_fullscreen_pass(
-                encoder,
-                "bloom horizontal blur pass",
-                &self.bloom_blur_horizontal_pipeline,
-                &self.post_fx_targets.bloom_b_view,
-                shared,
-                texture,
-                environment,
-                &horizontal_bind_group,
-            );
-
-            let vertical_bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_b_view,
-                &self.post_fx_targets.ssao_view,
-                &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-                depth,
-            );
-            Self::encode_fullscreen_pass(
-                encoder,
-                "bloom vertical blur pass",
-                &self.bloom_blur_vertical_pipeline,
-                &self.post_fx_targets.bloom_a_view,
-                shared,
-                texture,
-                environment,
-                &vertical_bind_group,
-            );
+            for index in 1..BLOOM_MIP_COUNT {
+                Self::encode_fullscreen_pass(
+                    encoder,
+                    "bloom downsample pass",
+                    &self.bloom_downsample_pipeline,
+                    &self.post_fx_targets.bloom_views[index],
+                    shared,
+                    texture,
+                    environment,
+                    &groups.bloom_downsample[index - 1],
+                    false,
+                );
+            }
+            for index in (0..BLOOM_MIP_COUNT - 1).rev() {
+                Self::encode_fullscreen_pass(
+                    encoder,
+                    "bloom upsample pass",
+                    &self.bloom_upsample_pipeline,
+                    &self.post_fx_targets.bloom_views[index],
+                    shared,
+                    texture,
+                    environment,
+                    &groups.bloom_upsample[index],
+                    true,
+                );
+            }
         }
 
         if self.settings.auto_exposure_enabled {
-            let previous_index = self.post_fx_targets.exposure_index;
-            let next_index = 1 - previous_index;
-            let exposure_bind_group = self.post_fx_bind_group(
-                &self.hdr_output_view,
-                &self.post_fx_targets.bloom_a_view,
-                &self.post_fx_targets.ssao_view,
-                &self.post_fx_targets.exposure_views[previous_index],
-                depth,
-            );
             Self::encode_fullscreen_pass(
                 encoder,
                 "auto exposure pass",
                 &self.auto_exposure_pipeline,
-                &self.post_fx_targets.exposure_views[next_index],
+                &self.post_fx_targets.exposure_views[final_exposure_index],
                 shared,
                 texture,
                 environment,
-                &exposure_bind_group,
+                &groups.auto_exposure[previous_exposure_index],
+                false,
             );
-            self.post_fx_targets.exposure_index = next_index;
         }
 
-        let final_bind_group = self.post_fx_bind_group(
-            &self.hdr_output_view,
-            &self.post_fx_targets.bloom_a_view,
-            &self.post_fx_targets.ssao_blur_view,
-            &self.post_fx_targets.exposure_views[self.post_fx_targets.exposure_index],
-            self.depth_for_post_fx(),
-        );
         Self::encode_fullscreen_pass(
             encoder,
             "HDR tone mapping pass",
@@ -393,7 +493,8 @@ impl Renderer {
             shared,
             texture,
             environment,
-            &final_bind_group,
+            &groups.final_composite[final_exposure_index],
+            false,
         );
 
         if self.settings.temporal_upscaling {
@@ -420,6 +521,7 @@ impl Renderer {
         if capture_gpu_frame && let Some(profiler) = self.gpu_timestamp_profiler.as_ref() {
             profiler.write_timestamp(encoder, GPU_TIMESTAMP_POSTPROCESS_END);
         }
+        self.post_fx_targets.exposure_index = final_exposure_index;
     }
 }
 
@@ -428,7 +530,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn post_fx_uniform_maps_settings_and_disables_ssao_without_single_sample_depth() {
+    fn post_fx_uniform_maps_effect_settings() {
         let settings = RendererSettings {
             bloom_enabled: false,
             bloom_threshold: 1.5,
@@ -437,17 +539,16 @@ mod tests {
             ssao_radius: 1.25,
             ssao_strength: 0.5,
             auto_exposure_enabled: false,
+            bloom_knee: 0.35,
             ..RendererSettings::default()
         };
 
-        let uniform = PostFxUniform::from_settings(settings, false, 0.016);
+        let uniform = PostFxUniform::from_settings(settings, 0.016);
 
         assert_eq!(uniform.arguments, [1.5, 0.25, 1.25, 0.5]);
-        assert_eq!(uniform.flags, [0, 0, 0, 0]);
+        assert_eq!(uniform.flags, [0, 1, 0, 0]);
         assert_eq!(uniform.timing[0], 0.016);
-
-        let uniform = PostFxUniform::from_settings(settings, true, 0.016);
-        assert_eq!(uniform.flags[1], 1);
+        assert_eq!(uniform.bloom[0], 0.35);
     }
 
     #[test]
@@ -459,7 +560,7 @@ mod tests {
             ..RendererSettings::default()
         };
 
-        let uniform = PostFxUniform::from_settings(settings, true, 0.016);
+        let uniform = PostFxUniform::from_settings(settings, 0.016);
 
         assert_eq!(uniform.flags, [1, 0, 1, 0]);
         assert_eq!(uniform.exposure[0], 0.18);

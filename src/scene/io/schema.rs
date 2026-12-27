@@ -195,6 +195,8 @@ pub struct SceneRendererSettings {
     pub bloom_intensity: f32,
     #[serde(default = "default_bloom_threshold")]
     pub bloom_threshold: f32,
+    #[serde(default = "default_bloom_knee")]
+    pub bloom_knee: f32,
     #[serde(default = "default_ssao_enabled")]
     pub ssao_enabled: bool,
     #[serde(default = "default_ssao_radius")]
@@ -231,6 +233,10 @@ fn default_bloom_intensity() -> f32 {
 
 fn default_bloom_threshold() -> f32 {
     RendererSettings::default().bloom_threshold
+}
+
+fn default_bloom_knee() -> f32 {
+    RendererSettings::default().bloom_knee
 }
 
 fn default_ssao_enabled() -> bool {
@@ -283,6 +289,7 @@ impl From<RendererSettings> for SceneRendererSettings {
             bloom_enabled: settings.bloom_enabled,
             bloom_intensity: settings.bloom_intensity,
             bloom_threshold: settings.bloom_threshold,
+            bloom_knee: settings.bloom_knee,
             ssao_enabled: settings.ssao_enabled,
             ssao_radius: settings.ssao_radius,
             ssao_strength: settings.ssao_strength,
@@ -312,6 +319,7 @@ impl From<SceneRendererSettings> for RendererSettings {
             bloom_enabled: settings.bloom_enabled,
             bloom_intensity: settings.bloom_intensity,
             bloom_threshold: settings.bloom_threshold,
+            bloom_knee: settings.bloom_knee,
             ssao_enabled: settings.ssao_enabled,
             ssao_radius: settings.ssao_radius,
             ssao_strength: settings.ssao_strength,
@@ -339,6 +347,7 @@ impl SceneRendererSettings {
             self.render_scale,
             self.bloom_intensity,
             self.bloom_threshold,
+            self.bloom_knee,
             self.ssao_radius,
             self.ssao_strength,
         ]
@@ -356,6 +365,7 @@ impl SceneRendererSettings {
             && [1, 2, 4, 8].contains(&self.msaa_samples)
             && (0.0..=2.0).contains(&self.bloom_intensity)
             && (0.0..=20.0).contains(&self.bloom_threshold)
+            && (0.0..=2.0).contains(&self.bloom_knee)
             && (0.05..=5.0).contains(&self.ssao_radius)
             && (0.0..=2.0).contains(&self.ssao_strength)
     }

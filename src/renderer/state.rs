@@ -62,7 +62,7 @@ pub(crate) use assets::{GpuAssetStager, StagedGpuBatch};
 use lighting::rectangle_union_area;
 pub use lighting::{LightUniform, LocalLightUniform};
 use lighting::{build_light_uniform, estimated_screen_coverage_percent};
-use post_effects::{PostFxTargets, PostFxUniform, create_post_fx_sampler};
+use post_effects::{PostFxBindGroups, PostFxTargets, PostFxUniform, create_post_fx_sampler};
 
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
 const INITIAL_SKIN_MATRIX_CAPACITY: usize = 256;
@@ -96,16 +96,18 @@ pub struct Renderer {
     skybox_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     postprocess_pipeline: wgpu::RenderPipeline,
-    bloom_extract_pipeline: wgpu::RenderPipeline,
-    bloom_blur_horizontal_pipeline: wgpu::RenderPipeline,
-    bloom_blur_vertical_pipeline: wgpu::RenderPipeline,
+    bloom_prefilter_pipeline: wgpu::RenderPipeline,
+    bloom_downsample_pipeline: wgpu::RenderPipeline,
+    bloom_upsample_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     ssao_blur_pipeline: wgpu::RenderPipeline,
+    ssao_depth_pipeline: wgpu::RenderPipeline,
     auto_exposure_pipeline: wgpu::RenderPipeline,
     postprocess_bind_group_layout: wgpu::BindGroupLayout,
     post_fx_targets: PostFxTargets,
     post_fx_uniform_buffer: wgpu::Buffer,
     post_fx_sampler: wgpu::Sampler,
+    post_fx_bind_groups: Option<PostFxBindGroups>,
     last_post_fx_instant: Instant,
     pipeline_layout: wgpu::PipelineLayout,
     glass_pipeline_layout: wgpu::PipelineLayout,
@@ -308,7 +310,7 @@ impl Renderer {
             HDR_FORMAT,
         );
         let post_fx_targets = PostFxTargets::new(&device, config.width, config.height);
-        let post_fx_uniform = PostFxUniform::from_settings(settings, true, 0.0);
+        let post_fx_uniform = PostFxUniform::from_settings(settings, 0.0);
         let post_fx_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post effect uniform buffer"),
             contents: bytemuck::bytes_of(&post_fx_uniform),
@@ -556,16 +558,18 @@ impl Renderer {
             glass_pipeline_layout: pipeline_bundle.glass_pipeline_layout,
             shadow_pipeline: pipeline_bundle.shadow_pipeline,
             postprocess_pipeline: pipeline_bundle.postprocess_pipeline,
-            bloom_extract_pipeline: pipeline_bundle.bloom_extract_pipeline,
-            bloom_blur_horizontal_pipeline: pipeline_bundle.bloom_blur_horizontal_pipeline,
-            bloom_blur_vertical_pipeline: pipeline_bundle.bloom_blur_vertical_pipeline,
+            bloom_prefilter_pipeline: pipeline_bundle.bloom_prefilter_pipeline,
+            bloom_downsample_pipeline: pipeline_bundle.bloom_downsample_pipeline,
+            bloom_upsample_pipeline: pipeline_bundle.bloom_upsample_pipeline,
             ssao_pipeline: pipeline_bundle.ssao_pipeline,
             ssao_blur_pipeline: pipeline_bundle.ssao_blur_pipeline,
+            ssao_depth_pipeline: pipeline_bundle.ssao_depth_pipeline,
             auto_exposure_pipeline: pipeline_bundle.auto_exposure_pipeline,
             postprocess_bind_group_layout: pipeline_bundle.postprocess_bind_group_layout,
             post_fx_targets,
             post_fx_uniform_buffer,
             post_fx_sampler,
+            post_fx_bind_groups: None,
             last_post_fx_instant: Instant::now(),
             texture_bind_group_layout: pipeline_bundle.texture_bind_group_layout,
             shared_bind_group_layout: pipeline_bundle.shared_bind_group_layout,
@@ -926,9 +930,11 @@ impl Renderer {
         self._temporal_history_texture = targets.temporal_history_texture;
         self._temporal_history_view = targets.temporal_history_view;
         self.post_fx_targets = PostFxTargets::new(&self.device, w, h);
+        self.post_fx_bind_groups = None;
     }
 
     fn resize_msaa_targets(&mut self, w: u32, h: u32) {
+        self.post_fx_bind_groups = None;
         self.depth_view = create_depth_view(&self.device, w, h, self.settings.msaa_samples);
         self.msaa_view =
             create_msaa_color_view(&self.device, w, h, HDR_FORMAT, self.settings.msaa_samples);

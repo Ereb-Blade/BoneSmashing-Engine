@@ -25,11 +25,8 @@ impl Renderer {
         let now = Instant::now();
         let delta_seconds = now.duration_since(self.last_post_fx_instant).as_secs_f32();
         self.last_post_fx_instant = now;
-        let post_fx_uniform = post_effects::PostFxUniform::from_settings(
-            self.settings,
-            self.settings.msaa_samples == 1,
-            delta_seconds,
-        );
+        let post_fx_uniform =
+            post_effects::PostFxUniform::from_settings(self.settings, delta_seconds);
         self.queue.write_buffer(
             &self.post_fx_uniform_buffer,
             0,

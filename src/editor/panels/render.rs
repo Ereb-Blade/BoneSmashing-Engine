@@ -193,6 +193,10 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             settings.bloom_enabled,
             egui::Slider::new(&mut settings.bloom_threshold, 0.0..=10.0).text("Bloom threshold"),
         );
+        ui.add_enabled(
+            settings.bloom_enabled,
+            egui::Slider::new(&mut settings.bloom_knee, 0.0..=1.0).text("Bloom knee"),
+        );
         ui.checkbox(&mut settings.ssao_enabled, "SSAO");
         ui.add_enabled(
             settings.ssao_enabled,
@@ -204,9 +208,6 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             settings.ssao_enabled,
             egui::Slider::new(&mut settings.ssao_strength, 0.0..=1.0).text("SSAO strength"),
         );
-        if settings.ssao_enabled && settings.msaa_samples > 1 {
-            ui.small("SSAO is skipped while MSAA is enabled");
-        }
         ui.checkbox(&mut settings.auto_exposure_enabled, "Auto exposure");
         ui.checkbox(&mut settings.shadows_enabled, "Directional shadows");
         egui::ComboBox::from_label("Shadow filtering")
@@ -269,6 +270,7 @@ pub(in crate::editor) fn draw_render_panel(panel: RenderPanelContext<'_>) -> Ren
             settings.bloom_enabled = defaults.bloom_enabled;
             settings.bloom_intensity = defaults.bloom_intensity;
             settings.bloom_threshold = defaults.bloom_threshold;
+            settings.bloom_knee = defaults.bloom_knee;
             settings.ssao_enabled = defaults.ssao_enabled;
             settings.ssao_radius = defaults.ssao_radius;
             settings.ssao_strength = defaults.ssao_strength;

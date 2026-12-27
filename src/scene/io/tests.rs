@@ -194,7 +194,8 @@ fn older_renderer_settings_default_to_eight_shadow_pcf_taps() {
     assert!(settings.ssao_enabled);
     assert!(settings.auto_exposure_enabled);
     assert_eq!(settings.bloom_intensity, 0.12);
-    assert_eq!(settings.bloom_threshold, 1.0);
+    assert_eq!(settings.bloom_threshold, 0.5);
+    assert_eq!(settings.bloom_knee, 0.5);
     assert_eq!(settings.ssao_radius, 0.75);
     assert_eq!(settings.ssao_strength, 0.85);
     assert!(settings.is_valid());
